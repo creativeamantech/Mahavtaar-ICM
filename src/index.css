@@ -1,0 +1,132 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ==========================================================================
+   Mahavtaar Intelligent Case Manager — Section 20 Design Tokens
+   ========================================================================== */
+:root {
+  color-scheme: light;
+  --font-sans: 'Inter', 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans Devanagari', sans-serif;
+  --font-mono: 'JetBrains Mono', 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Neutrals (Slate scale) */
+  --bg-canvas: #F8FAFC;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F1F5F9;
+  --bg-muted: #E2E8F0;
+
+  --border-default: #E2E8F0;
+  --border-strong: #CBD5E1;
+
+  --text-primary: #0F172A;
+  --text-secondary: #334155;
+  --text-muted: #64748B;
+
+  /* Brand (Deep Indigo + optional Saffron mark accent) */
+  --brand-primary: #3730A3;
+  --brand-hover: #312E81;
+  --brand-tint: #EEF2FF;
+  --brand-on-primary: #FFFFFF;
+  --brand-accent: #F59E0B;
+
+  /* Semantic Statuses (paired with icon & text) */
+  --status-ok-fg: #15803D;
+  --status-ok-bg: #DCFCE7;
+  --status-warn-fg: #B45309;
+  --status-warn-bg: #FEF3C7;
+  --status-danger-fg: #B91C1C;
+  --status-danger-bg: #FEE2E2;
+  --status-info-fg: #1D4ED8;
+  --status-info-bg: #DBEAFE;
+  --status-neutral-fg: #475569;
+  --status-neutral-bg: #F1F5F9;
+  --status-violet-fg: #6D28D9;
+  --status-violet-bg: #EDE9FE;
+  --status-rollback-fg: #C2410C;
+  --status-rollback-bg: #FFEDD5;
+  --status-teal-fg: #0F766E;
+  --status-teal-bg: #CCFBF1;
+
+  /* Payment type colors (never merged) */
+  --pay-dac: #4F46E5;
+  --pay-ecs: #0D9488;
+  --pay-special: #D97706;
+
+  /* Elevation */
+  --shadow-overlay: 0 12px 32px -8px rgba(15, 23, 42, 0.16), 0 4px 12px -4px rgba(15, 23, 42, 0.08);
+}
+
+.dark {
+  color-scheme: dark;
+  --bg-canvas: #0B1120;
+  --bg-surface: #111A2E;
+  --bg-subtle: #18233B;
+  --bg-muted: #1E293B;
+
+  --border-default: #243049;
+  --border-strong: #334155;
+
+  --text-primary: #F1F5F9;
+  --text-secondary: #CBD5E1;
+  --text-muted: #94A3B8;
+
+  --brand-primary: #818CF8;
+  --brand-hover: #6366F1;
+  --brand-tint: #1B2442;
+  --brand-on-primary: #0B1120;
+  --brand-accent: #FBBF24;
+
+  --status-ok-fg: #4ADE80;
+  --status-ok-bg: #12301F;
+  --status-warn-fg: #FBBF24;
+  --status-warn-bg: #3A2B0A;
+  --status-danger-fg: #F87171;
+  --status-danger-bg: #3B1414;
+  --status-info-fg: #60A5FA;
+  --status-info-bg: #14264A;
+  --status-neutral-fg: #94A3B8;
+  --status-neutral-bg: #1A2540;
+  --status-violet-fg: #A78BFA;
+  --status-violet-bg: #2A1F4D;
+  --status-rollback-fg: #FB923C;
+  --status-rollback-bg: #3B1E0B;
+  --status-teal-fg: #2DD4BF;
+  --status-teal-bg: #0F2E2B;
+
+  --pay-dac: #818CF8;
+  --pay-ecs: #2DD4BF;
+  --pay-special: #FBBF24;
+
+  --shadow-overlay: 0 16px 40px -8px rgba(0, 0, 0, 0.55);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.focus-ring:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,6488 @@
+import crypto from 'node:crypto';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { createServer as createViteServer } from 'vite';
+import {
+  computePreviewToken,
+  paiseToDecimal,
+  simulateAllocation,
+  toPaise,
+  VALID_ALLOCATION_METHODS,
+  validateBulkRows,
+} from './server/allocationEngine';
+import {
+  hashPassword,
+  seedDefaultReleaseReasons,
+  store,
+  sumDecimalStrings,
+  toDecimalString,
+  verifyPassword,
+  type AllocationMethodCode,
+  type AssignmentType,
+  type AttributionStatus,
+  type CaseRecord,
+  type ClientRecord,
+  type OrganizationRecord,
+  type PaymentDecisionStatus,
+  type PaymentTransactionRecord,
+  type PaymentType,
+  type RecordStatus,
+  type ReleaseRequestRecord,
+  type RoleCode,
+  type RollbackCaseRecord,
+  type RollbackClosureOutcome,
+  type RollbackStatus,
+  type SessionRecord,
+  type TransferRequestRecord,
+  type UserRecord,
+} from './server/store';
+
+dotenv.config();
+
+const nowIso = () => new Date().toISOString();
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  if (!header) return {};
+  const result: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    result[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return result;
+}
+
+function sendOk(res: Response, data: unknown, meta?: Record<string, unknown>, status = 200) {
+  const payload: Record<string, unknown> = { ok: true, data };
+  if (meta) payload.meta = meta;
+  return res.status(status).json(payload);
+}
+
+function sendError(
+  res: Response,
+  status: number,
+  code: string,
+  message: string,
+  fields?: Record<string, string>
+) {
+  const error: Record<string, unknown> = {
+    code,
+    message,
+    request_id: res.locals.requestId as string,
+  };
+  if (fields && Object.keys(fields).length > 0) error.fields = fields;
+  return res.status(status).json({ ok: false, error });
+}
+
+function recordAudit(
+  res: Response,
+  params: {
+    organization_id: number;
+    client_id: number | null;
+    user_id: number | null;
+    role_code: RoleCode | 'SYSTEM';
+    action: string;
+    entity_type: string;
+    entity_id: string | null;
+    before_json: unknown;
+    after_json: unknown;
+  }
+) {
+  store.auditLogs.unshift({
+    id: store.nextAuditId++,
+    ...params,
+    request_id: res.locals.requestId as string,
+    created_at: nowIso(),
+  });
+}
+
+function issueSession(req: Request, res: Response, user: UserRecord) {
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const csrfToken = crypto.randomBytes(32).toString('hex');
+
+  store.sessions.set(tokenHash, {
+    id: store.nextSessionId++,
+    user_id: user.id,
+    organization_id: user.organization_id,
+    token_hash: tokenHash,
+    csrf_token: csrfToken,
+    expires_at: Date.now() + SESSION_TTL_MS,
+    revoked_at: null,
+  });
+
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  res.cookie('mahavtaar_sid', rawToken, {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: isHttps ? 'none' : 'lax',
+    partitioned: isHttps,
+    maxAge: SESSION_TTL_MS,
+    path: '/',
+  });
+
+  return { rawToken, csrfToken };
+}
+
+function getAuthorizedClientsForUser(user: UserRecord): ClientRecord[] {
+  const orgClients = store.clients.filter((c) => c.organization_id === user.organization_id);
+  if (user.role === 'MANAGEMENT') return orgClients;
+  return orgClients.filter((c) => user.authorized_client_ids.includes(c.id));
+}
+
+function sanitizeUserForClient(u: UserRecord) {
+  const authClients = store.clients
+    .filter((c) => c.organization_id === u.organization_id && u.authorized_client_ids.includes(c.id))
+    .map((c) => ({ id: c.id, name: c.name, code: c.code }));
+
+  // Live workload computed strictly from canonical cases array (unique cases)
+  const activeCases = store.cases.filter(
+    (c) =>
+      c.organization_id === u.organization_id &&
+      c.current_owner_id === u.id &&
+      (c.case_status === 'ACTIVE' || c.case_status === 'RELEASE_REQUESTED')
+  );
+
+  return {
+    id: u.id,
+    employee_code: u.employee_code,
+    full_name: u.full_name,
+    email: u.email,
+    mobile_number: u.mobile_number,
+    city: u.city,
+    role: u.role,
+    status: u.status,
+    theme_preference: u.theme_preference,
+    max_active_cases: u.max_active_cases,
+    max_active_pos: u.max_active_pos,
+    allocation_weight: u.allocation_weight,
+    active_cases_count: activeCases.length,
+    active_pos: sumDecimalStrings(activeCases.map((c) => c.principal_outstanding)),
+    authorized_clients: authClients,
+    last_login_at: u.last_login_at,
+    created_at: u.created_at,
+  };
+}
+
+function formatClientWithPortfolio(c: ClientRecord) {
+  const clientCases = store.cases.filter((ca) => ca.client_id === c.id);
+  return {
+    ...c,
+    total_cases: clientCases.length,
+    total_pos: sumDecimalStrings(clientCases.map((ca) => ca.principal_outstanding)),
+    assigned_users_count: store.users.filter(
+      (u) => u.organization_id === c.organization_id && u.authorized_client_ids.includes(c.id)
+    ).length,
+  };
+}
+
+interface AuthContext {
+  session: SessionRecord;
+  user: UserRecord;
+  organization: OrganizationRecord;
+  authorizedClientIds: number[];
+}
+
+function requireAuth(requireCsrf = true) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const authHeader = req.headers.authorization;
+    const cookies = parseCookies(req);
+    let rawToken = '';
+    let usedBearer = false;
+
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+      rawToken = authHeader.slice(7).trim();
+      usedBearer = true;
+    } else if (cookies.mahavtaar_sid) {
+      rawToken = cookies.mahavtaar_sid;
+    }
+
+    if (!rawToken) {
+      return sendError(res, 401, 'UNAUTHENTICATED', 'Authentication is required.');
+    }
+
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const session = store.sessions.get(tokenHash);
+    if (!session || session.revoked_at !== null || session.expires_at <= Date.now()) {
+      return sendError(res, 401, 'SESSION_EXPIRED', 'Session is invalid or expired.');
+    }
+
+    const user = store.users.find((u) => u.id === session.user_id);
+    const org = store.organizations.find((o) => o.id === session.organization_id);
+    if (!user || !org) {
+      return sendError(res, 401, 'SESSION_EXPIRED', 'Account not found.');
+    }
+    if (user.status !== 'ACTIVE' || org.status !== 'ACTIVE') {
+      return sendError(res, 403, 'ACCOUNT_INACTIVE', 'Your account or organization is inactive.');
+    }
+
+    const isMutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase());
+    if (requireCsrf && isMutating && !usedBearer) {
+      const csrfHeader = String(req.headers['x-csrf-token'] ?? '');
+      const xrw = String(req.headers['x-requested-with'] ?? '');
+      if (csrfHeader !== session.csrf_token && xrw !== 'XMLHttpRequest') {
+        return sendError(res, 403, 'CSRF_INVALID', 'Missing or invalid CSRF token.');
+      }
+    }
+
+    res.locals.auth = {
+      session,
+      user,
+      organization: org,
+      authorizedClientIds: getAuthorizedClientsForUser(user).map((c) => c.id),
+    } satisfies AuthContext;
+
+    next();
+  };
+}
+
+function requireManagement(_req: Request, res: Response, next: NextFunction) {
+  const auth = res.locals.auth as AuthContext;
+  if (auth.user.role !== 'MANAGEMENT') {
+    return sendError(res, 403, 'FORBIDDEN_ROLE', 'Management authorization is required for this action.');
+  }
+  next();
+}
+
+function filterCases(req: Request, auth: AuthContext): CaseRecord[] {
+  let list = store.cases.filter((c) => c.organization_id === auth.organization.id);
+
+  if (auth.user.role !== 'MANAGEMENT') {
+    list = list.filter(
+      (c) => auth.authorizedClientIds.includes(c.client_id) && c.current_owner_id === auth.user.id
+    );
+  } else {
+    const clientId = Number(req.query.client_id ?? 0);
+    if (clientId > 0) {
+      if (!auth.authorizedClientIds.includes(clientId)) {
+        return [];
+      }
+      list = list.filter((c) => c.client_id === clientId);
+    }
+  }
+
+  const assignmentState = String(req.query.assignment_state ?? '').trim().toUpperCase();
+  if (assignmentState === 'ASSIGNED') {
+    list = list.filter((c) => c.current_owner_id !== null);
+  } else if (assignmentState === 'UNASSIGNED') {
+    list = list.filter((c) => c.current_owner_id === null);
+  }
+
+  const caseStatus = String(req.query.case_status ?? '').trim().toUpperCase();
+  if (caseStatus) {
+    list = list.filter((c) => c.case_status === caseStatus);
+  }
+
+  const bucket = String(req.query.bucket ?? '').trim();
+  if (bucket) {
+    list = list.filter((c) => c.bucket === bucket);
+  }
+
+  const city = String(req.query.city ?? '').trim();
+  if (city) {
+    list = list.filter((c) => c.city === city);
+  }
+
+  if (auth.user.role === 'MANAGEMENT') {
+    const ownerId = Number(req.query.owner_id ?? 0);
+    if (ownerId > 0) {
+      list = list.filter((c) => c.current_owner_id === ownerId);
+    }
+  }
+
+  const posMin = Number(req.query.pos_min ?? '');
+  if (req.query.pos_min !== undefined && req.query.pos_min !== '' && Number.isFinite(posMin)) {
+    list = list.filter((c) => Number(c.principal_outstanding) >= posMin);
+  }
+  const posMax = Number(req.query.pos_max ?? '');
+  if (req.query.pos_max !== undefined && req.query.pos_max !== '' && Number.isFinite(posMax)) {
+    list = list.filter((c) => Number(c.principal_outstanding) <= posMax);
+  }
+
+  const emiMin = Number(req.query.emi_min ?? '');
+  if (req.query.emi_min !== undefined && req.query.emi_min !== '' && Number.isFinite(emiMin)) {
+    list = list.filter((c) => Number(c.emi_amount) >= emiMin);
+  }
+  const emiMax = Number(req.query.emi_max ?? '');
+  if (req.query.emi_max !== undefined && req.query.emi_max !== '' && Number.isFinite(emiMax)) {
+    list = list.filter((c) => Number(c.emi_amount) <= emiMax);
+  }
+
+  const q = String(req.query.q ?? '').trim().toLowerCase();
+  if (q) {
+    list = list.filter((c) => {
+      const owner = c.current_owner_id
+        ? store.users.find((u) => u.id === c.current_owner_id)?.full_name.toLowerCase() ?? ''
+        : '';
+      return (
+        c.agreement_id.toLowerCase().includes(q) ||
+        c.customer_name.toLowerCase().includes(q) ||
+        c.mobile_number.includes(q) ||
+        owner.includes(q)
+      );
+    });
+  }
+
+  const idsRaw = String(req.query.ids ?? '').trim();
+  if (idsRaw) {
+    const idSet = new Set(
+      idsRaw
+        .split(',')
+        .map((v) => Number(v.trim()))
+        .filter((n) => Number.isInteger(n) && n > 0)
+    );
+    if (idSet.size > 0) {
+      list = list.filter((c) => idSet.has(c.id));
+    }
+  }
+
+  const fcMin = Number(req.query.foreclosure_min ?? '');
+  if (req.query.foreclosure_min !== undefined && req.query.foreclosure_min !== '' && Number.isFinite(fcMin)) {
+    list = list.filter((c) => Number(c.approximate_foreclosure_amount) >= fcMin);
+  }
+  const fcMax = Number(req.query.foreclosure_max ?? '');
+  if (req.query.foreclosure_max !== undefined && req.query.foreclosure_max !== '' && Number.isFinite(fcMax)) {
+    list = list.filter((c) => Number(c.approximate_foreclosure_amount) <= fcMax);
+  }
+
+  const ageMin = Number(req.query.case_age_min ?? '');
+  const ageMax = Number(req.query.case_age_max ?? '');
+  if (
+    (req.query.case_age_min !== undefined && req.query.case_age_min !== '' && Number.isFinite(ageMin)) ||
+    (req.query.case_age_max !== undefined && req.query.case_age_max !== '' && Number.isFinite(ageMax))
+  ) {
+    list = list.filter((c) => {
+      const days = Math.max(0, Math.floor((Date.now() - new Date(c.created_at).getTime()) / 86400000));
+      if (req.query.case_age_min !== undefined && req.query.case_age_min !== '' && Number.isFinite(ageMin) && days < ageMin) return false;
+      if (req.query.case_age_max !== undefined && req.query.case_age_max !== '' && Number.isFinite(ageMax) && days > ageMax) return false;
+      return true;
+    });
+  }
+
+  const prevOwnerId = Number(req.query.previous_owner_id ?? 0);
+  if (prevOwnerId > 0) {
+    const matchingCaseIds = new Set(
+      store.ownershipHistory
+        .filter((oh) => oh.owner_id === prevOwnerId && oh.released_at !== null)
+        .map((oh) => oh.case_id)
+    );
+    list = list.filter((c) => matchingCaseIds.has(c.id));
+  }
+
+  const releasedAfter = String(req.query.released_after ?? '').trim();
+  if (releasedAfter) {
+    const afterMs = Date.parse(releasedAfter);
+    if (Number.isFinite(afterMs)) {
+      const matchingCaseIds = new Set(
+        store.ownershipHistory
+          .filter((oh) => oh.released_at !== null && Date.parse(oh.released_at) >= afterMs)
+          .map((oh) => oh.case_id)
+      );
+      list = list.filter((c) => matchingCaseIds.has(c.id));
+    }
+  }
+
+  const agreementIdsRaw = String(req.query.agreement_ids ?? '').trim();
+  if (agreementIdsRaw) {
+    const aidSet = new Set(
+      agreementIdsRaw
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
+    if (aidSet.size > 0) {
+      list = list.filter((c) => aidSet.has(c.agreement_id));
+    }
+  }
+
+  return list;
+}
+
+function hydrateCaseRow(c: CaseRecord) {
+  const client = store.clients.find((cl) => cl.id === c.client_id);
+  const owner = c.current_owner_id ? store.users.find((u) => u.id === c.current_owner_id) : null;
+  const openInterval = store.ownershipHistory.find(
+    (oh) => oh.case_id === c.id && oh.released_at === null
+  );
+  return {
+    ...c,
+    client_name: client?.name ?? 'Unknown Client',
+    client_code: client?.code ?? '',
+    owner_name: owner?.full_name ?? null,
+    owner_code: owner?.employee_code ?? null,
+    assigned_at: openInterval?.assigned_at ?? null,
+  };
+}
+
+function csvEscape(v: unknown): string {
+  const s = String(v ?? '');
+  if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function parseIstTimestampToUtc(
+  dateStr: string,
+  timeStr: string
+): { ok: boolean; utc: string | null; raw: string } {
+  const d = String(dateStr ?? '').trim();
+  const t = String(timeStr ?? '').trim();
+  const raw = `${d}${t ? ` ${t}` : ''}`.trim();
+  if (!d) {
+    return { ok: false, utc: null, raw };
+  }
+
+  // Direct ISO timestamp with explicit offset or Z
+  if (/(Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) {
+      return { ok: true, utc: new Date(ms).toISOString(), raw };
+    }
+    return { ok: false, utc: null, raw };
+  }
+
+  let year = 0;
+  let month = 0;
+  let day = 0;
+  let m: RegExpMatchArray | null = null;
+
+  if ((m = d.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/))) {
+    year = Number(m[1]);
+    month = Number(m[2]);
+    day = Number(m[3]);
+  } else if ((m = d.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/))) {
+    day = Number(m[1]);
+    month = Number(m[2]);
+    year = Number(m[3]);
+  } else {
+    return { ok: false, utc: null, raw };
+  }
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || year < 2000 || year > 2100) {
+    return { ok: false, utc: null, raw };
+  }
+
+  let hh = 12;
+  let mm = 0;
+  let ss = 0;
+  if (t) {
+    const tm = t.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+    if (!tm) {
+      return { ok: false, utc: null, raw };
+    }
+    hh = Number(tm[1]);
+    mm = Number(tm[2]);
+    ss = tm[3] ? Number(tm[3]) : 0;
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59) {
+      return { ok: false, utc: null, raw };
+    }
+  }
+
+  const istTest = new Date(Date.UTC(year, month - 1, day, hh, mm, ss));
+  if (
+    istTest.getUTCFullYear() !== year ||
+    istTest.getUTCMonth() !== month - 1 ||
+    istTest.getUTCDate() !== day
+  ) {
+    return { ok: false, utc: null, raw };
+  }
+
+  const utcMs = istTest.getTime() - 330 * 60 * 1000;
+  return { ok: true, utc: new Date(utcMs).toISOString(), raw: `${raw} IST` };
+}
+
+function getIstYearMonth(utcIso: string | null): string | null {
+  if (!utcIso) return null;
+  const ms = Date.parse(utcIso);
+  if (!Number.isFinite(ms)) return null;
+  const ist = new Date(ms + 330 * 60 * 1000);
+  const y = ist.getUTCFullYear();
+  const m = String(ist.getUTCMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+function resolveAttributionInMemory(
+  caseId: number,
+  utcIso: string | null
+): {
+  attribution_status: AttributionStatus;
+  attributed_owner_id: number | null;
+  ownership_history_id: number | null;
+} {
+  if (!utcIso) {
+    return {
+      attribution_status: 'EXCEPTION_NO_TIMESTAMP',
+      attributed_owner_id: null,
+      ownership_history_id: null,
+    };
+  }
+  const pMs = Date.parse(utcIso);
+  if (!Number.isFinite(pMs)) {
+    return {
+      attribution_status: 'EXCEPTION_NO_TIMESTAMP',
+      attributed_owner_id: null,
+      ownership_history_id: null,
+    };
+  }
+  const matches = store.ownershipHistory.filter((oh) => {
+    if (oh.case_id !== caseId) return false;
+    const startMs = Date.parse(oh.assigned_at);
+    const endMs = oh.released_at ? Date.parse(oh.released_at) : Number.POSITIVE_INFINITY;
+    return pMs >= startMs && pMs < endMs;
+  });
+  if (matches.length === 1) {
+    return {
+      attribution_status: 'ATTRIBUTED',
+      attributed_owner_id: matches[0].owner_id,
+      ownership_history_id: matches[0].id,
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      attribution_status: 'EXCEPTION_AMBIGUOUS',
+      attributed_owner_id: null,
+      ownership_history_id: null,
+    };
+  }
+  return {
+    attribution_status: 'EXCEPTION_NO_OWNER',
+    attributed_owner_id: null,
+    ownership_history_id: null,
+  };
+}
+
+function recomputeCaseSettlementFlag(caseRec: CaseRecord) {
+  if (
+    caseRec.settlement_status === 'CONFIRMED_SETTLED' ||
+    caseRec.case_status === 'ALREADY_PAID' ||
+    caseRec.case_status === 'ROLLBACK_ASSIGNED' ||
+    caseRec.case_status === 'ROLLBACK_CLOSED'
+  ) {
+    return;
+  }
+  const paidTxs = store.paymentTransactions.filter(
+    (pt) => pt.case_id === caseRec.id && pt.decision_status === 'PAID'
+  );
+  const paidTotal = sumDecimalStrings(paidTxs.map((pt) => pt.amount));
+  const paidPaise = toPaise(paidTotal);
+  const fcPaise = toPaise(caseRec.approximate_foreclosure_amount);
+
+  if (paidPaise <= 0n) {
+    caseRec.settlement_status = 'UNSETTLED';
+  } else if (fcPaise > 0n && paidPaise >= fcPaise) {
+    caseRec.settlement_status = 'PENDING_CONFIRMATION';
+  } else {
+    caseRec.settlement_status = 'PARTIAL_PAID';
+  }
+  caseRec.updated_at = nowIso();
+}
+
+function hydratePaymentTx(tx: PaymentTransactionRecord) {
+  const c = store.cases.find((ca) => ca.id === tx.case_id);
+  const cl = store.clients.find((cli) => cli.id === tx.client_id);
+  const owner = tx.attributed_owner_id
+    ? store.users.find((u) => u.id === tx.attributed_owner_id)
+    : null;
+  const decider = tx.decision_by ? store.users.find((u) => u.id === tx.decision_by) : null;
+  return {
+    ...tx,
+    customer_name: c?.customer_name ?? '',
+    city: c?.city ?? '',
+    bucket: c?.bucket ?? '',
+    principal_outstanding: c?.principal_outstanding ?? '0.00',
+    approximate_foreclosure_amount: c?.approximate_foreclosure_amount ?? '0.00',
+    case_status: c?.case_status ?? 'ACTIVE',
+    settlement_status: c?.settlement_status ?? 'UNSETTLED',
+    client_name: cl?.name ?? '',
+    client_code: cl?.code ?? '',
+    attributed_owner_name: owner?.full_name ?? null,
+    attributed_owner_code: owner?.employee_code ?? null,
+    decision_by_name: decider?.full_name ?? null,
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '5mb' }));
+
+  app.use('/api', (req, res, next) => {
+    const incoming = req.headers['x-request-id'];
+    const reqId =
+      typeof incoming === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(incoming)
+        ? incoming
+        : `req_${crypto.randomBytes(10).toString('hex')}`;
+    res.locals.requestId = reqId;
+    res.setHeader('X-Request-Id', reqId);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    next();
+  });
+
+  // -------------------------------------------------------------------------
+  // Health & Auth
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/health', (_req, res) => {
+    return sendOk(res, {
+      status: 'healthy',
+      utc_time: nowIso(),
+      phase: '6-rollback',
+      mode: 'express-contract-mirror',
+    });
+  });
+
+  app.get('/api/v1/auth/setup-status', (_req, res) => {
+    const prodAdmins = store.users.filter((u) => {
+      const org = store.organizations.find((o) => o.id === u.organization_id);
+      return u.role === 'MANAGEMENT' && org && !org.is_demo;
+    }).length;
+    const demoAvailable = store.organizations.some((o) => o.is_demo && o.status === 'ACTIVE');
+    return sendOk(res, { needs_first_admin: prodAdmins === 0, demo_available: demoAvailable });
+  });
+
+  app.post('/api/v1/auth/setup-admin', (req, res) => {
+    const prodAdmins = store.users.filter((u) => {
+      const org = store.organizations.find((o) => o.id === u.organization_id);
+      return u.role === 'MANAGEMENT' && org && !org.is_demo;
+    }).length;
+    if (prodAdmins > 0) {
+      return sendError(res, 409, 'SETUP_ALREADY_COMPLETED', 'Initial administrator has already been configured.');
+    }
+
+    const orgName = String(req.body?.organization_name ?? '').trim();
+    const orgCode = String(req.body?.organization_code ?? '').trim().toUpperCase();
+    const fullName = String(req.body?.full_name ?? '').trim();
+    const email = String(req.body?.email ?? '').trim().toLowerCase();
+    const mobile = String(req.body?.mobile_number ?? '').replace(/\D+/g, '');
+    const password = String(req.body?.password ?? '');
+
+    const fields: Record<string, string> = {};
+    if (!orgName) fields.organization_name = 'Organization name is required.';
+    if (!/^[A-Z0-9_]{2,32}$/.test(orgCode)) fields.organization_code = 'Use 2-32 uppercase letters, numbers, or underscores.';
+    if (!fullName) fields.full_name = 'Full name is required.';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fields.email = 'Enter a valid email address.';
+    if (mobile.length !== 10) fields.mobile_number = 'Enter a valid 10-digit mobile number.';
+    if (password.length < 8) fields.password = 'Password must be at least 8 characters.';
+    if (Object.keys(fields).length > 0) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Please fix the highlighted fields.', fields);
+    }
+
+    const newOrg: OrganizationRecord = {
+      id: store.nextOrgId++,
+      name: orgName,
+      code: orgCode,
+      brand_color: '#3730A3',
+      is_demo: false,
+      status: 'ACTIVE',
+      created_at: nowIso(),
+    };
+    store.organizations.push(newOrg);
+
+    const newAdmin: UserRecord = {
+      id: store.nextUserId++,
+      organization_id: newOrg.id,
+      role: 'MANAGEMENT',
+      employee_code: 'MGT-001',
+      full_name: fullName,
+      email,
+      mobile_number: mobile,
+      city: null,
+      password_hash: hashPassword(password),
+      status: 'ACTIVE',
+      is_demo: false,
+      theme_preference: 'system',
+      max_active_cases: 100,
+      max_active_pos: '50000000.00',
+      allocation_weight: '1.0000',
+      authorized_client_ids: [],
+      last_login_at: nowIso(),
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    };
+    store.users.push(newAdmin);
+    seedDefaultReleaseReasons(newOrg.id, newAdmin.id);
+
+    const { rawToken, csrfToken } = issueSession(req, res, newAdmin);
+    recordAudit(res, {
+      organization_id: newOrg.id,
+      client_id: null,
+      user_id: newAdmin.id,
+      role_code: 'MANAGEMENT',
+      action: 'FIRST_ADMIN_SETUP',
+      entity_type: 'user',
+      entity_id: String(newAdmin.id),
+      before_json: null,
+      after_json: { organization_id: newOrg.id, email, role: 'MANAGEMENT' },
+    });
+
+    return sendOk(
+      res,
+      {
+        access_token: rawToken,
+        csrf_token: csrfToken,
+        expires_in_seconds: SESSION_TTL_MS / 1000,
+        user: sanitizeUserForClient(newAdmin),
+        organization: {
+          id: newOrg.id,
+          name: newOrg.name,
+          code: newOrg.code,
+          brand_color: newOrg.brand_color,
+          is_demo: newOrg.is_demo,
+        },
+        authorized_clients: [],
+      },
+      undefined,
+      201
+    );
+  });
+
+  app.post('/api/v1/auth/login', (req, res) => {
+    const email = String(req.body?.email ?? '').trim().toLowerCase();
+    const password = String(req.body?.password ?? '');
+    const fields: Record<string, string> = {};
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fields.email = 'Enter a valid email address.';
+    if (!password) fields.password = 'Password is required.';
+    if (Object.keys(fields).length > 0) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Email and password are required.', fields);
+    }
+
+    const user = store.users.find((u) => u.email === email);
+    if (!user || !verifyPassword(password, user.password_hash)) {
+      return sendError(res, 401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
+    }
+    const org = store.organizations.find((o) => o.id === user.organization_id);
+    if (!org || user.status !== 'ACTIVE' || org.status !== 'ACTIVE') {
+      return sendError(res, 403, 'ACCOUNT_INACTIVE', 'Your account is inactive. Contact management.');
+    }
+
+    user.last_login_at = nowIso();
+    const { rawToken, csrfToken } = issueSession(req, res, user);
+    recordAudit(res, {
+      organization_id: org.id,
+      client_id: null,
+      user_id: user.id,
+      role_code: user.role,
+      action: 'USER_LOGIN',
+      entity_type: 'user',
+      entity_id: String(user.id),
+      before_json: null,
+      after_json: { method: 'password' },
+    });
+
+    return sendOk(res, {
+      access_token: rawToken,
+      csrf_token: csrfToken,
+      expires_in_seconds: SESSION_TTL_MS / 1000,
+      user: sanitizeUserForClient(user),
+      organization: {
+        id: org.id,
+        name: org.name,
+        code: org.code,
+        brand_color: org.brand_color,
+        is_demo: org.is_demo,
+      },
+      authorized_clients: getAuthorizedClientsForUser(user).map((c) => ({
+        id: c.id,
+        name: c.name,
+        code: c.code,
+        status: c.status,
+      })),
+    });
+  });
+
+  app.post('/api/v1/auth/demo-login', (req, res) => {
+    const role = String(req.body?.role ?? 'MANAGEMENT').toUpperCase();
+    if (role !== 'MANAGEMENT' && role !== 'EMPLOYEE') {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Demo role must be MANAGEMENT or EMPLOYEE.');
+    }
+    const demoOrg = store.organizations.find((o) => o.is_demo && o.status === 'ACTIVE');
+    const demoUser = demoOrg
+      ? store.users.find((u) => u.organization_id === demoOrg.id && u.role === role && u.status === 'ACTIVE')
+      : undefined;
+    if (!demoOrg || !demoUser) {
+      return sendError(res, 404, 'DEMO_UNAVAILABLE', 'Demo workspace user is not seeded.');
+    }
+
+    demoUser.last_login_at = nowIso();
+    const { rawToken, csrfToken } = issueSession(req, res, demoUser);
+    recordAudit(res, {
+      organization_id: demoOrg.id,
+      client_id: null,
+      user_id: demoUser.id,
+      role_code: demoUser.role,
+      action: 'USER_DEMO_LOGIN',
+      entity_type: 'user',
+      entity_id: String(demoUser.id),
+      before_json: null,
+      after_json: { demo_role: role },
+    });
+
+    return sendOk(res, {
+      access_token: rawToken,
+      csrf_token: csrfToken,
+      expires_in_seconds: SESSION_TTL_MS / 1000,
+      user: sanitizeUserForClient(demoUser),
+      organization: {
+        id: demoOrg.id,
+        name: demoOrg.name,
+        code: demoOrg.code,
+        brand_color: demoOrg.brand_color,
+        is_demo: demoOrg.is_demo,
+      },
+      authorized_clients: getAuthorizedClientsForUser(demoUser).map((c) => ({
+        id: c.id,
+        name: c.name,
+        code: c.code,
+        status: c.status,
+      })),
+    });
+  });
+
+  app.get('/api/v1/auth/me', requireAuth(false), (_req, res) => {
+    const { session, user, organization } = res.locals.auth as AuthContext;
+    return sendOk(res, {
+      csrf_token: session.csrf_token,
+      user: sanitizeUserForClient(user),
+      organization: {
+        id: organization.id,
+        name: organization.name,
+        code: organization.code,
+        brand_color: organization.brand_color,
+        is_demo: organization.is_demo,
+      },
+      authorized_clients: getAuthorizedClientsForUser(user).map((c) => ({
+        id: c.id,
+        name: c.name,
+        code: c.code,
+        status: c.status,
+      })),
+    });
+  });
+
+  app.post('/api/v1/auth/logout', requireAuth(true), (_req, res) => {
+    const { session, user, organization } = res.locals.auth as AuthContext;
+    session.revoked_at = Date.now();
+    recordAudit(res, {
+      organization_id: organization.id,
+      client_id: null,
+      user_id: user.id,
+      role_code: user.role,
+      action: 'USER_LOGOUT',
+      entity_type: 'user_session',
+      entity_id: String(session.id),
+      before_json: null,
+      after_json: { revoked: true },
+    });
+    res.clearCookie('mahavtaar_sid', { path: '/' });
+    return sendOk(res, { logged_out: true });
+  });
+
+  app.patch('/api/v1/auth/preferences', requireAuth(true), (req, res) => {
+    const { user } = res.locals.auth as AuthContext;
+    const theme = String(req.body?.theme_preference ?? '');
+    if (theme !== 'light' && theme !== 'dark' && theme !== 'system') {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'theme_preference must be light, dark, or system.');
+    }
+    user.theme_preference = theme;
+    user.updated_at = nowIso();
+    return sendOk(res, { theme_preference: theme });
+  });
+
+  // -------------------------------------------------------------------------
+  // Clients
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/clients', requireAuth(false), (req, res) => {
+    const { user, organization, authorizedClientIds } = res.locals.auth as AuthContext;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const perPage = Math.min(200, Math.max(1, Number(req.query.per_page ?? 25) || 25));
+    const q = String(req.query.q ?? '').trim().toLowerCase();
+    const status = String(req.query.status ?? '').trim().toUpperCase();
+
+    let list = store.clients.filter((c) => c.organization_id === organization.id);
+    if (user.role !== 'MANAGEMENT') {
+      list = list.filter((c) => authorizedClientIds.includes(c.id));
+    }
+    if (status === 'ACTIVE' || status === 'INACTIVE') list = list.filter((c) => c.status === status);
+    if (q) {
+      list = list.filter(
+        (c) =>
+          c.name.toLowerCase().includes(q) ||
+          c.code.toLowerCase().includes(q) ||
+          (c.contact_email ?? '').toLowerCase().includes(q)
+      );
+    }
+
+    list = [...list].sort((a, b) => a.name.localeCompare(b.name));
+    const total = list.length;
+    const offset = (page - 1) * perPage;
+    return sendOk(res, list.slice(offset, offset + perPage).map(formatClientWithPortfolio), {
+      page,
+      per_page: perPage,
+      total,
+    });
+  });
+
+  app.post('/api/v1/clients', requireAuth(true), requireManagement, (req, res) => {
+    const { user, organization } = res.locals.auth as AuthContext;
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(`${organization.id}:POST /api/v1/clients:${idemHeader}`);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) {
+          return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        }
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const name = String(req.body?.name ?? '').trim();
+    const code = String(req.body?.code ?? '').trim().toUpperCase();
+    const contactName = String(req.body?.contact_name ?? '').trim();
+    const contactEmail = String(req.body?.contact_email ?? '').trim();
+    const contactPhone = String(req.body?.contact_phone ?? '').replace(/\D+/g, '');
+    const transferApproval = Boolean(req.body?.transfer_requires_management_approval);
+
+    const fields: Record<string, string> = {};
+    if (!name) fields.name = 'Client name is required.';
+    if (!/^[A-Z0-9_]{2,32}$/.test(code)) fields.code = 'Use 2-32 uppercase letters, numbers, or underscores.';
+    if (contactEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail)) fields.contact_email = 'Enter a valid email address.';
+    if (contactPhone && contactPhone.length !== 10) fields.contact_phone = 'Phone must be 10 digits.';
+    if (Object.keys(fields).length > 0) return sendError(res, 422, 'VALIDATION_ERROR', 'Invalid client details.', fields);
+
+    if (store.clients.some((c) => c.organization_id === organization.id && c.code === code)) {
+      return sendError(res, 409, 'DUPLICATE_CLIENT_CODE', `Client code ${code} already exists in this organization.`);
+    }
+
+    const created: ClientRecord = {
+      id: store.nextClientId++,
+      organization_id: organization.id,
+      name,
+      code,
+      contact_name: contactName || null,
+      contact_email: contactEmail || null,
+      contact_phone: contactPhone || null,
+      status: 'ACTIVE',
+      transfer_requires_management_approval: transferApproval,
+      confirm_word_case_threshold: 100,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    };
+    store.clients.push(created);
+    user.authorized_client_ids = Array.from(new Set([...user.authorized_client_ids, created.id]));
+
+    const formatted = formatClientWithPortfolio(created);
+    recordAudit(res, {
+      organization_id: organization.id,
+      client_id: created.id,
+      user_id: user.id,
+      role_code: user.role,
+      action: 'CLIENT_CREATED',
+      entity_type: 'client',
+      entity_id: String(created.id),
+      before_json: null,
+      after_json: formatted,
+    });
+
+    const responseBody = { ok: true, data: formatted };
+    if (idemHeader) {
+      store.idempotencyStore.set(`${organization.id}:POST /api/v1/clients:${idemHeader}`, {
+        request_hash: reqHash,
+        response_status: 201,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(201).json(responseBody);
+  });
+
+  app.patch('/api/v1/clients/:id', requireAuth(true), requireManagement, (req, res) => {
+    const { user, organization } = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const client = store.clients.find((c) => c.id === id && c.organization_id === organization.id);
+    if (!client) return sendError(res, 404, 'CLIENT_NOT_FOUND', 'Client record not found.');
+
+    const before = { ...client };
+    const name = req.body?.name !== undefined ? String(req.body.name).trim() : client.name;
+    const status = req.body?.status !== undefined ? (String(req.body.status).toUpperCase() as RecordStatus) : client.status;
+    const contactName = req.body?.contact_name !== undefined ? String(req.body.contact_name).trim() || null : client.contact_name;
+    const contactEmail = req.body?.contact_email !== undefined ? String(req.body.contact_email).trim() || null : client.contact_email;
+    const contactPhone = req.body?.contact_phone !== undefined ? String(req.body.contact_phone).replace(/\D+/g, '') || null : client.contact_phone;
+
+    const fields: Record<string, string> = {};
+    if (!name) fields.name = 'Client name is required.';
+    if (status !== 'ACTIVE' && status !== 'INACTIVE') fields.status = 'Status must be ACTIVE or INACTIVE.';
+    if (contactEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail)) fields.contact_email = 'Enter a valid email address.';
+    if (contactPhone && contactPhone.length !== 10) fields.contact_phone = 'Phone must be 10 digits.';
+    if (Object.keys(fields).length > 0) return sendError(res, 422, 'VALIDATION_ERROR', 'Invalid client update.', fields);
+
+    client.name = name;
+    client.status = status;
+    client.contact_name = contactName;
+    client.contact_email = contactEmail;
+    client.contact_phone = contactPhone;
+    if (req.body?.transfer_requires_management_approval !== undefined) {
+      client.transfer_requires_management_approval = Boolean(req.body.transfer_requires_management_approval);
+    }
+    client.updated_at = nowIso();
+
+    recordAudit(res, {
+      organization_id: organization.id,
+      client_id: client.id,
+      user_id: user.id,
+      role_code: user.role,
+      action: 'CLIENT_UPDATED',
+      entity_type: 'client',
+      entity_id: String(client.id),
+      before_json: before,
+      after_json: client,
+    });
+
+    return sendOk(res, formatClientWithPortfolio(client));
+  });
+
+  // -------------------------------------------------------------------------
+  // Users / Employees
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/users', requireAuth(false), requireManagement, (req, res) => {
+    const { organization } = res.locals.auth as AuthContext;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const perPage = Math.min(200, Math.max(1, Number(req.query.per_page ?? 25) || 25));
+    const q = String(req.query.q ?? '').trim().toLowerCase();
+    const role = String(req.query.role ?? '').trim().toUpperCase();
+    const status = String(req.query.status ?? '').trim().toUpperCase();
+    const city = String(req.query.city ?? '').trim();
+
+    let list = store.users.filter((u) => u.organization_id === organization.id);
+    if (role === 'MANAGEMENT' || role === 'EMPLOYEE') list = list.filter((u) => u.role === role);
+    if (status === 'ACTIVE' || status === 'INACTIVE') list = list.filter((u) => u.status === status);
+    if (city) list = list.filter((u) => (u.city ?? '') === city);
+    if (q) {
+      list = list.filter(
+        (u) =>
+          u.full_name.toLowerCase().includes(q) ||
+          u.email.toLowerCase().includes(q) ||
+          u.employee_code.toLowerCase().includes(q) ||
+          u.mobile_number.includes(q)
+      );
+    }
+
+    list = [...list].sort((a, b) => a.role.localeCompare(b.role) || a.full_name.localeCompare(b.full_name));
+    const total = list.length;
+    const offset = (page - 1) * perPage;
+    return sendOk(res, list.slice(offset, offset + perPage).map(sanitizeUserForClient), {
+      page,
+      per_page: perPage,
+      total,
+    });
+  });
+
+  app.post('/api/v1/users', requireAuth(true), requireManagement, (req, res) => {
+    const { user, organization } = res.locals.auth as AuthContext;
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(`${organization.id}:POST /api/v1/users:${idemHeader}`);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const role = String(req.body?.role ?? 'EMPLOYEE').trim().toUpperCase();
+    const employeeCode = String(req.body?.employee_code ?? '').trim().toUpperCase();
+    const fullName = String(req.body?.full_name ?? '').trim();
+    const email = String(req.body?.email ?? '').trim().toLowerCase();
+    const mobile = String(req.body?.mobile_number ?? '').replace(/\D+/g, '');
+    const city = String(req.body?.city ?? '').trim();
+    const password = String(req.body?.password ?? '');
+    const maxCases = Number(req.body?.max_active_cases ?? 100);
+    const maxPos = String(req.body?.max_active_pos ?? '50000000.00').trim();
+    const weight = String(req.body?.allocation_weight ?? '1.0000').trim();
+    const clientIds: number[] = Array.isArray(req.body?.client_ids)
+      ? req.body.client_ids.map((v: unknown) => Number(v)).filter((n: number) => Number.isInteger(n) && n > 0)
+      : [];
+
+    const fields: Record<string, string> = {};
+    if (role !== 'MANAGEMENT' && role !== 'EMPLOYEE') fields.role = 'Only MANAGEMENT and EMPLOYEE roles are permitted.';
+    if (!employeeCode) fields.employee_code = 'Employee code is required.';
+    if (!fullName) fields.full_name = 'Full name is required.';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fields.email = 'Enter a valid email address.';
+    if (mobile.length !== 10) fields.mobile_number = 'Enter a valid 10-digit mobile number.';
+    if (password.length < 8) fields.password = 'Password must be at least 8 characters.';
+    if (!Number.isInteger(maxCases) || maxCases < 1 || maxCases > 100000) fields.max_active_cases = 'Max active cases must be between 1 and 100,000.';
+    if (!/^\d+(\.\d{1,2})?$/.test(maxPos)) fields.max_active_pos = 'Enter a valid decimal amount.';
+    if (!/^\d+(\.\d{1,4})?$/.test(weight)) fields.allocation_weight = 'Enter a valid decimal weight.';
+    if (Object.keys(fields).length > 0) return sendError(res, 422, 'VALIDATION_ERROR', 'Please check the employee details.', fields);
+
+    if (store.users.some((u) => u.organization_id === organization.id && (u.email === email || u.employee_code === employeeCode))) {
+      return sendError(res, 409, 'DUPLICATE_USER', 'A user with that email or employee code already exists.');
+    }
+
+    const validClientIds = store.clients.filter((c) => c.organization_id === organization.id && clientIds.includes(c.id)).map((c) => c.id);
+
+    const created: UserRecord = {
+      id: store.nextUserId++,
+      organization_id: organization.id,
+      role: role as RoleCode,
+      employee_code: employeeCode,
+      full_name: fullName,
+      email,
+      mobile_number: mobile,
+      city: city || null,
+      password_hash: hashPassword(password),
+      status: 'ACTIVE',
+      is_demo: organization.is_demo,
+      theme_preference: 'system',
+      max_active_cases: maxCases,
+      max_active_pos: toDecimalString(maxPos),
+      allocation_weight: weight.includes('.') ? weight : `${weight}.0000`,
+      authorized_client_ids: role === 'MANAGEMENT' ? store.clients.filter((c) => c.organization_id === organization.id).map((c) => c.id) : validClientIds,
+      last_login_at: null,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+    };
+    store.users.push(created);
+
+    const sanitized = sanitizeUserForClient(created);
+    recordAudit(res, {
+      organization_id: organization.id,
+      client_id: null,
+      user_id: user.id,
+      role_code: user.role,
+      action: 'USER_CREATED',
+      entity_type: 'user',
+      entity_id: String(created.id),
+      before_json: null,
+      after_json: sanitized,
+    });
+
+    const responseBody = { ok: true, data: sanitized };
+    if (idemHeader) {
+      store.idempotencyStore.set(`${organization.id}:POST /api/v1/users:${idemHeader}`, {
+        request_hash: reqHash,
+        response_status: 201,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(201).json(responseBody);
+  });
+
+  app.patch('/api/v1/users/:id', requireAuth(true), requireManagement, (req, res) => {
+    const { user, organization } = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const target = store.users.find((u) => u.id === id && u.organization_id === organization.id);
+    if (!target) return sendError(res, 404, 'USER_NOT_FOUND', 'Employee record not found.');
+
+    const before = sanitizeUserForClient(target);
+    const fullName = req.body?.full_name !== undefined ? String(req.body.full_name).trim() : target.full_name;
+    const mobile = req.body?.mobile_number !== undefined ? String(req.body.mobile_number).replace(/\D+/g, '') : target.mobile_number;
+    const city = req.body?.city !== undefined ? String(req.body.city).trim() || null : target.city;
+    const role = req.body?.role !== undefined ? String(req.body.role).trim().toUpperCase() : target.role;
+    const maxCases = req.body?.max_active_cases !== undefined ? Number(req.body.max_active_cases) : target.max_active_cases;
+    const maxPos = req.body?.max_active_pos !== undefined ? String(req.body.max_active_pos).trim() : target.max_active_pos;
+    const weight = req.body?.allocation_weight !== undefined ? String(req.body.allocation_weight).trim() : target.allocation_weight;
+
+    const fields: Record<string, string> = {};
+    if (!fullName) fields.full_name = 'Full name is required.';
+    if (mobile.length !== 10) fields.mobile_number = 'Enter a valid 10-digit mobile number.';
+    if (role !== 'MANAGEMENT' && role !== 'EMPLOYEE') fields.role = 'Only MANAGEMENT and EMPLOYEE roles are permitted.';
+    if (!Number.isInteger(maxCases) || maxCases < 1 || maxCases > 100000) fields.max_active_cases = 'Max active cases must be between 1 and 100,000.';
+    if (!/^\d+(\.\d{1,2})?$/.test(maxPos)) fields.max_active_pos = 'Enter a valid decimal amount.';
+    if (!/^\d+(\.\d{1,4})?$/.test(weight)) fields.allocation_weight = 'Enter a valid decimal weight.';
+    if (Object.keys(fields).length > 0) return sendError(res, 422, 'VALIDATION_ERROR', 'Invalid employee update.', fields);
+
+    target.full_name = fullName;
+    target.mobile_number = mobile;
+    target.city = city;
+    target.role = role as RoleCode;
+    target.max_active_cases = maxCases;
+    target.max_active_pos = toDecimalString(maxPos);
+    target.allocation_weight = weight.includes('.') ? weight : `${weight}.0000`;
+
+    if (Array.isArray(req.body?.client_ids)) {
+      const requestedIds = req.body.client_ids.map((v: unknown) => Number(v));
+      target.authorized_client_ids = store.clients
+        .filter((c) => c.organization_id === organization.id && requestedIds.includes(c.id))
+        .map((c) => c.id);
+    }
+    target.updated_at = nowIso();
+
+    const after = sanitizeUserForClient(target);
+    recordAudit(res, {
+      organization_id: organization.id,
+      client_id: null,
+      user_id: user.id,
+      role_code: user.role,
+      action: 'USER_UPDATED',
+      entity_type: 'user',
+      entity_id: String(target.id),
+      before_json: before,
+      after_json: after,
+    });
+    return sendOk(res, after);
+  });
+
+  app.post('/api/v1/users/:id/deactivate', requireAuth(true), requireManagement, (req, res) => {
+    const { user, organization } = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    if (id === user.id) return sendError(res, 422, 'CANNOT_DEACTIVATE_SELF', 'You cannot deactivate your own active session account.');
+
+    const target = store.users.find((u) => u.id === id && u.organization_id === organization.id);
+    if (!target) return sendError(res, 404, 'USER_NOT_FOUND', 'User not found.');
+
+    const heldCases = store.cases.filter(
+      (c) =>
+        c.organization_id === organization.id &&
+        c.current_owner_id === target.id &&
+        (c.case_status === 'ACTIVE' || c.case_status === 'RELEASE_REQUESTED')
+    );
+
+    const handling = String(req.body?.active_cases_handling ?? '').toUpperCase();
+    const reassignToId = req.body?.reassign_to_user_id ? Number(req.body.reassign_to_user_id) : null;
+
+    if (heldCases.length > 0) {
+      if (handling !== 'REASSIGN' && handling !== 'RELEASE_TO_POOL') {
+        return sendError(
+          res,
+          409,
+          'ACTIVE_CASES_REQUIRE_HANDLING',
+          'This employee holds active cases. Choose REASSIGN or RELEASE_TO_POOL before deactivating.'
+        );
+      }
+
+      if (handling === 'REASSIGN') {
+        const recipient = store.users.find(
+          (u) => u.id === reassignToId && u.organization_id === organization.id && u.id !== target.id && u.status === 'ACTIVE'
+        );
+        if (!recipient) return sendError(res, 422, 'INVALID_REASSIGN_TARGET', 'Select a valid active employee to receive these cases.');
+      }
+
+      const ts = nowIso();
+      for (const c of heldCases) {
+        const open = store.ownershipHistory.find((oh) => oh.case_id === c.id && oh.released_at === null);
+        if (open) open.released_at = ts;
+
+        if (handling === 'REASSIGN' && reassignToId) {
+          store.ownershipHistory.push({
+            id: store.nextOwnershipId++,
+            organization_id: organization.id,
+            client_id: c.client_id,
+            case_id: c.id,
+            owner_id: reassignToId,
+            assigned_at: ts,
+            released_at: null,
+            assignment_type: 'MANAGEMENT_REASSIGN',
+            assigned_by: user.id,
+            assignment_batch_id: null,
+            transfer_reference: null,
+            release_reference: null,
+          });
+          c.current_owner_id = reassignToId;
+          c.case_status = 'ACTIVE';
+        } else {
+          c.current_owner_id = null;
+          c.case_status = 'READY_TO_ASSIGN';
+        }
+        c.row_version++;
+        c.updated_at = ts;
+      }
+    }
+
+    const prevStatus = target.status;
+    target.status = 'INACTIVE';
+    target.updated_at = nowIso();
+
+    for (const s of store.sessions.values()) {
+      if (s.user_id === target.id && s.revoked_at === null) s.revoked_at = Date.now();
+    }
+
+    recordAudit(res, {
+      organization_id: organization.id,
+      client_id: null,
+      user_id: user.id,
+      role_code: user.role,
+      action: 'USER_DEACTIVATED',
+      entity_type: 'user',
+      entity_id: String(target.id),
+      before_json: { status: prevStatus, active_cases_count: heldCases.length },
+      after_json: { status: 'INACTIVE', handling: handling || 'NONE', reassign_to_user_id: reassignToId },
+    });
+
+    return sendOk(res, { id: target.id, status: 'INACTIVE', cases_processed: heldCases.length });
+  });
+
+  app.post('/api/v1/users/:id/activate', requireAuth(true), requireManagement, (req, res) => {
+    const { user, organization } = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const target = store.users.find((u) => u.id === id && u.organization_id === organization.id);
+    if (!target) return sendError(res, 404, 'USER_NOT_FOUND', 'User not found.');
+
+    const prevStatus = target.status;
+    target.status = 'ACTIVE';
+    target.updated_at = nowIso();
+
+    recordAudit(res, {
+      organization_id: organization.id,
+      client_id: null,
+      user_id: user.id,
+      role_code: user.role,
+      action: 'USER_ACTIVATED',
+      entity_type: 'user',
+      entity_id: String(target.id),
+      before_json: { status: prevStatus },
+      after_json: { status: 'ACTIVE' },
+    });
+    return sendOk(res, { id: target.id, status: 'ACTIVE' });
+  });
+
+  // -------------------------------------------------------------------------
+  // Phase 2: Cases Register, Details, Feedback, Notes, Lock, Export
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/cases/facets', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    let scoped = store.cases.filter((c) => c.organization_id === auth.organization.id);
+    if (auth.user.role !== 'MANAGEMENT') {
+      scoped = scoped.filter(
+        (c) => auth.authorizedClientIds.includes(c.client_id) && c.current_owner_id === auth.user.id
+      );
+    }
+    const buckets = Array.from(new Set(scoped.map((c) => c.bucket))).sort();
+    const cities = Array.from(new Set(scoped.map((c) => c.city))).sort();
+    const owners =
+      auth.user.role === 'MANAGEMENT'
+        ? store.users
+            .filter((u) => u.organization_id === auth.organization.id && u.role === 'EMPLOYEE' && u.status === 'ACTIVE')
+            .map((u) => ({ id: u.id, full_name: u.full_name, employee_code: u.employee_code }))
+            .sort((a, b) => a.full_name.localeCompare(b.full_name))
+        : [];
+    return sendOk(res, { buckets, cities, owners });
+  });
+
+  app.get('/api/v1/cases/export', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const filtered = filterCases(req, auth).sort(
+      (a, b) => Number(b.principal_outstanding) - Number(a.principal_outstanding) || a.agreement_id.localeCompare(b.agreement_id)
+    );
+    const filename = `mahavtaar_cases_${new Date().toISOString().slice(0, 10)}.csv`;
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: null,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'CASES_EXPORTED',
+      entity_type: 'export_log',
+      entity_id: filename,
+      before_json: null,
+      after_json: { row_count: filtered.length },
+    });
+
+    const lines = [
+      [
+        'Agreement ID', 'Client', 'Customer Name', 'Mobile Number', 'City', 'Bucket',
+        'EMI Amount', 'Principal Outstanding', 'Approx Foreclosure', 'Owner',
+        'Case Status', 'Settlement Status', 'Latest Feedback',
+      ]
+        .map(csvEscape)
+        .join(','),
+    ];
+    for (const c of filtered) {
+      const h = hydrateCaseRow(c);
+      lines.push(
+        [
+          h.agreement_id, h.client_name, h.customer_name, h.mobile_number, h.city, h.bucket,
+          h.emi_amount, h.principal_outstanding, h.approximate_foreclosure_amount,
+          h.owner_name ?? 'Unassigned', h.case_status, h.settlement_status, h.last_feedback_text ?? '',
+        ]
+          .map(csvEscape)
+          .join(',')
+      );
+    }
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(lines.join('\n'));
+  });
+
+  app.get('/api/v1/cases', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const perPage = Math.min(200, Math.max(1, Number(req.query.per_page ?? 25) || 25));
+    const sortKey = String(req.query.sort ?? 'principal_outstanding');
+    const sortOrder = String(req.query.order ?? 'desc').toLowerCase() === 'asc' ? 1 : -1;
+
+    const filtered = filterCases(req, auth);
+    const total = filtered.length;
+    const totalPos = sumDecimalStrings(filtered.map((c) => c.principal_outstanding));
+
+    const sorted = [...filtered].sort((a, b) => {
+      if (sortKey === 'principal_outstanding' || sortKey === 'emi_amount' || sortKey === 'approximate_foreclosure_amount') {
+        const diff = Number(a[sortKey]) - Number(b[sortKey]);
+        if (diff !== 0) return diff * sortOrder;
+      } else if (sortKey === 'agreement_id' || sortKey === 'customer_name' || sortKey === 'city' || sortKey === 'bucket' || sortKey === 'updated_at') {
+        const cmp = String(a[sortKey]).localeCompare(String(b[sortKey]));
+        if (cmp !== 0) return cmp * sortOrder;
+      }
+      return a.agreement_id.localeCompare(b.agreement_id);
+    });
+
+    const offset = (page - 1) * perPage;
+    const pageRows = sorted.slice(offset, offset + perPage).map(hydrateCaseRow);
+
+    return sendOk(res, pageRows, {
+      page,
+      per_page: perPage,
+      total,
+      total_pos: totalPos,
+    });
+  });
+
+  app.get('/api/v1/cases/:id', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const caseRec = store.cases.find((c) => c.id === id && c.organization_id === auth.organization.id);
+    if (!caseRec) return sendError(res, 404, 'CASE_NOT_FOUND', 'Case record not found.');
+
+    if (!auth.authorizedClientIds.includes(caseRec.client_id)) {
+      return sendError(res, 403, 'FORBIDDEN_CLIENT_SCOPE', 'You do not have access to this client.');
+    }
+    if (auth.user.role !== 'MANAGEMENT' && caseRec.current_owner_id !== auth.user.id) {
+      return sendError(res, 403, 'FORBIDDEN_CASE_ACCESS', 'You can only view cases currently assigned to you.');
+    }
+
+    const hydrated = hydrateCaseRow(caseRec);
+    const ownership = store.ownershipHistory
+      .filter((oh) => oh.case_id === caseRec.id)
+      .sort((a, b) => b.assigned_at.localeCompare(a.assigned_at))
+      .map((oh) => ({
+        ...oh,
+        owner_name: store.users.find((u) => u.id === oh.owner_id)?.full_name ?? 'Unknown',
+        owner_code: store.users.find((u) => u.id === oh.owner_id)?.employee_code ?? '',
+        assigned_by_name: store.users.find((u) => u.id === oh.assigned_by)?.full_name ?? 'System',
+      }));
+
+    const attributes =
+      auth.user.role === 'MANAGEMENT'
+        ? store.attributeHistory
+            .filter((ah) => ah.case_id === caseRec.id)
+            .sort((a, b) => b.effective_from.localeCompare(a.effective_from))
+            .map((ah) => ({
+              ...ah,
+              changed_by_name: store.users.find((u) => u.id === ah.changed_by)?.full_name ?? 'System',
+            }))
+        : [];
+
+    const feedback = store.feedback
+      .filter((f) => f.case_id === caseRec.id)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((f) => ({
+        ...f,
+        user_name: store.users.find((u) => u.id === f.user_id)?.full_name ?? 'User',
+        employee_code: store.users.find((u) => u.id === f.user_id)?.employee_code ?? '',
+      }));
+
+    const notes = store.notes
+      .filter((n) => n.case_id === caseRec.id && (auth.user.role === 'MANAGEMENT' || n.visibility === 'ALL_AUTHORIZED'))
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((n) => ({
+        ...n,
+        user_name: store.users.find((u) => u.id === n.user_id)?.full_name ?? 'User',
+        user_role: store.users.find((u) => u.id === n.user_id)?.role ?? 'EMPLOYEE',
+      }));
+
+    const audits =
+      auth.user.role === 'MANAGEMENT'
+        ? store.auditLogs.filter((a) => a.entity_type === 'case' && a.entity_id === String(caseRec.id)).slice(0, 50)
+        : [];
+
+    const caseReleases = store.releaseRequests
+      .filter((rr) => rr.case_id === caseRec.id && rr.organization_id === auth.organization.id)
+      .sort((a, b) => b.submitted_at.localeCompare(a.submitted_at))
+      .map((rr) => ({
+        ...rr,
+        requested_by_name: store.users.find((u) => u.id === rr.requested_by)?.full_name ?? 'User',
+        decision_by_name: rr.decision_by ? store.users.find((u) => u.id === rr.decision_by)?.full_name ?? null : null,
+        events: store.releaseEvents.filter((ev) => ev.release_request_id === rr.id).map((ev) => ({
+          ...ev,
+          actor_name: store.users.find((u) => u.id === ev.actor_id)?.full_name ?? 'User',
+        })),
+      }));
+
+    const caseTransfers = store.transferItems
+      .filter((ti) => ti.case_id === caseRec.id && ti.organization_id === auth.organization.id)
+      .map((ti) => {
+        const tr = store.transferRequests.find((t) => t.id === ti.transfer_request_id);
+        if (!tr) return null;
+        return {
+          ...tr,
+          requesting_user_name: store.users.find((u) => u.id === tr.requesting_user_id)?.full_name ?? 'User',
+          receiving_user_name: store.users.find((u) => u.id === tr.receiving_user_id)?.full_name ?? 'User',
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+    const casePayments = store.paymentTransactions
+      .filter((pt) => pt.case_id === caseRec.id && pt.organization_id === auth.organization.id)
+      .filter((pt) => auth.user.role === 'MANAGEMENT' || pt.attributed_owner_id === auth.user.id)
+      .sort((a, b) => (b.payment_ts ?? b.created_at).localeCompare(a.payment_ts ?? a.created_at))
+      .map(hydratePaymentTx);
+
+    const activeSettlement = store.caseSettlements.find(
+      (s) => s.case_id === caseRec.id && s.organization_id === auth.organization.id && s.is_active
+    );
+    const settlement = activeSettlement
+      ? {
+          ...activeSettlement,
+          confirmed_by_name:
+            store.users.find((u) => u.id === activeSettlement.confirmed_by)?.full_name ?? 'Management',
+        }
+      : null;
+
+    const activeRollback =
+      store.rollbackCases.find(
+        (rb) => rb.case_id === caseRec.id && rb.organization_id === auth.organization.id && rb.is_active
+      ) ?? null;
+
+    return sendOk(res, {
+      case: hydrated,
+      ownership_history: ownership,
+      attribute_history: attributes,
+      feedback,
+      notes,
+      audit_logs: audits,
+      release_requests: caseReleases,
+      transfer_requests: caseTransfers,
+      payments: casePayments,
+      settlement,
+      rollback_case: activeRollback
+        ? {
+            ...activeRollback,
+            rollback_executive_name:
+              store.users.find((u) => u.id === activeRollback.current_rollback_executive_id)?.full_name ?? null,
+            rollback_executive_code:
+              store.users.find((u) => u.id === activeRollback.current_rollback_executive_id)?.employee_code ?? null,
+            original_owner_name:
+              store.users.find((u) => u.id === activeRollback.original_owner_id)?.full_name ?? null,
+            original_owner_code:
+              store.users.find((u) => u.id === activeRollback.original_owner_id)?.employee_code ?? null,
+          }
+        : null,
+    });
+  });
+
+  app.post('/api/v1/cases/:id/feedback', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const caseRec = store.cases.find((c) => c.id === id && c.organization_id === auth.organization.id);
+    if (!caseRec) return sendError(res, 404, 'CASE_NOT_FOUND', 'Case record not found.');
+
+    if (!auth.authorizedClientIds.includes(caseRec.client_id)) {
+      return sendError(res, 403, 'FORBIDDEN_CLIENT_SCOPE', 'You do not have access to this client.');
+    }
+    if (auth.user.role !== 'MANAGEMENT' && caseRec.current_owner_id !== auth.user.id) {
+      return sendError(res, 403, 'FORBIDDEN_CASE_ACCESS', 'You can only add feedback to your assigned cases.');
+    }
+
+    const contactStatus = String(req.body?.contact_status ?? '').trim().toUpperCase();
+    const feedbackCode = String(req.body?.feedback_code ?? 'FIELD_VISIT').trim();
+    const remarks = String(req.body?.remarks ?? '').trim();
+    const followUp = String(req.body?.next_follow_up_at ?? '').trim() || null;
+    const validStatuses = ['CONTACTED', 'NOT_REACHABLE', 'WRONG_NUMBER', 'PROMISE_TO_PAY', 'DISPUTE', 'REFUSED', 'OTHER'];
+
+    const fields: Record<string, string> = {};
+    if (!validStatuses.includes(contactStatus)) fields.contact_status = 'Select a valid contact status.';
+    if (!remarks) fields.remarks = 'Remarks are required.';
+    if (Object.keys(fields).length > 0) return sendError(res, 422, 'VALIDATION_ERROR', 'Please provide valid feedback details.', fields);
+
+    const fb = {
+      id: store.nextFeedbackId++,
+      organization_id: auth.organization.id,
+      client_id: caseRec.client_id,
+      case_id: caseRec.id,
+      user_id: auth.user.id,
+      contact_status: contactStatus,
+      feedback_code: feedbackCode,
+      remarks,
+      next_follow_up_at: followUp,
+      created_at: nowIso(),
+    };
+    store.feedback.push(fb);
+    caseRec.last_feedback_text = `${contactStatus}: ${remarks}`.slice(0, 255);
+    caseRec.last_feedback_at = fb.created_at;
+    caseRec.updated_at = fb.created_at;
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: caseRec.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'CASE_FEEDBACK_ADDED',
+      entity_type: 'case',
+      entity_id: String(caseRec.id),
+      before_json: null,
+      after_json: { contact_status: contactStatus, remarks },
+    });
+
+    return sendOk(res, fb, undefined, 201);
+  });
+
+  app.post('/api/v1/cases/:id/notes', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const caseRec = store.cases.find((c) => c.id === id && c.organization_id === auth.organization.id);
+    if (!caseRec) return sendError(res, 404, 'CASE_NOT_FOUND', 'Case record not found.');
+    if (auth.user.role !== 'MANAGEMENT' && caseRec.current_owner_id !== auth.user.id) {
+      return sendError(res, 403, 'FORBIDDEN_CASE_ACCESS', 'You can only add notes to your assigned cases.');
+    }
+
+    const noteText = String(req.body?.note_text ?? '').trim();
+    const visibility =
+      auth.user.role === 'MANAGEMENT' && req.body?.visibility === 'MANAGEMENT_ONLY'
+        ? 'MANAGEMENT_ONLY'
+        : 'ALL_AUTHORIZED';
+    if (!noteText) return sendError(res, 422, 'VALIDATION_ERROR', 'Note text is required.', { note_text: 'Note text is required.' });
+
+    const note = {
+      id: store.nextNoteId++,
+      organization_id: auth.organization.id,
+      client_id: caseRec.client_id,
+      case_id: caseRec.id,
+      user_id: auth.user.id,
+      visibility,
+      note_text: noteText,
+      created_at: nowIso(),
+    } as const;
+    store.notes.push(note);
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: caseRec.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'CASE_NOTE_ADDED',
+      entity_type: 'case',
+      entity_id: String(caseRec.id),
+      before_json: null,
+      after_json: { visibility, note_text: noteText },
+    });
+
+    return sendOk(res, note, undefined, 201);
+  });
+
+  app.post('/api/v1/cases/:id/lock', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const caseRec = store.cases.find((c) => c.id === id && c.organization_id === auth.organization.id);
+    if (!caseRec) return sendError(res, 404, 'CASE_NOT_FOUND', 'Case not found.');
+    const before = { is_locked: caseRec.is_locked };
+    caseRec.is_locked = true;
+    caseRec.row_version++;
+    caseRec.updated_at = nowIso();
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: caseRec.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'CASE_LOCKED',
+      entity_type: 'case',
+      entity_id: String(caseRec.id),
+      before_json: before,
+      after_json: { is_locked: true },
+    });
+    return sendOk(res, { id: caseRec.id, is_locked: true });
+  });
+
+  app.post('/api/v1/cases/:id/unlock', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const caseRec = store.cases.find((c) => c.id === id && c.organization_id === auth.organization.id);
+    if (!caseRec) return sendError(res, 404, 'CASE_NOT_FOUND', 'Case not found.');
+    const before = { is_locked: caseRec.is_locked };
+    caseRec.is_locked = false;
+    caseRec.row_version++;
+    caseRec.updated_at = nowIso();
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: caseRec.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'CASE_UNLOCKED',
+      entity_type: 'case',
+      entity_id: String(caseRec.id),
+      before_json: before,
+      after_json: { is_locked: false },
+    });
+    return sendOk(res, { id: caseRec.id, is_locked: false });
+  });
+
+  // -------------------------------------------------------------------------
+  // Phase 2: Master Allocation Imports
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/imports', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const perPage = Math.min(200, Math.max(1, Number(req.query.per_page ?? 25) || 25));
+
+    const list = store.importBatches
+      .filter((b) => b.organization_id === auth.organization.id)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((b) => ({
+        ...b,
+        client_name: store.clients.find((c) => c.id === b.client_id)?.name ?? 'Client',
+        client_code: store.clients.find((c) => c.id === b.client_id)?.code ?? '',
+        uploaded_by_name: store.users.find((u) => u.id === b.uploaded_by)?.full_name ?? 'User',
+      }));
+
+    const total = list.length;
+    const offset = (page - 1) * perPage;
+    return sendOk(res, list.slice(offset, offset + perPage), { page, per_page: perPage, total });
+  });
+
+  app.get('/api/v1/imports/template', requireAuth(false), requireManagement, (_req, res) => {
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="master_allocation_template.csv"');
+    const lines = [
+      'agreement_id,customer_name,mobile_number,city,bucket,emi_amount,principal_outstanding,approximate_foreclosure_amount',
+      '187329802,Ravi Kumar 1,9826011001,Indore,B2,12500.00,348500.00,362440.00',
+      '199001122,Ananya Verma,9826099112,Bhopal,B1,9200.00,215000.00,224500.00',
+    ];
+    return res.send(lines.join('\n'));
+  });
+
+  app.post('/api/v1/imports/master/upload', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const clientId = Number(req.body?.client_id ?? 0);
+    const fileName = String(req.body?.file_name ?? 'master_upload.csv').trim();
+    const rows = Array.isArray(req.body?.rows) ? (req.body.rows as Array<Record<string, string>>) : [];
+    const allowDuplicate = Boolean(req.body?.allow_duplicate_file);
+    const overrideReason = String(req.body?.duplicate_override_reason ?? '').trim();
+
+    if (!clientId || !store.clients.some((c) => c.id === clientId && c.organization_id === auth.organization.id)) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Select a valid financial client.');
+    }
+    if (rows.length === 0) {
+      return sendError(res, 422, 'EMPTY_IMPORT', 'Uploaded file contains no data rows.');
+    }
+
+    const fileHash = crypto.createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+    const dupBatch = store.importBatches.find(
+      (b) =>
+        b.organization_id === auth.organization.id &&
+        b.client_id === clientId &&
+        b.file_hash === fileHash &&
+        (b.status === 'COMPLETED' || b.status === 'COMPLETED_WITH_ERRORS')
+    );
+    if (dupBatch && (!allowDuplicate || !overrideReason)) {
+      return sendError(
+        res,
+        409,
+        'DUPLICATE_FILE_DETECTED',
+        'This exact file was already imported for this client. Provide an override reason to continue.'
+      );
+    }
+
+    const batchId = store.nextImportBatchId++;
+    const batch = {
+      id: batchId,
+      organization_id: auth.organization.id,
+      client_id: clientId,
+      import_type: 'MASTER_ALLOCATION' as const,
+      original_filename: fileName.slice(0, 255),
+      file_hash: fileHash,
+      duplicate_override_reason: overrideReason || null,
+      status: 'UPLOADED' as const,
+      column_mapping: {},
+      total_rows: rows.length,
+      valid_rows: 0,
+      error_rows: 0,
+      duplicate_rows: 0,
+      new_cases_count: 0,
+      updated_cases_count: 0,
+      skipped_unchanged_count: 0,
+      uploaded_by: auth.user.id,
+      confirmed_by: null,
+      confirmed_at: null,
+      completed_at: null,
+      created_at: nowIso(),
+    };
+    store.importBatches.push(batch);
+
+    rows.forEach((raw, idx) => {
+      store.importRows.push({
+        id: store.nextImportRowId++,
+        batch_id: batchId,
+        row_number: idx + 1,
+        agreement_id: null,
+        row_hash: null,
+        action_type: 'INSERT',
+        raw_json: raw,
+        diff_json: null,
+      });
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: clientId,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'MASTER_IMPORT_UPLOADED',
+      entity_type: 'import_batch',
+      entity_id: String(batchId),
+      before_json: null,
+      after_json: { file_name: fileName, total_rows: rows.length },
+    });
+
+    return sendOk(
+      res,
+      {
+        batch_id: batchId,
+        detected_headers: Object.keys(rows[0] ?? {}),
+        total_rows: rows.length,
+      },
+      undefined,
+      201
+    );
+  });
+
+  app.post('/api/v1/imports/:id/validate', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const batchId = Number(req.params.id);
+    const batch = store.importBatches.find((b) => b.id === batchId && b.organization_id === auth.organization.id);
+    if (!batch) return sendError(res, 404, 'IMPORT_NOT_FOUND', 'Import batch not found.');
+
+    const mapping = (req.body?.mapping ?? {}) as Record<string, string>;
+    batch.column_mapping = mapping;
+
+    // Clear prior validation errors
+    store.importErrors = store.importErrors.filter((e) => e.batch_id !== batchId);
+
+    const rows = store.importRows.filter((r) => r.batch_id === batchId);
+    const seenIds = new Set<string>();
+    let newCount = 0;
+    let updateCount = 0;
+    let skipCount = 0;
+    let dupCount = 0;
+    let errCount = 0;
+
+    for (const row of rows) {
+      const getVal = (field: string) => String(row.raw_json[mapping[field] ?? field] ?? '').trim();
+      const aid = getVal('agreement_id');
+      const name = getVal('customer_name');
+      const mobile = getVal('mobile_number').replace(/\D+/g, '');
+      const city = getVal('city');
+      const bucket = getVal('bucket');
+      const emiRaw = getVal('emi_amount').replace(/,/g, '');
+      const posRaw = getVal('principal_outstanding').replace(/,/g, '');
+      const fcRaw = getVal('approximate_foreclosure_amount').replace(/,/g, '');
+
+      if (!aid) {
+        errCount++;
+        row.action_type = 'ERROR';
+        row.agreement_id = null;
+        store.importErrors.push({
+          id: store.nextImportErrorId++,
+          batch_id: batchId,
+          row_number: row.row_number,
+          agreement_id: null,
+          field_name: 'agreement_id',
+          error_code: 'MISSING_AGREEMENT_ID',
+          error_message: 'Agreement ID is required.',
+          raw_row_json: row.raw_json,
+        });
+        continue;
+      }
+
+      row.agreement_id = aid;
+      if (seenIds.has(aid)) {
+        dupCount++;
+        row.action_type = 'DUPLICATE';
+        store.importErrors.push({
+          id: store.nextImportErrorId++,
+          batch_id: batchId,
+          row_number: row.row_number,
+          agreement_id: aid,
+          field_name: 'agreement_id',
+          error_code: 'DUPLICATE_IN_FILE',
+          error_message: `Duplicate Agreement ID ${aid} in uploaded file.`,
+          raw_row_json: row.raw_json,
+        });
+        continue;
+      }
+      seenIds.add(aid);
+
+      const isDec = (s: string) => /^\d+(\.\d{1,2})?$/.test(s);
+      if (!name || mobile.length !== 10 || !city || !bucket || !isDec(emiRaw) || !isDec(posRaw)) {
+        errCount++;
+        row.action_type = 'ERROR';
+        store.importErrors.push({
+          id: store.nextImportErrorId++,
+          batch_id: batchId,
+          row_number: row.row_number,
+          agreement_id: aid,
+          field_name: 'row',
+          error_code: 'INVALID_ROW_DATA',
+          error_message: 'Required fields missing, mobile not 10 digits, or invalid decimal amount.',
+          raw_row_json: row.raw_json,
+        });
+        continue;
+      }
+
+      const emiNorm = toDecimalString(emiRaw);
+      const posNorm = toDecimalString(posRaw);
+      const fcNorm = fcRaw && isDec(fcRaw) ? toDecimalString(fcRaw) : '0.00';
+      row.row_hash = crypto
+        .createHash('sha256')
+        .update([aid, name, mobile, city, bucket, emiNorm, posNorm, fcNorm].join('|'))
+        .digest('hex');
+
+      const existing = store.cases.find(
+        (c) => c.organization_id === auth.organization.id && c.client_id === batch.client_id && c.agreement_id === aid
+      );
+
+      if (!existing) {
+        newCount++;
+        row.action_type = 'INSERT';
+        row.diff_json = null;
+      } else {
+        const diffs: Record<string, { old: string; new: string }> = {};
+        const compare: Array<[keyof CaseRecord, string]> = [
+          ['customer_name', name],
+          ['mobile_number', mobile],
+          ['city', city],
+          ['bucket', bucket],
+          ['emi_amount', emiNorm],
+          ['principal_outstanding', posNorm],
+          ['approximate_foreclosure_amount', fcNorm],
+        ];
+        for (const [fld, newVal] of compare) {
+          const oldVal = String(existing[fld]);
+          if (oldVal !== newVal) {
+            diffs[fld] = { old: oldVal, new: newVal };
+          }
+        }
+        if (Object.keys(diffs).length === 0) {
+          skipCount++;
+          row.action_type = 'SKIP_UNCHANGED';
+          row.diff_json = null;
+        } else {
+          updateCount++;
+          row.action_type = 'UPDATE';
+          row.diff_json = diffs;
+        }
+      }
+    }
+
+    batch.status = 'PREVIEWED';
+    batch.valid_rows = newCount + updateCount + skipCount;
+    batch.error_rows = errCount;
+    batch.duplicate_rows = dupCount;
+    batch.new_cases_count = newCount;
+    batch.updated_cases_count = updateCount;
+    batch.skipped_unchanged_count = skipCount;
+
+    return sendOk(res, {
+      batch: {
+        ...batch,
+        client_name: store.clients.find((c) => c.id === batch.client_id)?.name ?? 'Client',
+      },
+      errors: store.importErrors.filter((e) => e.batch_id === batchId).slice(0, 100),
+      sample_changes: rows.filter((r) => r.action_type === 'INSERT' || r.action_type === 'UPDATE').slice(0, 50),
+    });
+  });
+
+  app.get('/api/v1/imports/:id', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const batchId = Number(req.params.id);
+    const batch = store.importBatches.find((b) => b.id === batchId && b.organization_id === auth.organization.id);
+    if (!batch) return sendError(res, 404, 'IMPORT_NOT_FOUND', 'Import batch not found.');
+
+    return sendOk(res, {
+      batch: {
+        ...batch,
+        client_name: store.clients.find((c) => c.id === batch.client_id)?.name ?? 'Client',
+      },
+      errors: store.importErrors.filter((e) => e.batch_id === batchId).slice(0, 100),
+      sample_changes: store.importRows
+        .filter((r) => r.batch_id === batchId && (r.action_type === 'INSERT' || r.action_type === 'UPDATE'))
+        .slice(0, 50),
+    });
+  });
+
+  app.get('/api/v1/imports/:id/errors', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const batchId = Number(req.params.id);
+    const batch = store.importBatches.find((b) => b.id === batchId && b.organization_id === auth.organization.id);
+    if (!batch) return sendError(res, 404, 'IMPORT_NOT_FOUND', 'Import batch not found.');
+
+    const errors = store.importErrors.filter((e) => e.batch_id === batchId);
+    const lines = ['Row Number,Agreement ID,Field,Error Code,Error Message,Raw Data'];
+    for (const e of errors) {
+      lines.push(
+        [e.row_number, e.agreement_id ?? '', e.field_name ?? '', e.error_code, e.error_message, JSON.stringify(e.raw_row_json)]
+          .map(csvEscape)
+          .join(',')
+      );
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="import_errors_batch_${batchId}.csv"`);
+    return res.send(lines.join('\n'));
+  });
+
+  app.post('/api/v1/imports/:id/commit', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const batchId = Number(req.params.id);
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(`${auth.organization.id}:POST /api/v1/imports/${batchId}/commit:${idemHeader}`);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const batch = store.importBatches.find((b) => b.id === batchId && b.organization_id === auth.organization.id);
+    if (!batch || batch.status !== 'PREVIEWED') {
+      return sendError(res, 409, 'INVALID_BATCH_STATE', 'Import batch must be previewed before committing.');
+    }
+
+    const skipInvalid = Boolean(req.body?.skip_invalid_rows);
+    if ((batch.error_rows > 0 || batch.duplicate_rows > 0) && !skipInvalid) {
+      return sendError(res, 422, 'IMPORT_HAS_ERRORS', 'Batch has invalid or duplicate rows. Fix them or choose to skip invalid rows.');
+    }
+
+    const mapping = batch.column_mapping;
+    const actionable = store.importRows.filter((r) => r.batch_id === batchId && (r.action_type === 'INSERT' || r.action_type === 'UPDATE'));
+    const ts = nowIso();
+    let inserted = 0;
+    let updated = 0;
+
+    for (const r of actionable) {
+      const getVal = (f: string) => String(r.raw_json[mapping[f] ?? f] ?? '').trim();
+      const aid = r.agreement_id!;
+      const name = getVal('customer_name');
+      const mob = getVal('mobile_number').replace(/\D+/g, '');
+      const city = getVal('city');
+      const bkt = getVal('bucket');
+      const emi = toDecimalString(getVal('emi_amount'));
+      const pos = toDecimalString(getVal('principal_outstanding'));
+      const fcRaw = getVal('approximate_foreclosure_amount');
+      const fc = fcRaw ? toDecimalString(fcRaw) : '0.00';
+
+      if (r.action_type === 'INSERT') {
+        store.cases.push({
+          id: store.nextCaseId++,
+          organization_id: auth.organization.id,
+          client_id: batch.client_id,
+          agreement_id: aid,
+          customer_name: name,
+          mobile_number: mob,
+          city,
+          bucket: bkt,
+          emi_amount: emi,
+          principal_outstanding: pos,
+          approximate_foreclosure_amount: fc,
+          current_owner_id: null,
+          case_status: 'UNASSIGNED',
+          settlement_status: 'UNSETTLED',
+          is_locked: false,
+          last_feedback_text: null,
+          last_feedback_at: null,
+          import_batch_id: batchId,
+          row_version: 1,
+          created_at: ts,
+          updated_at: ts,
+        });
+        inserted++;
+      } else {
+        const existing = store.cases.find(
+          (c) => c.organization_id === auth.organization.id && c.client_id === batch.client_id && c.agreement_id === aid
+        );
+        if (existing) {
+          // Preserves current_owner_id, case_status, and ownership history!
+          existing.customer_name = name;
+          existing.mobile_number = mob;
+          existing.city = city;
+          existing.bucket = bkt;
+          existing.emi_amount = emi;
+          existing.principal_outstanding = pos;
+          existing.approximate_foreclosure_amount = fc;
+          existing.import_batch_id = batchId;
+          existing.row_version++;
+          existing.updated_at = ts;
+
+          if (r.diff_json) {
+            for (const [fieldName, pair] of Object.entries(r.diff_json)) {
+              store.attributeHistory.push({
+                id: store.nextAttrHistoryId++,
+                organization_id: auth.organization.id,
+                client_id: batch.client_id,
+                case_id: existing.id,
+                import_batch_id: batchId,
+                field_name: fieldName,
+                old_value: pair.old,
+                new_value: pair.new,
+                changed_by: auth.user.id,
+                effective_from: ts,
+              });
+            }
+          }
+          updated++;
+        }
+      }
+    }
+
+    batch.status = batch.error_rows > 0 || batch.duplicate_rows > 0 ? 'COMPLETED_WITH_ERRORS' : 'COMPLETED';
+    batch.confirmed_by = auth.user.id;
+    batch.confirmed_at = ts;
+    batch.completed_at = ts;
+
+    const result = { batch_id: batchId, status: batch.status, inserted, updated };
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: batch.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'MASTER_IMPORT_COMMITTED',
+      entity_type: 'import_batch',
+      entity_id: String(batchId),
+      before_json: null,
+      after_json: result,
+    });
+
+    const responseBody = { ok: true, data: result };
+    if (idemHeader) {
+      store.idempotencyStore.set(`${auth.organization.id}:POST /api/v1/imports/${batchId}/commit:${idemHeader}`, {
+        request_hash: reqHash,
+        response_status: 200,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(200).json(responseBody);
+  });
+
+  // -------------------------------------------------------------------------
+  // Phase 2: Saved Views
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/saved-views', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const entity = String(req.query.entity_type ?? 'cases');
+    const views = store.savedViews.filter(
+      (v) =>
+        v.organization_id === auth.organization.id &&
+        v.entity_type === entity &&
+        (v.user_id === auth.user.id || v.is_shared)
+    );
+    return sendOk(res, views);
+  });
+
+  app.post('/api/v1/saved-views', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const name = String(req.body?.name ?? '').trim();
+    const entityType = String(req.body?.entity_type ?? 'cases');
+    const isShared = auth.user.role === 'MANAGEMENT' && Boolean(req.body?.is_shared);
+    const config = (req.body?.config ?? {}) as Record<string, string>;
+    if (!name) return sendError(res, 422, 'VALIDATION_ERROR', 'View name is required.');
+
+    const view = {
+      id: store.nextSavedViewId++,
+      organization_id: auth.organization.id,
+      user_id: auth.user.id,
+      entity_type: entityType,
+      name: name.slice(0, 120),
+      is_shared: isShared,
+      config,
+      created_at: nowIso(),
+    };
+    store.savedViews.push(view);
+    return sendOk(res, view, undefined, 201);
+  });
+
+  app.delete('/api/v1/saved-views/:id', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const idx = store.savedViews.findIndex((v) => v.id === id && v.organization_id === auth.organization.id);
+    if (idx === -1) return sendError(res, 404, 'VIEW_NOT_FOUND', 'Saved view not found.');
+    if (store.savedViews[idx].user_id !== auth.user.id && auth.user.role !== 'MANAGEMENT') {
+      return sendError(res, 403, 'FORBIDDEN', 'You can only delete your own saved views.');
+    }
+    store.savedViews.splice(idx, 1);
+    return sendOk(res, { deleted: true });
+  });
+
+  // -------------------------------------------------------------------------
+  // Phase 3: Smart Distribution Engine, Bulk Assignment & Saved Strategies
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/allocations', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const perPage = Math.min(200, Math.max(1, Number(req.query.per_page ?? 25) || 25));
+
+    const list = store.allocationBatches
+      .filter((b) => b.organization_id === auth.organization.id)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((b) => ({
+        ...b,
+        client_name: b.client_id ? store.clients.find((c) => c.id === b.client_id)?.name ?? 'Client' : 'Multi-Client',
+        created_by_name: store.users.find((u) => u.id === b.created_by)?.full_name ?? 'Manager',
+      }));
+
+    const total = list.length;
+    const offset = (page - 1) * perPage;
+    return sendOk(res, list.slice(offset, offset + perPage), { page, per_page: perPage, total });
+  });
+
+  app.get('/api/v1/allocations/:id', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const batchId = Number(req.params.id);
+    const batch = store.allocationBatches.find((b) => b.id === batchId && b.organization_id === auth.organization.id);
+    if (!batch) return sendError(res, 404, 'ALLOCATION_NOT_FOUND', 'Allocation batch not found.');
+
+    return sendOk(res, {
+      batch: {
+        ...batch,
+        client_name: batch.client_id ? store.clients.find((c) => c.id === batch.client_id)?.name ?? 'Client' : 'Multi-Client',
+        created_by_name: store.users.find((u) => u.id === batch.created_by)?.full_name ?? 'Manager',
+      },
+      executives: store.allocationExecutives.get(batchId) ?? [],
+      preview_results: store.allocationPreviewResults.get(batchId) ?? [],
+      errors: store.allocationErrors.get(batchId) ?? [],
+      audit: store.allocationAudit.filter((a) => a.batch_id === batchId),
+    });
+  });
+
+  app.post('/api/v1/allocations/preview', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const method = String(req.body?.method_code ?? 'EQUAL').trim().toUpperCase() as AllocationMethodCode;
+    if (!VALID_ALLOCATION_METHODS.includes(method)) {
+      return sendError(res, 422, 'INVALID_ALLOCATION_METHOD', 'Unsupported allocation method.');
+    }
+
+    const caseIds: number[] = Array.isArray(req.body?.case_ids)
+      ? Array.from(new Set(req.body.case_ids.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n) && n > 0)))
+      : [];
+    const execIds: number[] = Array.isArray(req.body?.executive_ids)
+      ? Array.from(new Set(req.body.executive_ids.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n) && n > 0)))
+      : [];
+    const config = (req.body?.config ?? {}) as Record<string, unknown>;
+    const clientId = req.body?.client_id ? Number(req.body.client_id) : null;
+    const strategyId = req.body?.strategy_id ? Number(req.body.strategy_id) : null;
+
+    if (caseIds.length === 0 || execIds.length === 0) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Select at least one case and one active executive.');
+    }
+
+    const cases = store.cases.filter((c) => c.organization_id === auth.organization.id && caseIds.includes(c.id));
+    const execs = store.users.filter(
+      (u) => u.organization_id === auth.organization.id && u.role === 'EMPLOYEE' && u.status === 'ACTIVE' && execIds.includes(u.id)
+    );
+    if (cases.length === 0 || execs.length === 0) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'No valid cases or active executives found in organization scope.');
+    }
+
+    const sim = simulateAllocation(method, cases, execs, config);
+
+    // Validate ABC / Custom percentage totals when strictly configured
+    if (method === 'ABC_RATIO' || (method === 'CUSTOM' && config.custom_mode === 'PERCENTAGE')) {
+      const ratios = (config.ratios ?? {}) as Record<string, number>;
+      const pctSum = execs.reduce((acc, e) => acc + (Number(ratios[String(e.id)]) || 0), 0);
+      if (Math.abs(pctSum - 100) > 0.01) {
+        return sendError(res, 422, 'INVALID_RATIO_SUM', `Executive percentages must total 100% (currently ${pctSum.toFixed(2)}%).`);
+      }
+    }
+    if (method === 'LOWER_MIDDLE_UPPER' && config.lmu_mode === 'VALUE_RANGE') {
+      const low = Number(config.lmu_threshold_low ?? 0);
+      const mid = Number(config.lmu_threshold_mid ?? 0);
+      if (!Number.isFinite(low) || !Number.isFinite(mid) || low >= mid) {
+        return sendError(res, 422, 'INVALID_THRESHOLDS', 'Value-range Lower threshold must be strictly less than Middle threshold.');
+      }
+    }
+
+    const batchId = store.nextAllocationBatchId++;
+    const ts = nowIso();
+    const totalPosPaise = cases.reduce((acc, c) => acc + toPaise(c.principal_outstanding), 0n);
+    const versionsMap: Record<string, number> = {};
+    for (const a of sim.assignments) versionsMap[String(a.case.id)] = a.case.row_version;
+
+    const previewToken = computePreviewToken(
+      batchId,
+      sim.assignments.map((a) => ({ id: a.case.id, row_version: a.case.row_version })),
+      { method, config }
+    );
+
+    const previewRows = sim.assignments.map((a, idx) => {
+      const execUser = execs.find((u) => u.id === a.executive_id)!;
+      const cl = store.clients.find((c) => c.id === a.case.client_id);
+      return {
+        batch_id: batchId,
+        sequence_order: idx + 1,
+        case_id: a.case.id,
+        agreement_id: a.case.agreement_id,
+        customer_name: a.case.customer_name,
+        client_id: a.case.client_id,
+        client_name: cl?.name ?? 'Client',
+        executive_id: a.executive_id,
+        executive_name: execUser.full_name,
+        executive_code: execUser.employee_code,
+        previous_owner_id: a.case.current_owner_id,
+        group_label: a.group_label,
+        bucket: a.case.bucket,
+        city: a.case.city,
+        principal_outstanding: a.case.principal_outstanding,
+        case_row_version: a.case.row_version,
+      };
+    });
+
+    const batch = {
+      id: batchId,
+      organization_id: auth.organization.id,
+      client_id: clientId,
+      strategy_id: strategyId,
+      source_mode: (req.body?.source_mode === 'MANUAL' ? 'MANUAL' : 'ENGINE') as 'ENGINE' | 'MANUAL',
+      method_code: method,
+      original_filename: null,
+      status: 'PREVIEWED' as const,
+      config_json: config,
+      filters_json: (req.body?.filters ?? null) as Record<string, unknown> | null,
+      seed_hex: sim.seed_hex,
+      preview_token: previewToken,
+      case_versions_json: versionsMap,
+      total_selected_cases: cases.length,
+      total_selected_pos: paiseToDecimal(totalPosPaise),
+      allocated_cases_count: previewRows.length,
+      allocated_pos: sim.allocated_pos,
+      unallocated_cases_count: sim.unallocated.length + sim.excluded.length,
+      invalid_rows_count: sim.excluded.length,
+      override_capacity_violations: Boolean(config.allow_capacity_override),
+      allow_reassign_existing: Boolean(config.allow_reassign_existing),
+      imbalance_spread_pos: sim.imbalance_spread_pos,
+      imbalance_cv_pct: sim.imbalance_cv_pct,
+      created_by: auth.user.id,
+      committed_by: null,
+      previewed_at: ts,
+      committed_at: null,
+      created_at: ts,
+    };
+
+    store.allocationBatches.push(batch);
+    store.allocationExecutives.set(batchId, sim.executives);
+    store.allocationPreviewResults.set(batchId, previewRows);
+    store.allocationErrors.set(
+      batchId,
+      [...sim.excluded, ...sim.unallocated].map((x, idx) => ({
+        row_number: idx + 1,
+        agreement_id: x.agreement_id,
+        executive_identifier: '',
+        error_code: x.reason_code,
+        error_message: x.reason,
+      }))
+    );
+
+    return sendOk(
+      res,
+      {
+        batch_id: batchId,
+        preview_token: previewToken,
+        seed_hex: sim.seed_hex,
+        total_selected_cases: cases.length,
+        total_selected_pos: batch.total_selected_pos,
+        allocated_cases_count: previewRows.length,
+        allocated_pos: sim.allocated_pos,
+        executives: sim.executives,
+        excluded: sim.excluded,
+        unallocated: sim.unallocated,
+        has_capacity_violation: sim.has_capacity_violation,
+        imbalance_spread_pos: sim.imbalance_spread_pos,
+        imbalance_cv_pct: sim.imbalance_cv_pct,
+        bucket_matrix: sim.bucket_matrix,
+        city_matrix: sim.city_matrix,
+        lmu_breakdown: sim.lmu_breakdown,
+        sample_assignments: previewRows.slice(0, 60),
+      },
+      undefined,
+      201
+    );
+  });
+
+  app.post('/api/v1/allocations/bulk/preview', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const sourceMode = req.body?.source_mode === 'BULK_PASTE' ? 'BULK_PASTE' : 'BULK_UPLOAD';
+    const fileName = req.body?.file_name ? String(req.body.file_name).trim().slice(0, 255) : null;
+    const rows = Array.isArray(req.body?.rows)
+      ? (req.body.rows as Array<{ agreement_id: string; executive_identifier?: string }>)
+      : [];
+    const defaultExecutiveId = req.body?.default_executive_id ? Number(req.body.default_executive_id) : null;
+    const allowReassign = Boolean(req.body?.allow_reassign_existing);
+    const allowCapacityOverride = Boolean(req.body?.allow_capacity_override);
+    const excludeInvalidRows = Boolean(req.body?.exclude_invalid_rows);
+
+    if (rows.length === 0) {
+      return sendError(res, 422, 'EMPTY_BULK_INPUT', 'Provide at least one Agreement ID row.');
+    }
+
+    const { validAssignments, errors, executives } = validateBulkRows(
+      auth.organization.id,
+      rows,
+      defaultExecutiveId,
+      allowReassign,
+      allowCapacityOverride
+    );
+
+    const batchId = store.nextAllocationBatchId++;
+    const ts = nowIso();
+    const effectiveAssignments = errors.length > 0 && !excludeInvalidRows ? [] : validAssignments;
+    const allocPosPaise = effectiveAssignments.reduce((acc, a) => acc + toPaise(a.case.principal_outstanding), 0n);
+
+    const versionsMap: Record<string, number> = {};
+    for (const a of effectiveAssignments) versionsMap[String(a.case.id)] = a.case.row_version;
+
+    const previewToken = computePreviewToken(
+      batchId,
+      effectiveAssignments.map((a) => ({ id: a.case.id, row_version: a.case.row_version })),
+      { sourceMode, fileName, allowReassign, allowCapacityOverride }
+    );
+
+    const previewRows = effectiveAssignments.map((a, idx) => {
+      const execUser = store.users.find((u) => u.id === a.executive_id)!;
+      const cl = store.clients.find((c) => c.id === a.case.client_id);
+      return {
+        batch_id: batchId,
+        sequence_order: idx + 1,
+        case_id: a.case.id,
+        agreement_id: a.case.agreement_id,
+        customer_name: a.case.customer_name,
+        client_id: a.case.client_id,
+        client_name: cl?.name ?? 'Client',
+        executive_id: a.executive_id,
+        executive_name: execUser.full_name,
+        executive_code: execUser.employee_code,
+        previous_owner_id: a.case.current_owner_id,
+        group_label: null,
+        bucket: a.case.bucket,
+        city: a.case.city,
+        principal_outstanding: a.case.principal_outstanding,
+        case_row_version: a.case.row_version,
+      };
+    });
+
+    const batch = {
+      id: batchId,
+      organization_id: auth.organization.id,
+      client_id: null,
+      strategy_id: null,
+      source_mode: sourceMode as 'BULK_UPLOAD' | 'BULK_PASTE',
+      method_code: 'BULK_DIRECT' as const,
+      original_filename: fileName,
+      status: 'PREVIEWED' as const,
+      config_json: { allow_reassign_existing: allowReassign, allow_capacity_override: allowCapacityOverride, exclude_invalid_rows: excludeInvalidRows },
+      filters_json: null,
+      seed_hex: null,
+      preview_token: previewToken,
+      case_versions_json: versionsMap,
+      total_selected_cases: rows.length,
+      total_selected_pos: paiseToDecimal(validAssignments.reduce((acc, a) => acc + toPaise(a.case.principal_outstanding), 0n)),
+      allocated_cases_count: previewRows.length,
+      allocated_pos: paiseToDecimal(allocPosPaise),
+      unallocated_cases_count: errors.length,
+      invalid_rows_count: errors.length,
+      override_capacity_violations: allowCapacityOverride,
+      allow_reassign_existing: allowReassign,
+      imbalance_spread_pos: '0.00',
+      imbalance_cv_pct: 0,
+      created_by: auth.user.id,
+      committed_by: null,
+      previewed_at: ts,
+      committed_at: null,
+      created_at: ts,
+    };
+
+    store.allocationBatches.push(batch);
+    store.allocationExecutives.set(batchId, executives);
+    store.allocationPreviewResults.set(batchId, previewRows);
+    store.allocationErrors.set(batchId, errors);
+
+    return sendOk(
+      res,
+      {
+        batch_id: batchId,
+        preview_token: previewToken,
+        total_selected_cases: rows.length,
+        valid_cases_count: validAssignments.length,
+        allocated_cases_count: previewRows.length,
+        allocated_pos: batch.allocated_pos,
+        invalid_rows_count: errors.length,
+        can_commit: errors.length === 0 || (excludeInvalidRows && previewRows.length > 0),
+        executives,
+        errors,
+        sample_assignments: previewRows.slice(0, 60),
+      },
+      undefined,
+      201
+    );
+  });
+
+  app.post('/api/v1/allocations/:id/commit', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const batchId = Number(req.params.id);
+    const previewToken = String(req.body?.preview_token ?? '');
+
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(`${auth.organization.id}:POST /api/v1/allocations/${batchId}/commit:${idemHeader}`);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const batch = store.allocationBatches.find((b) => b.id === batchId && b.organization_id === auth.organization.id);
+    if (!batch || batch.status !== 'PREVIEWED') {
+      return sendError(res, 409, 'INVALID_BATCH_STATE', 'Batch must be in PREVIEWED state before committing.');
+    }
+    if (!batch.preview_token || batch.preview_token.length !== previewToken.length ||
+        !crypto.timingSafeEqual(Buffer.from(batch.preview_token), Buffer.from(previewToken))) {
+      return sendError(res, 409, 'PREVIEW_TOKEN_MISMATCH', 'Preview token mismatch. Please regenerate preview.');
+    }
+
+    const previewRows = store.allocationPreviewResults.get(batchId) ?? [];
+    if (previewRows.length === 0) {
+      return sendError(res, 422, 'EMPTY_ALLOCATION_PREVIEW', 'No valid assignments to commit. Resolve or exclude invalid rows first.');
+    }
+
+    // Revalidate every case row_version & eligibility immediately before atomic commit (Section 33.7)
+    const staleAgreements: string[] = [];
+    for (const pr of previewRows) {
+      const live = store.cases.find((c) => c.id === pr.case_id && c.organization_id === auth.organization.id);
+      if (!live || live.row_version !== pr.case_row_version) {
+        staleAgreements.push(pr.agreement_id);
+        continue;
+      }
+      if (live.is_locked || live.case_status === 'RESTRICTED' || live.case_status === 'RELEASE_REQUESTED' || live.case_status === 'ALREADY_PAID') {
+        staleAgreements.push(pr.agreement_id);
+      }
+    }
+
+    if (staleAgreements.length > 0) {
+      batch.status = 'INVALIDATED';
+      return sendError(
+        res,
+        409,
+        'PREVIEW_STALE',
+        'One or more selected cases changed since preview was generated. Regenerate preview before committing.',
+        { changed_agreement_ids: staleAgreements.join(', ') }
+      );
+    }
+
+    const execSnaps = store.allocationExecutives.get(batchId) ?? [];
+    if (execSnaps.some((e) => e.capacity_violated) && !batch.override_capacity_violations && !req.body?.override_capacity_violations) {
+      return sendError(res, 422, 'CAPACITY_VIOLATION', 'Capacity limit exceeded. Enable capacity override or adjust distribution.');
+    }
+
+    const ts = nowIso();
+    const assignType: AssignmentType =
+      batch.source_mode === 'BULK_UPLOAD'
+        ? 'BULK_EXCEL'
+        : batch.source_mode === 'BULK_PASTE'
+          ? 'BULK_PASTE'
+          : batch.source_mode === 'MANUAL'
+            ? 'MANUAL_ASSIGN'
+            : 'SMART_ALLOCATION';
+
+    for (const pr of previewRows) {
+      const live = store.cases.find((c) => c.id === pr.case_id)!;
+      const openOh = store.ownershipHistory.find((oh) => oh.case_id === live.id && oh.released_at === null);
+      if (openOh) openOh.released_at = ts;
+
+      store.ownershipHistory.push({
+        id: store.nextOwnershipId++,
+        organization_id: auth.organization.id,
+        client_id: live.client_id,
+        case_id: live.id,
+        owner_id: pr.executive_id,
+        assigned_at: ts,
+        released_at: null,
+        assignment_type: assignType,
+        assigned_by: auth.user.id,
+        assignment_batch_id: batchId,
+        transfer_reference: null,
+        release_reference: null,
+      });
+
+      live.current_owner_id = pr.executive_id;
+      live.case_status = 'ACTIVE';
+      live.row_version++;
+      live.updated_at = ts;
+    }
+
+    batch.status = 'COMMITTED';
+    batch.committed_by = auth.user.id;
+    batch.committed_at = ts;
+
+    const summary = {
+      batch_id: batchId,
+      status: 'COMMITTED',
+      method_code: batch.method_code,
+      source_mode: batch.source_mode,
+      allocated_cases_count: previewRows.length,
+      allocated_pos: batch.allocated_pos,
+      seed_hex: batch.seed_hex,
+    };
+
+    store.allocationAudit.unshift({
+      id: store.nextAllocationAuditId++,
+      batch_id: batchId,
+      organization_id: auth.organization.id,
+      client_id: batch.client_id,
+      operator_id: auth.user.id,
+      action: 'ALLOCATION_COMMITTED',
+      method_code: batch.method_code,
+      source_mode: batch.source_mode,
+      summary_json: summary,
+      request_id: res.locals.requestId as string,
+      created_at: ts,
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: batch.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'ALLOCATION_BATCH_COMMITTED',
+      entity_type: 'allocation_batch',
+      entity_id: String(batchId),
+      before_json: null,
+      after_json: summary,
+    });
+
+    const responseBody = { ok: true, data: summary };
+    if (idemHeader) {
+      store.idempotencyStore.set(`${auth.organization.id}:POST /api/v1/allocations/${batchId}/commit:${idemHeader}`, {
+        request_hash: reqHash,
+        response_status: 200,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(200).json(responseBody);
+  });
+
+  app.get('/api/v1/allocations/:id/sheet', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const batchId = Number(req.params.id);
+    const batch = store.allocationBatches.find((b) => b.id === batchId && b.organization_id === auth.organization.id);
+    if (!batch) return sendError(res, 404, 'ALLOCATION_NOT_FOUND', 'Allocation batch not found.');
+
+    const rows = store.allocationPreviewResults.get(batchId) ?? [];
+    const lines = ['Seq,Agreement ID,Customer Name,Client,City,Bucket,Principal Outstanding,Group,Assigned Executive,Employee Code'];
+    for (const r of rows) {
+      lines.push(
+        [
+          r.sequence_order,
+          r.agreement_id,
+          r.customer_name,
+          r.client_name,
+          r.city,
+          r.bucket,
+          r.principal_outstanding,
+          r.group_label ?? '',
+          r.executive_name,
+          r.executive_code,
+        ]
+          .map(csvEscape)
+          .join(',')
+      );
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="allocation_sheet_batch_${batchId}.csv"`);
+    return res.send(lines.join('\n'));
+  });
+
+  app.get('/api/v1/allocations/:id/errors', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const batchId = Number(req.params.id);
+    const batch = store.allocationBatches.find((b) => b.id === batchId && b.organization_id === auth.organization.id);
+    if (!batch) return sendError(res, 404, 'ALLOCATION_NOT_FOUND', 'Allocation batch not found.');
+
+    const errs = store.allocationErrors.get(batchId) ?? [];
+    const lines = ['Row Number,Agreement ID,Executive Input,Error Code,Error Message'];
+    for (const e of errs) {
+      lines.push([e.row_number, e.agreement_id, e.executive_identifier, e.error_code, e.error_message].map(csvEscape).join(','));
+    }
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="allocation_errors_batch_${batchId}.csv"`);
+    return res.send(lines.join('\n'));
+  });
+
+  app.get('/api/v1/allocations/bulk/template', requireAuth(false), requireManagement, (_req, res) => {
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="bulk_allocation_template.csv"');
+    const lines = [
+      'agreement_id,executive_name',
+      '180100731,Rahul Verma',
+      '180101462,EMP-DEMO-02',
+    ];
+    return res.send(lines.join('\n'));
+  });
+
+  app.get('/api/v1/allocation-strategies', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const list = store.allocationStrategies
+      .filter((s) => s.organization_id === auth.organization.id)
+      .map((s) => ({
+        ...s,
+        created_by_name: store.users.find((u) => u.id === s.created_by)?.full_name ?? 'Manager',
+      }));
+    return sendOk(res, list);
+  });
+
+  app.post('/api/v1/allocation-strategies', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const name = String(req.body?.name ?? '').trim();
+    const method = String(req.body?.method_code ?? '').trim().toUpperCase() as AllocationMethodCode;
+    const config = (req.body?.config ?? {}) as Record<string, unknown>;
+    const filters = (req.body?.filters ?? null) as Record<string, unknown> | null;
+
+    if (!name || !VALID_ALLOCATION_METHODS.includes(method)) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Strategy name and valid method_code are required.');
+    }
+
+    const created = {
+      id: store.nextAllocationStrategyId++,
+      organization_id: auth.organization.id,
+      name: name.slice(0, 150),
+      description: req.body?.description ? String(req.body.description).trim().slice(0, 255) : null,
+      method_code: method,
+      config,
+      filters,
+      is_shared: Boolean(req.body?.is_shared ?? true),
+      is_demo: false,
+      created_by: auth.user.id,
+      created_at: nowIso(),
+    };
+    store.allocationStrategies.unshift(created);
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: null,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'ALLOCATION_STRATEGY_SAVED',
+      entity_type: 'allocation_strategy',
+      entity_id: String(created.id),
+      before_json: null,
+      after_json: { name: created.name, method_code: created.method_code },
+    });
+    return sendOk(res, created, undefined, 201);
+  });
+
+  app.delete('/api/v1/allocation-strategies/:id', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const idx = store.allocationStrategies.findIndex((s) => s.id === id && s.organization_id === auth.organization.id);
+    if (idx === -1) return sendError(res, 404, 'STRATEGY_NOT_FOUND', 'Saved strategy not found.');
+    store.allocationStrategies.splice(idx, 1);
+    return sendOk(res, { deleted: true });
+  });
+
+  // -------------------------------------------------------------------------
+  // Phase 4: Release Requests, Ready-to-Assign Pool & Transfers
+  // -------------------------------------------------------------------------
+  function hydrateReleaseRequest(rr: ReleaseRequestRecord) {
+    const c = store.cases.find((ca) => ca.id === rr.case_id);
+    const cl = store.clients.find((cli) => cli.id === rr.client_id);
+    const reqUser = store.users.find((u) => u.id === rr.requested_by);
+    const decUser = rr.decision_by ? store.users.find((u) => u.id === rr.decision_by) : null;
+    const openOh = store.ownershipHistory.find((oh) => oh.case_id === rr.case_id && oh.released_at === null);
+    return {
+      ...rr,
+      agreement_id: c?.agreement_id ?? '',
+      customer_name: c?.customer_name ?? '',
+      mobile_number: c?.mobile_number ?? '',
+      city: c?.city ?? '',
+      bucket: c?.bucket ?? '',
+      principal_outstanding: c?.principal_outstanding ?? '0.00',
+      emi_amount: c?.emi_amount ?? '0.00',
+      case_status: c?.case_status ?? 'ACTIVE',
+      last_feedback_at: c?.last_feedback_at ?? null,
+      client_name: cl?.name ?? '',
+      client_code: cl?.code ?? '',
+      requested_by_name: reqUser?.full_name ?? 'User',
+      requested_by_code: reqUser?.employee_code ?? '',
+      decision_by_name: decUser?.full_name ?? null,
+      current_assigned_at: openOh?.assigned_at ?? null,
+    };
+  }
+
+  function approveReleaseInMemory(res: Response, auth: AuthContext, requestId: number, decisionReason: string | null) {
+    const rr = store.releaseRequests.find((r) => r.id === requestId && r.organization_id === auth.organization.id);
+    if (!rr) {
+      return { error: [404, 'RELEASE_NOT_FOUND', `Release request #${requestId} not found.`] as const };
+    }
+    if (rr.requested_by === auth.user.id) {
+      return { error: [403, 'SELF_APPROVAL_FORBIDDEN', 'Management cannot approve their own release request.'] as const };
+    }
+    if (rr.status !== 'PENDING' && rr.status !== 'NEEDS_CLARIFICATION') {
+      return { error: [409, 'INVALID_STATE_TRANSITION', `Release request #${requestId} cannot be approved from status ${rr.status}.`] as const };
+    }
+
+    const c = store.cases.find((ca) => ca.id === rr.case_id && ca.organization_id === auth.organization.id);
+    if (!c || c.case_status !== 'RELEASE_REQUESTED') {
+      return { error: [409, 'CASE_STATE_CONFLICT', 'Case is no longer in RELEASE_REQUESTED status.'] as const };
+    }
+    if (c.is_locked || c.settlement_status === 'CONFIRMED_SETTLED') {
+      return { error: [409, 'CASE_LOCKED_OR_SETTLED', 'Locked or settled cases cannot move into Ready to Assign.'] as const };
+    }
+
+    const ts = nowIso();
+    const prevOwner = c.current_owner_id;
+    const openOh = store.ownershipHistory.find((oh) => oh.case_id === c.id && oh.released_at === null);
+    if (openOh) {
+      openOh.released_at = ts;
+      openOh.release_reference = rr.id;
+    }
+
+    c.current_owner_id = null;
+    c.case_status = 'READY_TO_ASSIGN';
+    c.row_version++;
+    c.updated_at = ts;
+
+    rr.status = 'APPROVED';
+    rr.decision_by = auth.user.id;
+    rr.decision_reason = decisionReason || 'Approved by management; moved to Ready to Assign.';
+    rr.decided_at = ts;
+    rr.updated_at = ts;
+
+    store.releaseEvents.push({
+      id: store.nextReleaseEventId++,
+      release_request_id: rr.id,
+      organization_id: auth.organization.id,
+      actor_id: auth.user.id,
+      event_type: 'APPROVED',
+      message: rr.decision_reason,
+      created_at: ts,
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: c.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'RELEASE_REQUEST_APPROVED',
+      entity_type: 'release_request',
+      entity_id: String(rr.id),
+      before_json: { case_id: c.id, owner_id: prevOwner, case_status: 'RELEASE_REQUESTED' },
+      after_json: { case_id: c.id, owner_id: null, case_status: 'READY_TO_ASSIGN' },
+    });
+
+    return { result: { id: rr.id, case_id: c.id, agreement_id: c.agreement_id, status: 'APPROVED' } };
+  }
+
+  function hydrateTransferRequest(tr: TransferRequestRecord) {
+    const reqUser = store.users.find((u) => u.id === tr.requesting_user_id);
+    const recUser = store.users.find((u) => u.id === tr.receiving_user_id);
+    const mgmtUser = tr.management_decision_by ? store.users.find((u) => u.id === tr.management_decision_by) : null;
+    const items = store.transferItems
+      .filter((it) => it.transfer_request_id === tr.id)
+      .map((it) => {
+        const c = store.cases.find((ca) => ca.id === it.case_id);
+        const cl = store.clients.find((cli) => cli.id === it.client_id);
+        return {
+          ...it,
+          customer_name: c?.customer_name ?? '',
+          city: c?.city ?? '',
+          bucket: c?.bucket ?? '',
+          principal_outstanding: c?.principal_outstanding ?? '0.00',
+          client_name: cl?.name ?? '',
+        };
+      });
+    return {
+      ...tr,
+      requesting_user_name: reqUser?.full_name ?? 'User',
+      requesting_user_code: reqUser?.employee_code ?? '',
+      receiving_user_name: recUser?.full_name ?? 'User',
+      receiving_user_code: recUser?.employee_code ?? '',
+      management_decision_by_name: mgmtUser?.full_name ?? null,
+      items,
+    };
+  }
+
+  function executeAtomicBatchTransferInMemory(
+    auth: AuthContext,
+    tr: TransferRequestRecord
+  ): { ok: true; caseIds: number[] } | { ok: false; ineligible: string[] } {
+    const items = store.transferItems.filter((it) => it.transfer_request_id === tr.id);
+    if (items.length === 0) {
+      return { ok: false, ineligible: ['No items in batch'] };
+    }
+
+    const ineligible: string[] = [];
+    for (const it of items) {
+      const c = store.cases.find((ca) => ca.id === it.case_id && ca.organization_id === auth.organization.id);
+      if (!c) {
+        ineligible.push(`${it.agreement_id} (missing)`);
+        continue;
+      }
+      if (c.current_owner_id !== tr.requesting_user_id) {
+        ineligible.push(`${it.agreement_id} (ownership changed)`);
+      } else if (c.case_status !== 'ACTIVE') {
+        ineligible.push(`${it.agreement_id} (status ${c.case_status})`);
+      } else if (c.is_locked || c.settlement_status === 'CONFIRMED_SETTLED') {
+        ineligible.push(`${it.agreement_id} (locked or settled)`);
+      }
+    }
+
+    if (ineligible.length > 0) {
+      return { ok: false, ineligible };
+    }
+
+    const ts = nowIso();
+    for (const it of items) {
+      const c = store.cases.find((ca) => ca.id === it.case_id)!;
+      const openOh = store.ownershipHistory.find((oh) => oh.case_id === c.id && oh.released_at === null);
+      if (openOh) {
+        openOh.released_at = ts;
+        openOh.transfer_reference = tr.id;
+      }
+      store.ownershipHistory.push({
+        id: store.nextOwnershipId++,
+        organization_id: auth.organization.id,
+        client_id: c.client_id,
+        case_id: c.id,
+        owner_id: tr.receiving_user_id,
+        assigned_at: ts,
+        released_at: null,
+        assignment_type: 'TRANSFER_ACCEPTED',
+        assigned_by: auth.user.id,
+        assignment_batch_id: null,
+        transfer_reference: tr.id,
+        release_reference: null,
+      });
+      c.current_owner_id = tr.receiving_user_id;
+      c.row_version++;
+      c.updated_at = ts;
+      it.item_status = 'TRANSFERRED';
+    }
+
+    return { ok: true, caseIds: items.map((it) => it.case_id) };
+  }
+
+  app.get('/api/v1/queues/counts', requireAuth(false), (_req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    if (auth.user.role === 'MANAGEMENT') {
+      const pendingReleases = store.releaseRequests.filter(
+        (rr) => rr.organization_id === auth.organization.id && (rr.status === 'PENDING' || rr.status === 'NEEDS_CLARIFICATION')
+      ).length;
+      const readyToAssign = store.cases.filter(
+        (c) =>
+          c.organization_id === auth.organization.id &&
+          c.case_status === 'READY_TO_ASSIGN' &&
+          !c.is_locked &&
+          c.current_owner_id === null &&
+          c.settlement_status !== 'CONFIRMED_SETTLED'
+      ).length;
+      const pendingTransfers = store.transferRequests.filter(
+        (tr) => tr.organization_id === auth.organization.id && tr.status === 'PENDING_MANAGEMENT'
+      ).length;
+      const pendingPayments = store.paymentTransactions.filter(
+        (pt) => pt.organization_id === auth.organization.id && pt.decision_status === 'PENDING_REVIEW'
+      ).length;
+      const unattributedPayments = store.paymentTransactions.filter(
+        (pt) =>
+          pt.organization_id === auth.organization.id &&
+          pt.attribution_status.startsWith('EXCEPTION_')
+      ).length;
+      const activeRollbacks = store.rollbackCases.filter(
+        (rb) =>
+          rb.organization_id === auth.organization.id &&
+          rb.is_active &&
+          rb.rollback_status !== 'ROLLBACK_CLOSED'
+      ).length;
+      return sendOk(res, {
+        pending_releases: pendingReleases,
+        ready_to_assign: readyToAssign,
+        pending_transfers: pendingTransfers,
+        pending_payments: pendingPayments,
+        unattributed_payments: unattributedPayments,
+        active_rollbacks: activeRollbacks,
+      });
+    } else {
+      const pendingReleases = store.releaseRequests.filter(
+        (rr) =>
+          rr.organization_id === auth.organization.id &&
+          rr.requested_by === auth.user.id &&
+          (rr.status === 'PENDING' || rr.status === 'NEEDS_CLARIFICATION')
+      ).length;
+      const pendingTransfers = store.transferRequests.filter(
+        (tr) =>
+          tr.organization_id === auth.organization.id &&
+          tr.receiving_user_id === auth.user.id &&
+          tr.status === 'PENDING_RECIPIENT'
+      ).length;
+      const activeRollbacks = store.rollbackCases.filter(
+        (rb) =>
+          rb.organization_id === auth.organization.id &&
+          rb.is_active &&
+          rb.current_rollback_executive_id === auth.user.id &&
+          rb.rollback_status !== 'ROLLBACK_CLOSED'
+      ).length;
+      return sendOk(res, {
+        pending_releases: pendingReleases,
+        ready_to_assign: 0,
+        pending_transfers: pendingTransfers,
+        pending_payments: 0,
+        unattributed_payments: 0,
+        active_rollbacks: activeRollbacks,
+      });
+    }
+  });
+
+  app.get('/api/v1/release-reasons', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const includeInactive = auth.user.role === 'MANAGEMENT' && String(req.query.include_inactive ?? '') === '1';
+    const rows = store.releaseReasons
+      .filter((r) => r.organization_id === auth.organization.id && (includeInactive || r.is_active))
+      .sort((a, b) => Number(b.is_system_default) - Number(a.is_system_default) || a.label.localeCompare(b.label));
+    return sendOk(res, rows);
+  });
+
+  app.post('/api/v1/release-reasons', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const label = String(req.body?.label ?? '').trim();
+    if (!label || label.length > 140) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Release reason label is required (max 140 characters).', {
+        label: 'Enter a valid reason label.',
+      });
+    }
+    if (store.releaseReasons.some((r) => r.organization_id === auth.organization.id && r.label.toLowerCase() === label.toLowerCase())) {
+      return sendError(res, 409, 'DUPLICATE_REASON', 'This release reason already exists.');
+    }
+    const created = {
+      id: store.nextReleaseReasonId++,
+      organization_id: auth.organization.id,
+      label,
+      is_system_default: false,
+      is_active: true,
+      created_by: auth.user.id,
+      created_at: nowIso(),
+    };
+    store.releaseReasons.push(created);
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: null,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'RELEASE_REASON_CREATED',
+      entity_type: 'release_reason',
+      entity_id: String(created.id),
+      before_json: null,
+      after_json: { label },
+    });
+    return sendOk(res, created, undefined, 201);
+  });
+
+  app.patch('/api/v1/release-reasons/:id', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const existing = store.releaseReasons.find((r) => r.id === id && r.organization_id === auth.organization.id);
+    if (!existing) return sendError(res, 404, 'REASON_NOT_FOUND', 'Release reason not found.');
+
+    const before = { label: existing.label, is_active: existing.is_active };
+    const label = req.body?.label !== undefined ? String(req.body.label).trim() : existing.label;
+    const isActive = req.body?.is_active !== undefined ? Boolean(req.body.is_active) : existing.is_active;
+    if (!label || label.length > 140) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Valid reason label is required.');
+    }
+    existing.label = label;
+    existing.is_active = isActive;
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: null,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'RELEASE_REASON_UPDATED',
+      entity_type: 'release_reason',
+      entity_id: String(existing.id),
+      before_json: before,
+      after_json: { label, is_active: isActive },
+    });
+    return sendOk(res, existing);
+  });
+
+  app.get('/api/v1/releases', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const perPage = Math.min(200, Math.max(1, Number(req.query.per_page ?? 50) || 50));
+
+    let list = store.releaseRequests.filter((rr) => rr.organization_id === auth.organization.id);
+    if (auth.user.role !== 'MANAGEMENT') {
+      list = list.filter((rr) => rr.requested_by === auth.user.id);
+    } else {
+      const clientId = Number(req.query.client_id ?? 0);
+      if (clientId > 0) list = list.filter((rr) => rr.client_id === clientId);
+      const execId = Number(req.query.executive_id ?? 0);
+      if (execId > 0) list = list.filter((rr) => rr.requested_by === execId);
+    }
+
+    const status = String(req.query.status ?? '').trim().toUpperCase();
+    if (status === 'OPEN') {
+      list = list.filter((rr) => rr.status === 'PENDING' || rr.status === 'NEEDS_CLARIFICATION');
+    } else if (status) {
+      list = list.filter((rr) => rr.status === status);
+    }
+
+    const reason = String(req.query.reason ?? '').trim();
+    if (reason) list = list.filter((rr) => rr.reason_text === reason);
+
+    const caseId = Number(req.query.case_id ?? 0);
+    if (caseId > 0) list = list.filter((rr) => rr.case_id === caseId);
+
+    const q = String(req.query.q ?? '').trim().toLowerCase();
+    const hydratedAll = list.map(hydrateReleaseRequest);
+    const filtered = q
+      ? hydratedAll.filter(
+          (r) =>
+            r.agreement_id.toLowerCase().includes(q) ||
+            r.customer_name.toLowerCase().includes(q) ||
+            r.requested_by_name.toLowerCase().includes(q)
+        )
+      : hydratedAll;
+
+    const statusOrder: Record<string, number> = {
+      PENDING: 1,
+      NEEDS_CLARIFICATION: 2,
+      APPROVED: 3,
+      REJECTED: 4,
+      WITHDRAWN: 5,
+    };
+    const sorted = [...filtered].sort(
+      (a, b) => (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9) || b.submitted_at.localeCompare(a.submitted_at)
+    );
+    const total = sorted.length;
+    const offset = (page - 1) * perPage;
+    return sendOk(res, sorted.slice(offset, offset + perPage), { page, per_page: perPage, total });
+  });
+
+  app.get('/api/v1/releases/:id', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const rr = store.releaseRequests.find((r) => r.id === id && r.organization_id === auth.organization.id);
+    if (!rr) return sendError(res, 404, 'RELEASE_NOT_FOUND', 'Release request not found.');
+    if (auth.user.role !== 'MANAGEMENT' && rr.requested_by !== auth.user.id) {
+      return sendError(res, 403, 'FORBIDDEN_ROLE', 'You may only view your own release requests.');
+    }
+
+    const c = store.cases.find((ca) => ca.id === rr.case_id);
+    const reqUser = store.users.find((u) => u.id === rr.requested_by);
+    const decUser = rr.decision_by ? store.users.find((u) => u.id === rr.decision_by) : null;
+    const ownerUser = c?.current_owner_id ? store.users.find((u) => u.id === c.current_owner_id) : null;
+    const cl = store.clients.find((cli) => cli.id === rr.client_id);
+
+    const ownershipHistory = store.ownershipHistory
+      .filter((oh) => oh.case_id === rr.case_id)
+      .sort((a, b) => b.assigned_at.localeCompare(a.assigned_at))
+      .map((oh) => ({
+        ...oh,
+        owner_name: store.users.find((u) => u.id === oh.owner_id)?.full_name ?? 'User',
+        owner_code: store.users.find((u) => u.id === oh.owner_id)?.employee_code ?? '',
+      }));
+
+    const feedbackHistory = store.feedback
+      .filter((fb) => fb.case_id === rr.case_id)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, 15)
+      .map((fb) => ({
+        ...fb,
+        user_name: store.users.find((u) => u.id === fb.user_id)?.full_name ?? 'User',
+        employee_code: store.users.find((u) => u.id === fb.user_id)?.employee_code ?? '',
+      }));
+
+    const events = store.releaseEvents
+      .filter((ev) => ev.release_request_id === rr.id)
+      .sort((a, b) => a.created_at.localeCompare(b.created_at))
+      .map((ev) => ({
+        ...ev,
+        actor_name: store.users.find((u) => u.id === ev.actor_id)?.full_name ?? 'User',
+        actor_code: store.users.find((u) => u.id === ev.actor_id)?.employee_code ?? '',
+      }));
+
+    const releaseCasePayments = store.paymentTransactions
+      .filter((pt) => pt.case_id === rr.case_id && pt.organization_id === auth.organization.id)
+      .filter((pt) => auth.user.role === 'MANAGEMENT' || pt.attributed_owner_id === auth.user.id)
+      .sort((a, b) => (b.payment_ts ?? b.created_at).localeCompare(a.payment_ts ?? a.created_at))
+      .slice(0, 15)
+      .map(hydratePaymentTx);
+
+    return sendOk(res, {
+      request: {
+        ...rr,
+        agreement_id: c?.agreement_id ?? '',
+        customer_name: c?.customer_name ?? '',
+        mobile_number: c?.mobile_number ?? '',
+        city: c?.city ?? '',
+        bucket: c?.bucket ?? '',
+        principal_outstanding: c?.principal_outstanding ?? '0.00',
+        emi_amount: c?.emi_amount ?? '0.00',
+        approximate_foreclosure_amount: c?.approximate_foreclosure_amount ?? '0.00',
+        case_status: c?.case_status ?? 'ACTIVE',
+        settlement_status: c?.settlement_status ?? 'UNSETTLED',
+        last_feedback_text: c?.last_feedback_text ?? null,
+        last_feedback_at: c?.last_feedback_at ?? null,
+        client_name: cl?.name ?? '',
+        client_code: cl?.code ?? '',
+        requested_by_name: reqUser?.full_name ?? 'User',
+        requested_by_code: reqUser?.employee_code ?? '',
+        current_owner_name: ownerUser?.full_name ?? null,
+        current_owner_code: ownerUser?.employee_code ?? null,
+        decision_by_name: decUser?.full_name ?? null,
+      },
+      ownership_history: ownershipHistory,
+      feedback_history: feedbackHistory,
+      payment_summary: {
+        payments: releaseCasePayments,
+        note:
+          releaseCasePayments.length > 0
+            ? `${releaseCasePayments.length} payment record(s) matched to this agreement.`
+            : 'No verified payments recorded yet.',
+      },
+      events,
+    });
+  });
+
+  app.post('/api/v1/releases', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(`${auth.organization.id}:POST /api/v1/releases:${idemHeader}`);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) {
+          return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        }
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const rawIds = Array.isArray(req.body?.case_ids)
+      ? req.body.case_ids
+      : req.body?.case_id
+        ? [req.body.case_id]
+        : [];
+    const caseIds = Array.from(new Set(rawIds.map((v: unknown) => Number(v)).filter((n: number) => Number.isInteger(n) && n > 0)));
+    const reasonId = req.body?.release_reason_id ? Number(req.body.release_reason_id) : null;
+    let reasonText = String(req.body?.reason_text ?? '').trim();
+    const remarks = String(req.body?.remarks ?? '').trim();
+    const lastFeedback = String(req.body?.last_action_feedback ?? '').trim();
+
+    const fields: Record<string, string> = {};
+    if (caseIds.length === 0) fields.case_ids = 'Select at least one active case.';
+    if (!reasonId && !reasonText) fields.release_reason = 'Release reason is mandatory.';
+    if (!remarks) fields.remarks = 'Remarks are mandatory.';
+    if (!lastFeedback) fields.last_action_feedback = 'Last action / feedback is mandatory.';
+    if (Object.keys(fields).length > 0) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Please complete all mandatory release request fields.', fields);
+    }
+
+    if (reasonId) {
+      const rRow = store.releaseReasons.find(
+        (r) => r.id === reasonId && r.organization_id === auth.organization.id && r.is_active
+      );
+      if (!rRow) return sendError(res, 422, 'INVALID_RELEASE_REASON', 'Selected release reason is invalid or inactive.');
+      reasonText = rRow.label;
+    }
+
+    const targetCases: CaseRecord[] = [];
+    for (const cid of caseIds) {
+      const c = store.cases.find((ca) => ca.id === cid && ca.organization_id === auth.organization.id);
+      if (!c) return sendError(res, 404, 'CASE_NOT_FOUND', `Case #${cid} was not found.`);
+      if (!auth.authorizedClientIds.includes(c.client_id)) {
+        return sendError(res, 403, 'FORBIDDEN_CLIENT_SCOPE', `You do not have client access for Agreement ${c.agreement_id}.`);
+      }
+      if (c.current_owner_id !== auth.user.id) {
+        return sendError(res, 403, 'NOT_CASE_OWNER', `Agreement ${c.agreement_id} is not currently assigned to you.`);
+      }
+      if (c.case_status !== 'ACTIVE') {
+        return sendError(res, 409, 'INVALID_CASE_STATE', `Agreement ${c.agreement_id} must be ACTIVE to request release (current: ${c.case_status}).`);
+      }
+      if (c.is_locked || c.settlement_status === 'CONFIRMED_SETTLED') {
+        return sendError(res, 409, 'CASE_LOCKED_OR_SETTLED', `Agreement ${c.agreement_id} is locked or settled.`);
+      }
+      const inTransfer = store.transferItems.some((ti) => {
+        if (ti.case_id !== c.id) return false;
+        const tr = store.transferRequests.find((t) => t.id === ti.transfer_request_id);
+        return tr && (tr.status === 'PENDING_RECIPIENT' || tr.status === 'PENDING_MANAGEMENT');
+      });
+      if (inTransfer) {
+        return sendError(res, 409, 'CASE_IN_PENDING_TRANSFER', `Agreement ${c.agreement_id} already has an active pending transfer request.`);
+      }
+      targetCases.push(c);
+    }
+
+    const ts = nowIso();
+    const createdIds: number[] = [];
+    for (const c of targetCases) {
+      const rrId = store.nextReleaseRequestId++;
+      store.releaseRequests.push({
+        id: rrId,
+        organization_id: auth.organization.id,
+        client_id: c.client_id,
+        case_id: c.id,
+        requested_by: auth.user.id,
+        current_owner_id: c.current_owner_id!,
+        release_reason_id: reasonId,
+        reason_text: reasonText,
+        remarks,
+        last_action_feedback: lastFeedback,
+        status: 'PENDING',
+        clarification_message: null,
+        clarification_reply: null,
+        decision_by: null,
+        decision_reason: null,
+        submitted_at: ts,
+        decided_at: null,
+        created_at: ts,
+        updated_at: ts,
+      });
+      store.releaseEvents.push({
+        id: store.nextReleaseEventId++,
+        release_request_id: rrId,
+        organization_id: auth.organization.id,
+        actor_id: auth.user.id,
+        event_type: 'SUBMITTED',
+        message: `${reasonText} — ${remarks}`,
+        created_at: ts,
+      });
+      c.case_status = 'RELEASE_REQUESTED';
+      c.row_version++;
+      c.updated_at = ts;
+      createdIds.push(rrId);
+
+      recordAudit(res, {
+        organization_id: auth.organization.id,
+        client_id: c.client_id,
+        user_id: auth.user.id,
+        role_code: auth.user.role,
+        action: 'RELEASE_REQUEST_SUBMITTED',
+        entity_type: 'release_request',
+        entity_id: String(rrId),
+        before_json: { case_id: c.id, case_status: 'ACTIVE' },
+        after_json: { case_id: c.id, case_status: 'RELEASE_REQUESTED', reason: reasonText },
+      });
+    }
+
+    const responseBody = { ok: true, data: { created_ids: createdIds, count: createdIds.length } };
+    if (idemHeader) {
+      store.idempotencyStore.set(`${auth.organization.id}:POST /api/v1/releases:${idemHeader}`, {
+        request_hash: reqHash,
+        response_status: 201,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(201).json(responseBody);
+  });
+
+  app.post('/api/v1/releases/bulk-approve', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(`${auth.organization.id}:POST /api/v1/releases/bulk-approve:${idemHeader}`);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const rawIds = Array.isArray(req.body?.request_ids) ? req.body.request_ids : [];
+    const reqIds: number[] = Array.from(
+      new Set<number>(rawIds.map((v: unknown) => Number(v)).filter((n: number) => Number.isInteger(n) && n > 0))
+    );
+    if (reqIds.length === 0) return sendError(res, 422, 'VALIDATION_ERROR', 'Select at least one release request to approve.');
+
+    // Validate all before mutating any (atomic guarantee)
+    for (const rid of reqIds) {
+      const rr = store.releaseRequests.find((r) => r.id === rid && r.organization_id === auth.organization.id);
+      if (!rr) return sendError(res, 404, 'RELEASE_NOT_FOUND', `Release request #${rid} not found.`);
+      if (rr.requested_by === auth.user.id) return sendError(res, 403, 'SELF_APPROVAL_FORBIDDEN', 'Management cannot approve their own release request.');
+      if (rr.status !== 'PENDING' && rr.status !== 'NEEDS_CLARIFICATION') {
+        return sendError(res, 409, 'INVALID_STATE_TRANSITION', `Release request #${rid} cannot be approved from status ${rr.status}.`);
+      }
+      const c = store.cases.find((ca) => ca.id === rr.case_id);
+      if (!c || c.case_status !== 'RELEASE_REQUESTED' || c.is_locked || c.settlement_status === 'CONFIRMED_SETTLED') {
+        return sendError(res, 409, 'CASE_STATE_CONFLICT', `Case for release request #${rid} is no longer eligible.`);
+      }
+    }
+
+    const reason = String(req.body?.decision_reason ?? 'Bulk approved by management.').trim();
+    const items = [];
+    for (const rid of reqIds) {
+      const out = approveReleaseInMemory(res, auth, rid, reason);
+      if ('result' in out) items.push(out.result);
+    }
+
+    const responseBody = { ok: true, data: { approved_count: items.length, items } };
+    if (idemHeader) {
+      store.idempotencyStore.set(`${auth.organization.id}:POST /api/v1/releases/bulk-approve:${idemHeader}`, {
+        request_hash: reqHash,
+        response_status: 200,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(200).json(responseBody);
+  });
+
+  app.post('/api/v1/releases/:id/approve', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const reason = String(req.body?.decision_reason ?? '').trim() || null;
+    const out = approveReleaseInMemory(res, auth, id, reason);
+    if ('error' in out && out.error) {
+      const [status, code, msg] = out.error;
+      return sendError(res, status, code, msg);
+    }
+    return sendOk(res, out.result);
+  });
+
+  app.post('/api/v1/releases/:id/reject', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const reason = String(req.body?.reason ?? '').trim();
+    if (!reason) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Rejection reason is mandatory.', {
+        reason: 'Enter a clear reason for rejecting this release request.',
+      });
+    }
+    const rr = store.releaseRequests.find((r) => r.id === id && r.organization_id === auth.organization.id);
+    if (!rr) return sendError(res, 404, 'RELEASE_NOT_FOUND', 'Release request not found.');
+    if (rr.requested_by === auth.user.id) {
+      return sendError(res, 403, 'SELF_APPROVAL_FORBIDDEN', 'Management cannot reject their own release request.');
+    }
+    if (rr.status !== 'PENDING' && rr.status !== 'NEEDS_CLARIFICATION') {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', `Cannot reject release request from status ${rr.status}.`);
+    }
+
+    const ts = nowIso();
+    const prevStatus = rr.status;
+    const c = store.cases.find((ca) => ca.id === rr.case_id && ca.organization_id === auth.organization.id);
+    if (c) {
+      c.case_status = 'ACTIVE';
+      c.row_version++;
+      c.updated_at = ts;
+    }
+
+    rr.status = 'REJECTED';
+    rr.decision_by = auth.user.id;
+    rr.decision_reason = reason;
+    rr.decided_at = ts;
+    rr.updated_at = ts;
+
+    store.releaseEvents.push({
+      id: store.nextReleaseEventId++,
+      release_request_id: rr.id,
+      organization_id: auth.organization.id,
+      actor_id: auth.user.id,
+      event_type: 'REJECTED',
+      message: reason,
+      created_at: ts,
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: rr.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'RELEASE_REQUEST_REJECTED',
+      entity_type: 'release_request',
+      entity_id: String(rr.id),
+      before_json: { status: prevStatus, case_status: 'RELEASE_REQUESTED' },
+      after_json: { status: 'REJECTED', case_status: 'ACTIVE', reason },
+    });
+    return sendOk(res, { id: rr.id, status: 'REJECTED' });
+  });
+
+  app.post('/api/v1/releases/:id/clarify', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const message = String(req.body?.message ?? '').trim();
+    if (!message) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Clarification message is required.', {
+        message: 'Specify what clarification the executive needs to provide.',
+      });
+    }
+    const rr = store.releaseRequests.find((r) => r.id === id && r.organization_id === auth.organization.id);
+    if (!rr) return sendError(res, 404, 'RELEASE_NOT_FOUND', 'Release request not found.');
+    if (rr.status !== 'PENDING' && rr.status !== 'NEEDS_CLARIFICATION') {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', `Cannot request clarification from status ${rr.status}.`);
+    }
+
+    const ts = nowIso();
+    const prevStatus = rr.status;
+    rr.status = 'NEEDS_CLARIFICATION';
+    rr.clarification_message = message;
+    rr.updated_at = ts;
+
+    store.releaseEvents.push({
+      id: store.nextReleaseEventId++,
+      release_request_id: rr.id,
+      organization_id: auth.organization.id,
+      actor_id: auth.user.id,
+      event_type: 'CLARIFICATION_REQUESTED',
+      message,
+      created_at: ts,
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: rr.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'RELEASE_CLARIFICATION_REQUESTED',
+      entity_type: 'release_request',
+      entity_id: String(rr.id),
+      before_json: { status: prevStatus },
+      after_json: { status: 'NEEDS_CLARIFICATION', clarification_message: message },
+    });
+    return sendOk(res, { id: rr.id, status: 'NEEDS_CLARIFICATION' });
+  });
+
+  app.post('/api/v1/releases/:id/reply', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const reply = String(req.body?.reply ?? '').trim();
+    if (!reply) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Clarification reply is mandatory.', {
+        reply: 'Provide your clarification response.',
+      });
+    }
+    const rr = store.releaseRequests.find((r) => r.id === id && r.organization_id === auth.organization.id);
+    if (!rr) return sendError(res, 404, 'RELEASE_NOT_FOUND', 'Release request not found.');
+    if (rr.requested_by !== auth.user.id) {
+      return sendError(res, 403, 'FORBIDDEN_ROLE', 'Only the requesting employee may reply to this clarification.');
+    }
+    if (rr.status !== 'NEEDS_CLARIFICATION') {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', 'This release request is not awaiting clarification.');
+    }
+
+    const ts = nowIso();
+    rr.status = 'PENDING';
+    rr.clarification_reply = reply;
+    rr.updated_at = ts;
+
+    store.releaseEvents.push({
+      id: store.nextReleaseEventId++,
+      release_request_id: rr.id,
+      organization_id: auth.organization.id,
+      actor_id: auth.user.id,
+      event_type: 'CLARIFICATION_REPLIED',
+      message: reply,
+      created_at: ts,
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: rr.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'RELEASE_CLARIFICATION_REPLIED',
+      entity_type: 'release_request',
+      entity_id: String(rr.id),
+      before_json: { status: 'NEEDS_CLARIFICATION' },
+      after_json: { status: 'PENDING', clarification_reply: reply },
+    });
+    return sendOk(res, { id: rr.id, status: 'PENDING' });
+  });
+
+  app.post('/api/v1/releases/:id/withdraw', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const rr = store.releaseRequests.find((r) => r.id === id && r.organization_id === auth.organization.id);
+    if (!rr) return sendError(res, 404, 'RELEASE_NOT_FOUND', 'Release request not found.');
+    if (rr.requested_by !== auth.user.id) {
+      return sendError(res, 403, 'FORBIDDEN_ROLE', 'Only the requesting employee may withdraw this release request.');
+    }
+    if (rr.status !== 'PENDING' && rr.status !== 'NEEDS_CLARIFICATION') {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', `Cannot withdraw release request from status ${rr.status}.`);
+    }
+
+    const ts = nowIso();
+    const prevStatus = rr.status;
+    const c = store.cases.find((ca) => ca.id === rr.case_id && ca.organization_id === auth.organization.id);
+    if (c) {
+      c.case_status = 'ACTIVE';
+      c.row_version++;
+      c.updated_at = ts;
+    }
+    rr.status = 'WITHDRAWN';
+    rr.decided_at = ts;
+    rr.updated_at = ts;
+
+    store.releaseEvents.push({
+      id: store.nextReleaseEventId++,
+      release_request_id: rr.id,
+      organization_id: auth.organization.id,
+      actor_id: auth.user.id,
+      event_type: 'WITHDRAWN',
+      message: 'Withdrawn by requesting executive.',
+      created_at: ts,
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: rr.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'RELEASE_REQUEST_WITHDRAWN',
+      entity_type: 'release_request',
+      entity_id: String(rr.id),
+      before_json: { status: prevStatus, case_status: 'RELEASE_REQUESTED' },
+      after_json: { status: 'WITHDRAWN', case_status: 'ACTIVE' },
+    });
+    return sendOk(res, { id: rr.id, status: 'WITHDRAWN' });
+  });
+
+  app.get('/api/v1/ready-to-assign', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const perPage = Math.min(200, Math.max(1, Number(req.query.per_page ?? 25) || 25));
+
+    const eligibleCases = store.cases.filter((c) => {
+      if (c.organization_id !== auth.organization.id) return false;
+      if (c.case_status !== 'READY_TO_ASSIGN') return false;
+      if (c.is_locked || c.current_owner_id !== null || c.settlement_status === 'CONFIRMED_SETTLED') return false;
+      const hasOpenOh = store.ownershipHistory.some((oh) => oh.case_id === c.id && oh.released_at === null);
+      if (hasOpenOh) return false;
+      const hasOpenRel = store.releaseRequests.some(
+        (rr) => rr.case_id === c.id && (rr.status === 'PENDING' || rr.status === 'NEEDS_CLARIFICATION')
+      );
+      if (hasOpenRel) return false;
+      return true;
+    });
+
+    let rows = eligibleCases.map((c) => {
+      const cl = store.clients.find((cli) => cli.id === c.client_id);
+      const closedOvs = store.ownershipHistory
+        .filter((oh) => oh.case_id === c.id && oh.released_at !== null)
+        .sort((a, b) => (b.released_at ?? '').localeCompare(a.released_at ?? ''));
+      const lastOh = closedOvs[0] ?? null;
+      const prevOwner = lastOh ? store.users.find((u) => u.id === lastOh.owner_id) : null;
+      const approvedRels = store.releaseRequests
+        .filter((rr) => rr.case_id === c.id && rr.status === 'APPROVED')
+        .sort((a, b) => (b.decided_at ?? '').localeCompare(a.decided_at ?? ''));
+      const lastRel = approvedRels[0] ?? null;
+      const approvedAt = lastRel?.decided_at ?? lastOh?.released_at ?? c.updated_at;
+      const daysInPool = Math.max(0, Math.floor((Date.now() - Date.parse(approvedAt)) / 86400000));
+
+      return {
+        id: c.id,
+        agreement_id: c.agreement_id,
+        client_id: c.client_id,
+        client_name: cl?.name ?? '',
+        client_code: cl?.code ?? '',
+        customer_name: c.customer_name,
+        city: c.city,
+        bucket: c.bucket,
+        principal_outstanding: c.principal_outstanding,
+        emi_amount: c.emi_amount,
+        previous_owner_id: lastOh?.owner_id ?? null,
+        previous_owner_name: prevOwner?.full_name ?? null,
+        previous_owner_code: prevOwner?.employee_code ?? null,
+        previous_assigned_at: lastOh?.assigned_at ?? null,
+        release_reason: lastRel?.reason_text ?? 'Deactivation / Pool Release',
+        release_approved_at: approvedAt,
+        days_in_pool: daysInPool,
+      };
+    });
+
+    const clientId = Number(req.query.client_id ?? 0);
+    if (clientId > 0) rows = rows.filter((r) => r.client_id === clientId);
+    const city = String(req.query.city ?? '').trim();
+    if (city) rows = rows.filter((r) => r.city === city);
+    const bucket = String(req.query.bucket ?? '').trim();
+    if (bucket) rows = rows.filter((r) => r.bucket === bucket);
+    if (req.query.pos_min !== undefined && req.query.pos_min !== '') {
+      const min = Number(req.query.pos_min);
+      if (Number.isFinite(min)) rows = rows.filter((r) => Number(r.principal_outstanding) >= min);
+    }
+    if (req.query.pos_max !== undefined && req.query.pos_max !== '') {
+      const max = Number(req.query.pos_max);
+      if (Number.isFinite(max)) rows = rows.filter((r) => Number(r.principal_outstanding) <= max);
+    }
+    const prevOwnerId = Number(req.query.previous_owner_id ?? 0);
+    if (prevOwnerId > 0) rows = rows.filter((r) => r.previous_owner_id === prevOwnerId);
+    const relReason = String(req.query.release_reason ?? '').trim();
+    if (relReason) rows = rows.filter((r) => r.release_reason === relReason);
+    const relFrom = String(req.query.released_from ?? '').trim();
+    if (relFrom) {
+      const ms = Date.parse(`${relFrom}T00:00:00.000Z`);
+      if (Number.isFinite(ms)) rows = rows.filter((r) => Date.parse(r.release_approved_at) >= ms);
+    }
+    const relTo = String(req.query.released_to ?? '').trim();
+    if (relTo) {
+      const ms = Date.parse(`${relTo}T23:59:59.999Z`);
+      if (Number.isFinite(ms)) rows = rows.filter((r) => Date.parse(r.release_approved_at) <= ms);
+    }
+    const q = String(req.query.q ?? '').trim().toLowerCase();
+    if (q) {
+      rows = rows.filter(
+        (r) =>
+          r.agreement_id.toLowerCase().includes(q) ||
+          r.customer_name.toLowerCase().includes(q) ||
+          (r.previous_owner_name ?? '').toLowerCase().includes(q)
+      );
+    }
+
+    rows.sort((a, b) => b.days_in_pool - a.days_in_pool || Number(b.principal_outstanding) - Number(a.principal_outstanding));
+    const total = rows.length;
+    const totalPos = sumDecimalStrings(rows.map((r) => r.principal_outstanding));
+    const offset = (page - 1) * perPage;
+    return sendOk(res, rows.slice(offset, offset + perPage), {
+      page,
+      per_page: perPage,
+      total,
+      total_pos: totalPos,
+    });
+  });
+
+  app.get('/api/v1/transfers/recipients', requireAuth(false), (_req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const rows = store.users
+      .filter(
+        (u) =>
+          u.organization_id === auth.organization.id &&
+          u.status === 'ACTIVE' &&
+          u.role === 'EMPLOYEE' &&
+          u.id !== auth.user.id
+      )
+      .sort((a, b) => a.full_name.localeCompare(b.full_name))
+      .map((u) => ({
+        id: u.id,
+        employee_code: u.employee_code,
+        full_name: u.full_name,
+        city: u.city,
+        role: u.role,
+        authorized_client_ids: u.authorized_client_ids,
+      }));
+    return sendOk(res, rows);
+  });
+
+  app.get('/api/v1/transfers', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const perPage = Math.min(200, Math.max(1, Number(req.query.per_page ?? 50) || 50));
+    const scope = String(req.query.scope ?? (auth.user.role === 'MANAGEMENT' ? 'all' : 'incoming')).toLowerCase();
+    const status = String(req.query.status ?? '').trim().toUpperCase();
+    const caseId = Number(req.query.case_id ?? 0);
+
+    let list = store.transferRequests.filter((tr) => tr.organization_id === auth.organization.id);
+    if (auth.user.role !== 'MANAGEMENT') {
+      if (scope === 'incoming') {
+        list = list.filter((tr) => tr.receiving_user_id === auth.user.id);
+      } else if (scope === 'outgoing') {
+        list = list.filter((tr) => tr.requesting_user_id === auth.user.id);
+      } else {
+        list = list.filter((tr) => tr.receiving_user_id === auth.user.id || tr.requesting_user_id === auth.user.id);
+      }
+    } else {
+      if (scope === 'incoming') list = list.filter((tr) => tr.receiving_user_id === auth.user.id);
+      else if (scope === 'outgoing') list = list.filter((tr) => tr.requesting_user_id === auth.user.id);
+    }
+
+    if (status) list = list.filter((tr) => tr.status === status);
+    if (caseId > 0) {
+      const trIds = new Set(store.transferItems.filter((it) => it.case_id === caseId).map((it) => it.transfer_request_id));
+      list = list.filter((tr) => trIds.has(tr.id));
+    }
+
+    const sorted = [...list].sort((a, b) => b.created_at.localeCompare(a.created_at)).map(hydrateTransferRequest);
+    const total = sorted.length;
+    const offset = (page - 1) * perPage;
+    return sendOk(res, sorted.slice(offset, offset + perPage), { page, per_page: perPage, total });
+  });
+
+  app.post('/api/v1/transfers', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(`${auth.organization.id}:POST /api/v1/transfers:${idemHeader}`);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const receivingUserId = Number(req.body?.receiving_user_id ?? 0);
+    const reason = String(req.body?.reason ?? '').trim();
+    const rawIds = Array.isArray(req.body?.case_ids) ? req.body.case_ids : [];
+    const caseIds = Array.from(new Set(rawIds.map((v: unknown) => Number(v)).filter((n: number) => Number.isInteger(n) && n > 0)));
+
+    const fields: Record<string, string> = {};
+    if (receivingUserId <= 0 || receivingUserId === auth.user.id) fields.receiving_user_id = 'Select a valid receiving colleague.';
+    if (caseIds.length === 0) fields.case_ids = 'Select at least one active case to transfer.';
+    if (!reason) fields.reason = 'Transfer reason is mandatory.';
+    if (Object.keys(fields).length > 0) return sendError(res, 422, 'VALIDATION_ERROR', 'Please complete all transfer details.', fields);
+
+    const recipient = store.users.find(
+      (u) => u.id === receivingUserId && u.organization_id === auth.organization.id && u.status === 'ACTIVE' && u.role === 'EMPLOYEE'
+    );
+    if (!recipient) return sendError(res, 422, 'INVALID_RECIPIENT', 'Receiving employee must be an ACTIVE EMPLOYEE in your organization.');
+
+    const selectedCases: CaseRecord[] = [];
+    const involvedClientIds = new Set<number>();
+    for (const cid of caseIds) {
+      const c = store.cases.find((ca) => ca.id === cid && ca.organization_id === auth.organization.id);
+      if (!c) return sendError(res, 404, 'CASE_NOT_FOUND', `Case #${cid} was not found.`);
+      if (c.current_owner_id !== auth.user.id) {
+        return sendError(res, 403, 'NOT_CASE_OWNER', `Agreement ${c.agreement_id} is not assigned to you.`);
+      }
+      if (c.case_status !== 'ACTIVE' || c.is_locked || c.settlement_status === 'CONFIRMED_SETTLED') {
+        return sendError(res, 409, 'CASE_INELIGIBLE_FOR_TRANSFER', `Agreement ${c.agreement_id} is locked, settled, or not ACTIVE.`);
+      }
+      if (!recipient.authorized_client_ids.includes(c.client_id)) {
+        return sendError(
+          res,
+          422,
+          'RECIPIENT_CLIENT_UNAUTHORIZED',
+          `Receiving employee ${recipient.full_name} does not have client authorization for Agreement ${c.agreement_id}.`
+        );
+      }
+      selectedCases.push(c);
+      involvedClientIds.add(c.client_id);
+    }
+
+    const requiresMgmt = Array.from(involvedClientIds).some(
+      (cid) => store.clients.find((cl) => cl.id === cid)?.transfer_requires_management_approval === true
+    );
+
+    const ts = nowIso();
+    const trId = store.nextTransferRequestId++;
+    store.transferRequests.push({
+      id: trId,
+      organization_id: auth.organization.id,
+      requesting_user_id: auth.user.id,
+      receiving_user_id: receivingUserId,
+      reason,
+      status: 'PENDING_RECIPIENT',
+      requires_management_approval: requiresMgmt,
+      recipient_decision_reason: null,
+      recipient_decided_at: null,
+      management_decision_by: null,
+      management_decision_reason: null,
+      management_decided_at: null,
+      final_ownership_at: null,
+      created_at: ts,
+      updated_at: ts,
+    });
+
+    for (const c of selectedCases) {
+      store.transferItems.push({
+        id: store.nextTransferItemId++,
+        transfer_request_id: trId,
+        organization_id: auth.organization.id,
+        client_id: c.client_id,
+        case_id: c.id,
+        agreement_id: c.agreement_id,
+        case_row_version: c.row_version,
+        item_status: 'PENDING',
+        ineligible_reason: null,
+        created_at: ts,
+      });
+    }
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: null,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'TRANSFER_REQUEST_CREATED',
+      entity_type: 'transfer_request',
+      entity_id: String(trId),
+      before_json: null,
+      after_json: {
+        receiving_user_id: receivingUserId,
+        case_count: selectedCases.length,
+        requires_management_approval: requiresMgmt,
+      },
+    });
+
+    const responseBody = {
+      ok: true,
+      data: {
+        id: trId,
+        status: 'PENDING_RECIPIENT',
+        requires_management_approval: requiresMgmt,
+        cases_count: selectedCases.length,
+      },
+    };
+    if (idemHeader) {
+      store.idempotencyStore.set(`${auth.organization.id}:POST /api/v1/transfers:${idemHeader}`, {
+        request_hash: reqHash,
+        response_status: 201,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(201).json(responseBody);
+  });
+
+  app.post('/api/v1/transfers/:id/accept', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const reason = String(req.body?.reason ?? 'Accepted by receiving executive.').trim();
+    const tr = store.transferRequests.find((t) => t.id === id && t.organization_id === auth.organization.id);
+    if (!tr) return sendError(res, 404, 'TRANSFER_NOT_FOUND', 'Transfer request not found.');
+    if (tr.receiving_user_id !== auth.user.id) {
+      return sendError(res, 403, 'FORBIDDEN_ROLE', 'Only the designated receiving employee can accept this transfer.');
+    }
+    if (tr.status !== 'PENDING_RECIPIENT') {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', `Transfer request is in status ${tr.status}.`);
+    }
+
+    const ts = nowIso();
+    if (tr.requires_management_approval) {
+      tr.status = 'PENDING_MANAGEMENT';
+      tr.recipient_decision_reason = reason;
+      tr.recipient_decided_at = ts;
+      tr.updated_at = ts;
+
+      recordAudit(res, {
+        organization_id: auth.organization.id,
+        client_id: null,
+        user_id: auth.user.id,
+        role_code: auth.user.role,
+        action: 'TRANSFER_RECIPIENT_ACCEPTED_PENDING_MGMT',
+        entity_type: 'transfer_request',
+        entity_id: String(tr.id),
+        before_json: { status: 'PENDING_RECIPIENT' },
+        after_json: { status: 'PENDING_MANAGEMENT' },
+      });
+      return sendOk(res, { id: tr.id, status: 'PENDING_MANAGEMENT' });
+    }
+
+    const exec = executeAtomicBatchTransferInMemory(auth, tr);
+    if (!exec.ok) {
+      return sendError(
+        res,
+        409,
+        'TRANSFER_ITEMS_INELIGIBLE',
+        'Atomic batch transfer failed because one or more cases are no longer eligible. Resubmit without the listed agreements.',
+        { ineligible_agreements: exec.ineligible.join(', ') }
+      );
+    }
+
+    tr.status = 'ACCEPTED';
+    tr.recipient_decision_reason = reason;
+    tr.recipient_decided_at = ts;
+    tr.final_ownership_at = ts;
+    tr.updated_at = ts;
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: null,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'TRANSFER_ACCEPTED_OWNERSHIP_MOVED',
+      entity_type: 'transfer_request',
+      entity_id: String(tr.id),
+      before_json: { status: 'PENDING_RECIPIENT', owner_id: tr.requesting_user_id },
+      after_json: { status: 'ACCEPTED', owner_id: tr.receiving_user_id, case_ids: exec.caseIds },
+    });
+    return sendOk(res, { id: tr.id, status: 'ACCEPTED', transferred_count: exec.caseIds.length });
+  });
+
+  app.post('/api/v1/transfers/:id/approve', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const reason = String(req.body?.reason ?? 'Approved by management.').trim();
+    const tr = store.transferRequests.find((t) => t.id === id && t.organization_id === auth.organization.id);
+    if (!tr) return sendError(res, 404, 'TRANSFER_NOT_FOUND', 'Transfer request not found.');
+    if (tr.status !== 'PENDING_MANAGEMENT') {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', `Transfer request must be PENDING_MANAGEMENT (current: ${tr.status}).`);
+    }
+
+    const exec = executeAtomicBatchTransferInMemory(auth, tr);
+    if (!exec.ok) {
+      return sendError(
+        res,
+        409,
+        'TRANSFER_ITEMS_INELIGIBLE',
+        'Atomic batch transfer failed because one or more cases are no longer eligible. Resubmit without the listed agreements.',
+        { ineligible_agreements: exec.ineligible.join(', ') }
+      );
+    }
+
+    const ts = nowIso();
+    tr.status = 'APPROVED';
+    tr.management_decision_by = auth.user.id;
+    tr.management_decision_reason = reason;
+    tr.management_decided_at = ts;
+    tr.final_ownership_at = ts;
+    tr.updated_at = ts;
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: null,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'TRANSFER_MANAGEMENT_APPROVED',
+      entity_type: 'transfer_request',
+      entity_id: String(tr.id),
+      before_json: { status: 'PENDING_MANAGEMENT', owner_id: tr.requesting_user_id },
+      after_json: { status: 'APPROVED', owner_id: tr.receiving_user_id, case_ids: exec.caseIds },
+    });
+    return sendOk(res, { id: tr.id, status: 'APPROVED', transferred_count: exec.caseIds.length });
+  });
+
+  app.post('/api/v1/transfers/:id/reject', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const reason = String(req.body?.reason ?? '').trim();
+    if (!reason) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Rejection reason is mandatory.', {
+        reason: 'Enter a clear reason for rejecting this transfer.',
+      });
+    }
+    const tr = store.transferRequests.find((t) => t.id === id && t.organization_id === auth.organization.id);
+    if (!tr) return sendError(res, 404, 'TRANSFER_NOT_FOUND', 'Transfer request not found.');
+
+    const prevStatus = tr.status;
+    const ts = nowIso();
+    if (tr.status === 'PENDING_RECIPIENT') {
+      if (tr.receiving_user_id !== auth.user.id && auth.user.role !== 'MANAGEMENT') {
+        return sendError(res, 403, 'FORBIDDEN_ROLE', 'Only the recipient or management may reject this transfer.');
+      }
+      tr.recipient_decision_reason = reason;
+      tr.recipient_decided_at = ts;
+    } else if (tr.status === 'PENDING_MANAGEMENT') {
+      if (auth.user.role !== 'MANAGEMENT') {
+        return sendError(res, 403, 'FORBIDDEN_ROLE', 'Management authorization required.');
+      }
+      tr.management_decision_by = auth.user.id;
+      tr.management_decision_reason = reason;
+      tr.management_decided_at = ts;
+    } else {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', `Cannot reject transfer from status ${tr.status}.`);
+    }
+
+    tr.status = 'REJECTED';
+    tr.updated_at = ts;
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: null,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'TRANSFER_REJECTED',
+      entity_type: 'transfer_request',
+      entity_id: String(tr.id),
+      before_json: { status: prevStatus },
+      after_json: { status: 'REJECTED', reason },
+    });
+    return sendOk(res, { id: tr.id, status: 'REJECTED' });
+  });
+
+  app.post('/api/v1/transfers/:id/cancel', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const id = Number(req.params.id);
+    const tr = store.transferRequests.find((t) => t.id === id && t.organization_id === auth.organization.id);
+    if (!tr) return sendError(res, 404, 'TRANSFER_NOT_FOUND', 'Transfer request not found.');
+    if (tr.requesting_user_id !== auth.user.id) {
+      return sendError(res, 403, 'FORBIDDEN_ROLE', 'Only the requesting employee may cancel this transfer.');
+    }
+    if (tr.status !== 'PENDING_RECIPIENT' && tr.status !== 'PENDING_MANAGEMENT') {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', `Cannot cancel transfer from status ${tr.status}.`);
+    }
+
+    const prevStatus = tr.status;
+    tr.status = 'CANCELLED';
+    tr.updated_at = nowIso();
+    for (const it of store.transferItems) {
+      if (it.transfer_request_id === tr.id) it.item_status = 'CANCELLED';
+    }
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: null,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'TRANSFER_CANCELLED',
+      entity_type: 'transfer_request',
+      entity_id: String(tr.id),
+      before_json: { status: prevStatus },
+      after_json: { status: 'CANCELLED' },
+    });
+    return sendOk(res, { id: tr.id, status: 'CANCELLED' });
+  });
+
+  app.post('/api/v1/transfers/direct-reassign', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(`${auth.organization.id}:POST /api/v1/transfers/direct-reassign:${idemHeader}`);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const targetUserId = Number(req.body?.target_user_id ?? 0);
+    const reason = String(req.body?.reason ?? '').trim();
+    const rawIds = Array.isArray(req.body?.case_ids) ? req.body.case_ids : [];
+    const caseIds = Array.from(new Set(rawIds.map((v: unknown) => Number(v)).filter((n: number) => Number.isInteger(n) && n > 0)));
+    if (targetUserId <= 0 || caseIds.length === 0 || !reason) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Target executive, case_ids, and reason are required.');
+    }
+
+    const targetUser = store.users.find(
+      (u) => u.id === targetUserId && u.organization_id === auth.organization.id && u.status === 'ACTIVE' && u.role === 'EMPLOYEE'
+    );
+    if (!targetUser) return sendError(res, 422, 'INVALID_TARGET_EXECUTIVE', 'Target executive must be an active EMPLOYEE.');
+
+    const selectedCases: CaseRecord[] = [];
+    for (const cid of caseIds) {
+      const c = store.cases.find((ca) => ca.id === cid && ca.organization_id === auth.organization.id);
+      if (!c) return sendError(res, 404, 'CASE_NOT_FOUND', `Case #${cid} was not found.`);
+      if (c.is_locked || c.settlement_status === 'CONFIRMED_SETTLED' || c.case_status === 'RELEASE_REQUESTED') {
+        return sendError(res, 409, 'CASE_INELIGIBLE', `Agreement ${c.agreement_id} is locked, settled, or pending release.`);
+      }
+      selectedCases.push(c);
+    }
+
+    const ts = nowIso();
+    for (const c of selectedCases) {
+      const prevOwner = c.current_owner_id;
+      const prevStatus = c.case_status;
+      const openOh = store.ownershipHistory.find((oh) => oh.case_id === c.id && oh.released_at === null);
+      if (openOh) openOh.released_at = ts;
+
+      store.ownershipHistory.push({
+        id: store.nextOwnershipId++,
+        organization_id: auth.organization.id,
+        client_id: c.client_id,
+        case_id: c.id,
+        owner_id: targetUserId,
+        assigned_at: ts,
+        released_at: null,
+        assignment_type: 'MANAGEMENT_REASSIGN',
+        assigned_by: auth.user.id,
+        assignment_batch_id: null,
+        transfer_reference: null,
+        release_reference: null,
+      });
+
+      c.current_owner_id = targetUserId;
+      c.case_status = 'ACTIVE';
+      c.row_version++;
+      c.updated_at = ts;
+
+      recordAudit(res, {
+        organization_id: auth.organization.id,
+        client_id: c.client_id,
+        user_id: auth.user.id,
+        role_code: auth.user.role,
+        action: 'CASE_MANAGEMENT_DIRECT_REASSIGN',
+        entity_type: 'case',
+        entity_id: String(c.id),
+        before_json: { owner_id: prevOwner, case_status: prevStatus },
+        after_json: { owner_id: targetUserId, case_status: 'ACTIVE', reason },
+      });
+    }
+
+    const responseBody = { ok: true, data: { reassigned_count: selectedCases.length, target_user_id: targetUserId } };
+    if (idemHeader) {
+      store.idempotencyStore.set(`${auth.organization.id}:POST /api/v1/transfers/direct-reassign:${idemHeader}`, {
+        request_hash: reqHash,
+        response_status: 200,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(200).json(responseBody);
+  });
+
+  // -------------------------------------------------------------------------
+  // Phase 5: Payments, Timestamp Attribution, Reversals & Explicit Settlement
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/collections/summary', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    let txs = store.paymentTransactions.filter((pt) => pt.organization_id === auth.organization.id);
+
+    if (auth.user.role !== 'MANAGEMENT') {
+      txs = txs.filter((pt) => pt.attributed_owner_id === auth.user.id);
+    } else {
+      const execId = Number(req.query.executive_id ?? 0);
+      if (execId > 0) txs = txs.filter((pt) => pt.attributed_owner_id === execId);
+      const clientId = Number(req.query.client_id ?? 0);
+      if (clientId > 0) txs = txs.filter((pt) => pt.client_id === clientId);
+    }
+
+    const month = String(req.query.month ?? '').trim();
+    if (/^\d{4}-\d{2}$/.test(month)) {
+      txs = txs.filter((pt) => getIstYearMonth(pt.payment_ts) === month);
+    }
+
+    const summarizeType = (ptype: PaymentType) => {
+      const subset = txs.filter((pt) => pt.payment_type === ptype);
+      const paid = subset.filter((pt) => pt.decision_status === 'PAID');
+      const pending = subset.filter((pt) => pt.decision_status === 'PENDING_REVIEW');
+      const unpaid = subset.filter((pt) => pt.decision_status === 'UNPAID');
+      const reversed = subset.filter((pt) => pt.decision_status === 'REVERSED');
+      return {
+        paid_total: sumDecimalStrings(paid.map((p) => p.amount)),
+        paid_count: paid.length,
+        pending_total: sumDecimalStrings(pending.map((p) => p.amount)),
+        pending_count: pending.length,
+        unpaid_total: sumDecimalStrings(unpaid.map((p) => p.amount)),
+        reversed_total: sumDecimalStrings(reversed.map((p) => p.amount)),
+      };
+    };
+
+    const pendingReviewCount = txs.filter((pt) => pt.decision_status === 'PENDING_REVIEW').length;
+    const exceptionsCount = txs.filter((pt) => pt.attribution_status.startsWith('EXCEPTION_')).length;
+
+    return sendOk(res, {
+      dac: summarizeType('DAC'),
+      ecs: summarizeType('ECS'),
+      special: summarizeType('SPECIAL'),
+      pending_review_count: pendingReviewCount,
+      exceptions_count: exceptionsCount,
+    });
+  });
+
+  app.get('/api/v1/settlements/candidates', requireAuth(false), requireManagement, (_req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const caseIdsWithPaid = new Set<number>(
+      store.paymentTransactions
+        .filter((pt) => pt.organization_id === auth.organization.id && pt.decision_status === 'PAID')
+        .map((pt) => pt.case_id)
+    );
+    const activeSettledIds = new Set<number>(
+      store.caseSettlements
+        .filter((s) => s.organization_id === auth.organization.id && s.is_active)
+        .map((s) => s.case_id)
+    );
+
+    const candidateCaseIds = new Set<number>([...caseIdsWithPaid, ...activeSettledIds]);
+    const rows = Array.from(candidateCaseIds)
+      .map((cid) => store.cases.find((c) => c.id === cid && c.organization_id === auth.organization.id))
+      .filter((c): c is CaseRecord => Boolean(c))
+      .map((c) => {
+        const cl = store.clients.find((cli) => cli.id === c.client_id);
+        const owner = c.current_owner_id ? store.users.find((u) => u.id === c.current_owner_id) : null;
+        const paidTxs = store.paymentTransactions.filter(
+          (pt) => pt.case_id === c.id && pt.decision_status === 'PAID'
+        );
+        const settlement = store.caseSettlements.find((s) => s.case_id === c.id && s.is_active);
+        const settledBy = settlement ? store.users.find((u) => u.id === settlement.confirmed_by) : null;
+        return {
+          case_id: c.id,
+          agreement_id: c.agreement_id,
+          customer_name: c.customer_name,
+          city: c.city,
+          bucket: c.bucket,
+          principal_outstanding: c.principal_outstanding,
+          approximate_foreclosure_amount: c.approximate_foreclosure_amount,
+          case_status: c.case_status,
+          settlement_status: c.settlement_status,
+          is_locked: c.is_locked,
+          client_name: cl?.name ?? '',
+          client_code: cl?.code ?? '',
+          owner_name: owner?.full_name ?? null,
+          paid_dac: sumDecimalStrings(paidTxs.filter((t) => t.payment_type === 'DAC').map((t) => t.amount)),
+          paid_ecs: sumDecimalStrings(paidTxs.filter((t) => t.payment_type === 'ECS').map((t) => t.amount)),
+          paid_special: sumDecimalStrings(
+            paidTxs.filter((t) => t.payment_type === 'SPECIAL').map((t) => t.amount)
+          ),
+          total_paid_all_types: sumDecimalStrings(paidTxs.map((t) => t.amount)),
+          tx_count: paidTxs.length,
+          settled_at: settlement?.confirmed_at ?? null,
+          settled_by_name: settledBy?.full_name ?? null,
+        };
+      });
+
+    const statusOrder: Record<string, number> = {
+      PENDING_CONFIRMATION: 1,
+      PARTIAL_PAID: 2,
+      CONFIRMED_SETTLED: 3,
+      UNSETTLED: 4,
+    };
+    rows.sort(
+      (a, b) =>
+        (statusOrder[a.settlement_status] ?? 9) - (statusOrder[b.settlement_status] ?? 9) ||
+        b.case_id - a.case_id
+    );
+    return sendOk(res, rows);
+  });
+
+  app.get('/api/v1/payments/batches', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const perPage = Math.min(200, Math.max(1, Number(req.query.per_page ?? 50) || 50));
+    const list = store.paymentBatches
+      .filter((b) => b.organization_id === auth.organization.id)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .map((b) => {
+        const cl = store.clients.find((c) => c.id === b.client_id);
+        const up = store.users.find((u) => u.id === b.uploaded_by);
+        return {
+          ...b,
+          client_name: cl?.name ?? '',
+          client_code: cl?.code ?? '',
+          uploaded_by_name: up?.full_name ?? 'User',
+        };
+      });
+    const total = list.length;
+    const offset = (page - 1) * perPage;
+    return sendOk(res, list.slice(offset, offset + perPage), { page, per_page: perPage, total });
+  });
+
+  app.get('/api/v1/payments/template', (_req, res) => {
+    const sampleCases = store.cases.filter((c) => c.organization_id === 1).slice(0, 3);
+    const a1 = sampleCases[0]?.agreement_id ?? '180100024';
+    const a2 = sampleCases[1]?.agreement_id ?? '180100755';
+    const a3 = sampleCases[2]?.agreement_id ?? '180101486';
+    const lines = [
+      'agreement_id,source_reference,amount,payment_type,payment_date,payment_time',
+      `${a1},UTR-2026-881201,12500.00,DAC,2026-12-18,14:25:00`,
+      `${a2},NACH-ECS-55019,8400.00,ECS,2026-12-18,10:05:00`,
+      `${a3},SPL-OTS-91002,45000.00,SPECIAL,2026-12-18,16:40:00`,
+    ];
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="payment_import_template.csv"');
+    return res.send(lines.join('\n') + '\n');
+  });
+
+  app.post('/api/v1/payments/import/upload', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const clientId = Number(req.body?.client_id ?? 0);
+    const filename = String(req.body?.file_name ?? 'payments.csv').trim().slice(0, 255);
+    const rows = Array.isArray(req.body?.rows) ? (req.body.rows as Record<string, unknown>[]) : [];
+    const allowDup = Boolean(req.body?.allow_duplicate_file);
+    const overrideReason = String(req.body?.duplicate_override_reason ?? '').trim();
+
+    if (clientId <= 0 || !store.clients.some((c) => c.id === clientId && c.organization_id === auth.organization.id)) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Select a valid financial client before uploading.');
+    }
+    if (rows.length === 0) {
+      return sendError(res, 422, 'EMPTY_IMPORT', 'Uploaded payment file contains no rows.');
+    }
+
+    const fileHash = crypto.createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+    const existingDup = store.paymentBatches.find(
+      (b) =>
+        b.organization_id === auth.organization.id &&
+        b.client_id === clientId &&
+        b.file_hash === fileHash &&
+        (b.status === 'COMPLETED' || b.status === 'COMPLETED_WITH_ERRORS')
+    );
+    if (existingDup && (!allowDup || !overrideReason)) {
+      return sendError(
+        res,
+        409,
+        'DUPLICATE_FILE_DETECTED',
+        'This exact payment file was already uploaded for this client. Provide an override reason to proceed.'
+      );
+    }
+
+    const headers = Object.keys(rows[0] ?? {});
+    const batchId = store.nextPaymentBatchId++;
+    const ts = nowIso();
+    store.paymentBatches.push({
+      id: batchId,
+      organization_id: auth.organization.id,
+      client_id: clientId,
+      original_filename: filename || 'payments.csv',
+      file_hash: fileHash,
+      duplicate_override_reason: overrideReason || null,
+      status: 'UPLOADED',
+      column_mapping: {},
+      total_rows: rows.length,
+      valid_rows: 0,
+      error_rows: 0,
+      duplicate_rows: 0,
+      attributed_rows: 0,
+      exception_rows: 0,
+      total_amount: '0.00',
+      uploaded_by: auth.user.id,
+      confirmed_by: null,
+      confirmed_at: null,
+      completed_at: null,
+      created_at: ts,
+    });
+
+    rows.forEach((rawObj, idx) => {
+      const normalizedRaw: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawObj)) {
+        normalizedRaw[k] = String(v ?? '').trim();
+      }
+      store.paymentImportRows.push({
+        id: store.nextPaymentImportRowId++,
+        batch_id: batchId,
+        row_number: idx + 1,
+        agreement_id: null,
+        case_id: null,
+        source_reference: null,
+        payment_type: null,
+        amount: null,
+        raw_payment_date: '',
+        raw_payment_time: '',
+        raw_timestamp_string: '',
+        payment_ts: null,
+        attribution_status: null,
+        attributed_owner_id: null,
+        ownership_history_id: null,
+        payment_idempotency_key: null,
+        action_type: 'IMPORT',
+        raw_json: normalizedRaw,
+      });
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: clientId,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'PAYMENT_IMPORT_UPLOADED',
+      entity_type: 'payment_upload_batch',
+      entity_id: String(batchId),
+      before_json: null,
+      after_json: { file_name: filename, total_rows: rows.length },
+    });
+
+    return sendOk(res, { batch_id: batchId, detected_headers: headers, total_rows: rows.length }, undefined, 201);
+  });
+
+  app.post('/api/v1/payments/import/:batchId/validate', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const batchId = Number(req.params.batchId);
+    const batch = store.paymentBatches.find(
+      (b) => b.id === batchId && b.organization_id === auth.organization.id
+    );
+    if (!batch) return sendError(res, 404, 'IMPORT_NOT_FOUND', 'Payment upload batch not found.');
+
+    const rawMap = (req.body?.mapping ?? {}) as Record<string, string>;
+    const mapping: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawMap)) {
+      mapping[k] = String(v ?? '').trim();
+    }
+
+    store.paymentImportErrors = store.paymentImportErrors.filter((e) => e.batch_id !== batchId);
+    const rows = store.paymentImportRows
+      .filter((r) => r.batch_id === batchId)
+      .sort((a, b) => a.row_number - b.row_number);
+
+    const seenKeys = new Set<string>();
+    const existingKeys = new Set<string>(
+      store.paymentTransactions
+        .filter((pt) => pt.organization_id === auth.organization.id)
+        .map((pt) => pt.payment_idempotency_key)
+    );
+
+    let validRows = 0;
+    let errRows = 0;
+    let dupRows = 0;
+    let attrRows = 0;
+    let excRows = 0;
+    const validAmounts: string[] = [];
+
+    for (const r of rows) {
+      const getVal = (f: string) => String(r.raw_json[mapping[f] || f] ?? '').trim();
+      const aid = getVal('agreement_id');
+      const sref = getVal('source_reference');
+      const amtClean = getVal('amount').replace(/[,₹\s]/g, '');
+      const ptypeRaw = getVal('payment_type').toUpperCase();
+      const pdate = getVal('payment_date');
+      const ptime = getVal('payment_time');
+
+      r.raw_payment_date = pdate;
+      r.raw_payment_time = ptime;
+
+      if (!aid || !sref) {
+        errRows++;
+        r.action_type = 'ERROR';
+        r.agreement_id = aid || null;
+        r.source_reference = sref || null;
+        store.paymentImportErrors.push({
+          id: store.nextPaymentImportErrorId++,
+          batch_id: batchId,
+          row_number: r.row_number,
+          agreement_id: aid || null,
+          source_reference: sref || null,
+          field_name: !aid ? 'agreement_id' : 'source_reference',
+          error_code: 'MISSING_REQUIRED_FIELD',
+          error_message: 'Agreement ID and Source Reference are mandatory.',
+          raw_row_json: r.raw_json,
+        });
+        continue;
+      }
+
+      if (ptypeRaw !== 'DAC' && ptypeRaw !== 'ECS' && ptypeRaw !== 'SPECIAL') {
+        errRows++;
+        r.action_type = 'ERROR';
+        r.agreement_id = aid;
+        r.source_reference = sref;
+        store.paymentImportErrors.push({
+          id: store.nextPaymentImportErrorId++,
+          batch_id: batchId,
+          row_number: r.row_number,
+          agreement_id: aid,
+          source_reference: sref,
+          field_name: 'payment_type',
+          error_code: 'INVALID_PAYMENT_TYPE',
+          error_message: `Payment type must be DAC, ECS, or SPECIAL (got '${ptypeRaw}').`,
+          raw_row_json: r.raw_json,
+        });
+        continue;
+      }
+      const ptype = ptypeRaw as PaymentType;
+
+      if (!/^\d+(\.\d{1,2})?$/.test(amtClean) || toPaise(amtClean) <= 0n) {
+        errRows++;
+        r.action_type = 'ERROR';
+        r.agreement_id = aid;
+        r.source_reference = sref;
+        r.payment_type = ptype;
+        store.paymentImportErrors.push({
+          id: store.nextPaymentImportErrorId++,
+          batch_id: batchId,
+          row_number: r.row_number,
+          agreement_id: aid,
+          source_reference: sref,
+          field_name: 'amount',
+          error_code: 'INVALID_AMOUNT',
+          error_message: 'Amount must be a positive decimal with up to 2 decimal places.',
+          raw_row_json: r.raw_json,
+        });
+        continue;
+      }
+      const amtNorm = toDecimalString(amtClean);
+
+      const caseRec = store.cases.find(
+        (c) => c.organization_id === auth.organization.id && c.client_id === batch.client_id && c.agreement_id === aid
+      );
+      if (!caseRec) {
+        errRows++;
+        r.action_type = 'ERROR';
+        r.agreement_id = aid;
+        r.source_reference = sref;
+        r.payment_type = ptype;
+        r.amount = amtNorm;
+        store.paymentImportErrors.push({
+          id: store.nextPaymentImportErrorId++,
+          batch_id: batchId,
+          row_number: r.row_number,
+          agreement_id: aid,
+          source_reference: sref,
+          field_name: 'agreement_id',
+          error_code: 'CASE_NOT_FOUND',
+          error_message: `Agreement ID ${aid} does not exist under this client.`,
+          raw_row_json: r.raw_json,
+        });
+        continue;
+      }
+
+      const parsedTs = parseIstTimestampToUtc(pdate, ptime);
+      r.raw_timestamp_string = parsedTs.raw || 'MISSING_TIMESTAMP';
+      const idemKey = crypto
+        .createHash('sha256')
+        .update(
+          [String(batch.client_id), aid, parsedTs.utc ?? parsedTs.raw, amtNorm, ptype, sref].join('|')
+        )
+        .digest('hex');
+
+      if (seenKeys.has(idemKey)) {
+        dupRows++;
+        r.action_type = 'DUPLICATE';
+        r.agreement_id = aid;
+        r.case_id = caseRec.id;
+        r.source_reference = sref;
+        r.payment_type = ptype;
+        r.amount = amtNorm;
+        r.payment_ts = parsedTs.utc;
+        r.payment_idempotency_key = idemKey;
+        store.paymentImportErrors.push({
+          id: store.nextPaymentImportErrorId++,
+          batch_id: batchId,
+          row_number: r.row_number,
+          agreement_id: aid,
+          source_reference: sref,
+          field_name: 'source_reference',
+          error_code: 'DUPLICATE_IN_FILE',
+          error_message: `Duplicate payment transaction inside file (${sref}).`,
+          raw_row_json: r.raw_json,
+        });
+        continue;
+      }
+      seenKeys.add(idemKey);
+
+      if (existingKeys.has(idemKey)) {
+        dupRows++;
+        r.action_type = 'DUPLICATE';
+        r.agreement_id = aid;
+        r.case_id = caseRec.id;
+        r.source_reference = sref;
+        r.payment_type = ptype;
+        r.amount = amtNorm;
+        r.payment_ts = parsedTs.utc;
+        r.payment_idempotency_key = idemKey;
+        store.paymentImportErrors.push({
+          id: store.nextPaymentImportErrorId++,
+          batch_id: batchId,
+          row_number: r.row_number,
+          agreement_id: aid,
+          source_reference: sref,
+          field_name: 'source_reference',
+          error_code: 'DUPLICATE_EXISTING_TRANSACTION',
+          error_message: `Transaction ${sref} already exists in the ledger.`,
+          raw_row_json: r.raw_json,
+        });
+        continue;
+      }
+
+      const attr = resolveAttributionInMemory(caseRec.id, parsedTs.utc);
+      if (attr.attribution_status === 'ATTRIBUTED') {
+        attrRows++;
+      } else {
+        excRows++;
+      }
+
+      validRows++;
+      validAmounts.push(amtNorm);
+      r.action_type = 'IMPORT';
+      r.agreement_id = aid;
+      r.case_id = caseRec.id;
+      r.source_reference = sref;
+      r.payment_type = ptype;
+      r.amount = amtNorm;
+      r.payment_ts = parsedTs.utc;
+      r.attribution_status = attr.attribution_status;
+      r.attributed_owner_id = attr.attributed_owner_id;
+      r.ownership_history_id = attr.ownership_history_id;
+      r.payment_idempotency_key = idemKey;
+    }
+
+    batch.status = 'PREVIEWED';
+    batch.column_mapping = mapping;
+    batch.valid_rows = validRows;
+    batch.error_rows = errRows;
+    batch.duplicate_rows = dupRows;
+    batch.attributed_rows = attrRows;
+    batch.exception_rows = excRows;
+    batch.total_amount = sumDecimalStrings(validAmounts);
+
+    const cl = store.clients.find((c) => c.id === batch.client_id);
+    const errors = store.paymentImportErrors.filter((e) => e.batch_id === batchId).slice(0, 100);
+    const sampleRows = rows
+      .filter((r) => r.action_type === 'IMPORT')
+      .slice(0, 50)
+      .map((r) => ({
+        ...r,
+        attributed_owner_name: r.attributed_owner_id
+          ? store.users.find((u) => u.id === r.attributed_owner_id)?.full_name ?? null
+          : null,
+      }));
+
+    return sendOk(res, {
+      batch: { ...batch, client_name: cl?.name ?? '' },
+      errors,
+      sample_rows: sampleRows,
+    });
+  });
+
+  app.get('/api/v1/payments/import/:batchId', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const batchId = Number(req.params.batchId);
+    const batch = store.paymentBatches.find(
+      (b) => b.id === batchId && b.organization_id === auth.organization.id
+    );
+    if (!batch) return sendError(res, 404, 'IMPORT_NOT_FOUND', 'Payment upload batch not found.');
+    const cl = store.clients.find((c) => c.id === batch.client_id);
+    const errors = store.paymentImportErrors.filter((e) => e.batch_id === batchId).slice(0, 100);
+    const sampleRows = store.paymentImportRows
+      .filter((r) => r.batch_id === batchId && r.action_type === 'IMPORT')
+      .sort((a, b) => a.row_number - b.row_number)
+      .slice(0, 50)
+      .map((r) => ({
+        ...r,
+        attributed_owner_name: r.attributed_owner_id
+          ? store.users.find((u) => u.id === r.attributed_owner_id)?.full_name ?? null
+          : null,
+      }));
+    return sendOk(res, {
+      batch: { ...batch, client_name: cl?.name ?? '' },
+      errors,
+      sample_rows: sampleRows,
+    });
+  });
+
+  app.post('/api/v1/payments/import/:batchId/commit', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const batchId = Number(req.params.batchId);
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+    const idemStoreKey = `${auth.organization.id}:POST /api/v1/payments/import/${batchId}/commit:${idemHeader}`;
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(idemStoreKey);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) {
+          return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        }
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const batch = store.paymentBatches.find(
+      (b) => b.id === batchId && b.organization_id === auth.organization.id
+    );
+    if (!batch || batch.status !== 'PREVIEWED') {
+      return sendError(res, 409, 'INVALID_BATCH_STATE', 'Payment import batch must be previewed before committing.');
+    }
+    const skipInvalid = Boolean(req.body?.skip_invalid_rows);
+    if ((batch.error_rows > 0 || batch.duplicate_rows > 0) && !skipInvalid) {
+      return sendError(
+        res,
+        422,
+        'IMPORT_HAS_ERRORS',
+        'Payment batch contains errors or duplicates. Explicitly choose to skip invalid rows to continue.'
+      );
+    }
+
+    const importRows = store.paymentImportRows
+      .filter((r) => r.batch_id === batchId && r.action_type === 'IMPORT')
+      .sort((a, b) => a.row_number - b.row_number);
+    const ts = nowIso();
+    let inserted = 0;
+
+    for (const r of importRows) {
+      if (!r.case_id || !r.agreement_id || !r.source_reference || !r.payment_type || !r.amount || !r.payment_idempotency_key) {
+        continue;
+      }
+      const txId = store.nextPaymentTxId++;
+      const txCode = `PAY-${batchId}-${String(r.row_number).padStart(4, '0')}-${crypto.randomBytes(2).toString('hex')}`;
+      store.paymentTransactions.push({
+        id: txId,
+        organization_id: auth.organization.id,
+        client_id: batch.client_id,
+        case_id: r.case_id,
+        agreement_id: r.agreement_id,
+        upload_batch_id: batchId,
+        transaction_code: txCode,
+        source_reference: r.source_reference,
+        payment_idempotency_key: r.payment_idempotency_key,
+        amount: r.amount,
+        payment_type: r.payment_type,
+        raw_payment_date: r.raw_payment_date,
+        raw_payment_time: r.raw_payment_time || null,
+        raw_timestamp_string: r.raw_timestamp_string || 'MISSING_TIMESTAMP',
+        payment_ts: r.payment_ts,
+        decision_status: 'PENDING_REVIEW',
+        decision_by: null,
+        decision_at: null,
+        decision_reason: null,
+        attribution_status: r.attribution_status ?? 'EXCEPTION_NO_TIMESTAMP',
+        attributed_owner_id: r.attributed_owner_id,
+        ownership_history_id: r.ownership_history_id,
+        created_at: ts,
+        updated_at: ts,
+      });
+
+      store.paymentAttributions.push({
+        id: store.nextPaymentAttributionId++,
+        organization_id: auth.organization.id,
+        payment_transaction_id: txId,
+        case_id: r.case_id,
+        previous_owner_id: null,
+        attributed_owner_id: r.attributed_owner_id,
+        ownership_history_id: r.ownership_history_id,
+        attribution_status: r.attribution_status ?? 'EXCEPTION_NO_TIMESTAMP',
+        resolution_reason: null,
+        is_active: true,
+        attributed_by: auth.user.id,
+        attributed_at: ts,
+      });
+      inserted++;
+    }
+
+    const finalStatus = batch.error_rows > 0 || batch.duplicate_rows > 0 ? 'COMPLETED_WITH_ERRORS' : 'COMPLETED';
+    batch.status = finalStatus;
+    batch.confirmed_by = auth.user.id;
+    batch.confirmed_at = ts;
+    batch.completed_at = ts;
+
+    const payload = { batch_id: batchId, status: finalStatus, inserted_transactions: inserted };
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: batch.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'PAYMENT_IMPORT_COMMITTED',
+      entity_type: 'payment_upload_batch',
+      entity_id: String(batchId),
+      before_json: { status: 'PREVIEWED' },
+      after_json: payload,
+    });
+
+    const responseBody = { ok: true, data: payload };
+    if (idemHeader) {
+      store.idempotencyStore.set(idemStoreKey, {
+        request_hash: reqHash,
+        response_status: 200,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(200).json(responseBody);
+  });
+
+  app.get('/api/v1/payments/import/:batchId/errors', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const batchId = Number(req.params.batchId);
+    const batch = store.paymentBatches.find(
+      (b) => b.id === batchId && b.organization_id === auth.organization.id
+    );
+    if (!batch) return sendError(res, 404, 'IMPORT_NOT_FOUND', 'Payment upload batch not found.');
+
+    const errs = store.paymentImportErrors
+      .filter((e) => e.batch_id === batchId)
+      .sort((a, b) => a.row_number - b.row_number);
+    const lines = [
+      'Row Number,Agreement ID,Source Reference,Field,Error Code,Error Message,Raw Row',
+      ...errs.map((e) =>
+        [
+          csvEscape(e.row_number),
+          csvEscape(e.agreement_id ?? ''),
+          csvEscape(e.source_reference ?? ''),
+          csvEscape(e.field_name ?? ''),
+          csvEscape(e.error_code),
+          csvEscape(e.error_message),
+          csvEscape(JSON.stringify(e.raw_row_json)),
+        ].join(',')
+      ),
+    ];
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="payment_import_errors_batch_${batchId}.csv"`);
+    return res.send(lines.join('\n') + '\n');
+  });
+
+  app.post('/api/v1/payments/bulk-decide', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+    const idemStoreKey = `${auth.organization.id}:POST /api/v1/payments/bulk-decide:${idemHeader}`;
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(idemStoreKey);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) {
+          return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        }
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const rawIds = Array.isArray(req.body?.transaction_ids) ? req.body.transaction_ids : [];
+    const ids = Array.from(
+      new Set<number>(rawIds.map((v: unknown) => Number(v)).filter((n: number) => Number.isInteger(n) && n > 0))
+    ).sort((a, b) => a - b);
+    const decisionRaw = String(req.body?.decision ?? '').trim().toUpperCase();
+    const reason = String(req.body?.reason ?? '').trim();
+
+    if (ids.length === 0 || (decisionRaw !== 'PAID' && decisionRaw !== 'UNPAID')) {
+      return sendError(
+        res,
+        422,
+        'VALIDATION_ERROR',
+        'Select at least one transaction and a valid PAID/UNPAID decision.'
+      );
+    }
+    const decision = decisionRaw as 'PAID' | 'UNPAID';
+
+    // Atomic validation before mutating any row
+    const targets: PaymentTransactionRecord[] = [];
+    for (const id of ids) {
+      const tx = store.paymentTransactions.find(
+        (t) => t.id === id && t.organization_id === auth.organization.id
+      );
+      if (!tx) {
+        return sendError(res, 404, 'PAYMENT_NOT_FOUND', `Payment transaction #${id} not found.`);
+      }
+      if (tx.decision_status === 'REVERSED') {
+        return sendError(
+          res,
+          409,
+          'INVALID_STATE_TRANSITION',
+          `Transaction ${tx.transaction_code} has already been REVERSED and cannot be decided.`
+        );
+      }
+      if (tx.decision_status !== 'PENDING_REVIEW' && !reason) {
+        return sendError(
+          res,
+          422,
+          'VALIDATION_ERROR',
+          `Revising an existing decision for ${tx.transaction_code} requires an explicit reason.`
+        );
+      }
+      targets.push(tx);
+    }
+
+    const ts = nowIso();
+    const items: Array<{
+      id: number;
+      transaction_code: string;
+      decision_status: PaymentDecisionStatus;
+      payment_type: PaymentType;
+      amount: string;
+    }> = [];
+
+    for (const tx of targets) {
+      const prev = tx.decision_status;
+      const effectiveReason = reason || `Confirmed ${decision} by management.`;
+      tx.decision_status = decision;
+      tx.decision_by = auth.user.id;
+      tx.decision_at = ts;
+      tx.decision_reason = effectiveReason;
+      tx.updated_at = ts;
+
+      store.paymentDecisions.push({
+        id: store.nextPaymentDecisionId++,
+        organization_id: auth.organization.id,
+        payment_transaction_id: tx.id,
+        previous_decision: prev,
+        new_decision: decision,
+        reason: effectiveReason,
+        decided_by: auth.user.id,
+        decided_at: ts,
+      });
+
+      const caseRec = store.cases.find((c) => c.id === tx.case_id);
+      if (caseRec) recomputeCaseSettlementFlag(caseRec);
+
+      recordAudit(res, {
+        organization_id: auth.organization.id,
+        client_id: tx.client_id,
+        user_id: auth.user.id,
+        role_code: auth.user.role,
+        action: 'PAYMENT_DECISION_RECORDED',
+        entity_type: 'payment_transaction',
+        entity_id: String(tx.id),
+        before_json: { decision_status: prev },
+        after_json: {
+          decision_status: decision,
+          payment_type: tx.payment_type,
+          amount: tx.amount,
+          reason: effectiveReason,
+        },
+      });
+
+      items.push({
+        id: tx.id,
+        transaction_code: tx.transaction_code,
+        decision_status: decision,
+        payment_type: tx.payment_type,
+        amount: tx.amount,
+      });
+    }
+
+    const payload = { decided_count: items.length, decision, items };
+    const responseBody = { ok: true, data: payload };
+    if (idemHeader) {
+      store.idempotencyStore.set(idemStoreKey, {
+        request_hash: reqHash,
+        response_status: 200,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(200).json(responseBody);
+  });
+
+  app.get('/api/v1/payments', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const perPage = Math.min(200, Math.max(1, Number(req.query.per_page ?? 50) || 50));
+
+    let list = store.paymentTransactions.filter((pt) => pt.organization_id === auth.organization.id);
+    if (auth.user.role !== 'MANAGEMENT') {
+      list = list.filter((pt) => pt.attributed_owner_id === auth.user.id);
+    } else {
+      const clientId = Number(req.query.client_id ?? 0);
+      if (clientId > 0) list = list.filter((pt) => pt.client_id === clientId);
+      const execId = Number(req.query.executive_id ?? 0);
+      if (execId > 0) list = list.filter((pt) => pt.attributed_owner_id === execId);
+    }
+
+    const queue = String(req.query.queue ?? '').trim().toUpperCase();
+    if (queue === 'PENDING_REVIEW') {
+      list = list.filter((pt) => pt.decision_status === 'PENDING_REVIEW');
+    } else if (queue === 'PAID') {
+      list = list.filter((pt) => pt.decision_status === 'PAID');
+    } else if (queue === 'UNPAID') {
+      list = list.filter((pt) => pt.decision_status === 'UNPAID');
+    } else if (queue === 'REVERSED') {
+      list = list.filter((pt) => pt.decision_status === 'REVERSED');
+    } else if (queue === 'EXCEPTIONS') {
+      list = list.filter((pt) => pt.attribution_status.startsWith('EXCEPTION_'));
+    }
+
+    const ptype = String(req.query.payment_type ?? '').trim().toUpperCase();
+    if (ptype === 'DAC' || ptype === 'ECS' || ptype === 'SPECIAL') {
+      list = list.filter((pt) => pt.payment_type === ptype);
+    }
+
+    const caseId = Number(req.query.case_id ?? 0);
+    if (caseId > 0) list = list.filter((pt) => pt.case_id === caseId);
+
+    const month = String(req.query.month ?? '').trim();
+    if (/^\d{4}-\d{2}$/.test(month)) {
+      list = list.filter((pt) => getIstYearMonth(pt.payment_ts) === month);
+    }
+
+    const hydrated = list.map(hydratePaymentTx);
+    const q = String(req.query.q ?? '').trim().toLowerCase();
+    const filtered = q
+      ? hydrated.filter(
+          (r) =>
+            r.agreement_id.toLowerCase().includes(q) ||
+            r.source_reference.toLowerCase().includes(q) ||
+            r.transaction_code.toLowerCase().includes(q) ||
+            r.customer_name.toLowerCase().includes(q)
+        )
+      : hydrated;
+
+    const sorted = [...filtered].sort((a, b) => {
+      const ta = a.payment_ts ?? a.created_at;
+      const tb = b.payment_ts ?? b.created_at;
+      const cmp = tb.localeCompare(ta);
+      return cmp !== 0 ? cmp : b.id - a.id;
+    });
+
+    const total = sorted.length;
+    const offset = (page - 1) * perPage;
+    return sendOk(res, sorted.slice(offset, offset + perPage), { page, per_page: perPage, total });
+  });
+
+  app.get('/api/v1/payments/:id', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const txId = Number(req.params.id);
+    const tx = store.paymentTransactions.find(
+      (pt) => pt.id === txId && pt.organization_id === auth.organization.id
+    );
+    if (!tx) return sendError(res, 404, 'PAYMENT_NOT_FOUND', 'Payment transaction not found.');
+    if (auth.user.role !== 'MANAGEMENT' && tx.attributed_owner_id !== auth.user.id) {
+      return sendError(res, 403, 'FORBIDDEN_ROLE', 'Employees may only view payments attributed to them.');
+    }
+
+    const caseRec = store.cases.find((c) => c.id === tx.case_id);
+    const txHydrated = {
+      ...hydratePaymentTx(tx),
+      mobile_number: caseRec?.mobile_number ?? '',
+      emi_amount: caseRec?.emi_amount ?? '0.00',
+      is_locked: caseRec?.is_locked ?? false,
+    };
+
+    const ownershipHistory = store.ownershipHistory
+      .filter((oh) => oh.case_id === tx.case_id)
+      .sort((a, b) => b.assigned_at.localeCompare(a.assigned_at))
+      .map((oh) => ({
+        ...oh,
+        owner_name: store.users.find((u) => u.id === oh.owner_id)?.full_name ?? 'User',
+        owner_code: store.users.find((u) => u.id === oh.owner_id)?.employee_code ?? '',
+      }));
+
+    const decisions = store.paymentDecisions
+      .filter((pd) => pd.payment_transaction_id === txId)
+      .sort((a, b) => b.decided_at.localeCompare(a.decided_at))
+      .map((pd) => ({
+        ...pd,
+        decided_by_name: store.users.find((u) => u.id === pd.decided_by)?.full_name ?? 'Management',
+      }));
+
+    const attributions = store.paymentAttributions
+      .filter((pa) => pa.payment_transaction_id === txId)
+      .sort((a, b) => b.attributed_at.localeCompare(a.attributed_at))
+      .map((pa) => ({
+        ...pa,
+        attributed_owner_name: pa.attributed_owner_id
+          ? store.users.find((u) => u.id === pa.attributed_owner_id)?.full_name ?? null
+          : null,
+        attributed_by_name: pa.attributed_by
+          ? store.users.find((u) => u.id === pa.attributed_by)?.full_name ?? null
+          : null,
+      }));
+
+    const rev = store.paymentReversals.find((pr) => pr.payment_transaction_id === txId);
+    const reversal = rev
+      ? {
+          ...rev,
+          reversed_by_name: store.users.find((u) => u.id === rev.reversed_by)?.full_name ?? 'Management',
+        }
+      : null;
+
+    return sendOk(res, {
+      transaction: txHydrated,
+      ownership_history: ownershipHistory,
+      decisions,
+      attributions,
+      reversal,
+    });
+  });
+
+  app.post('/api/v1/payments/:id/decide', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const txId = Number(req.params.id);
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+    const idemStoreKey = `${auth.organization.id}:POST /api/v1/payments/${txId}/decide:${idemHeader}`;
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(idemStoreKey);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) {
+          return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        }
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const decisionRaw = String(req.body?.decision ?? '').trim().toUpperCase();
+    const reason = String(req.body?.reason ?? '').trim();
+    if (decisionRaw !== 'PAID' && decisionRaw !== 'UNPAID') {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Decision must be PAID or UNPAID.');
+    }
+    const decision = decisionRaw as 'PAID' | 'UNPAID';
+
+    const tx = store.paymentTransactions.find(
+      (t) => t.id === txId && t.organization_id === auth.organization.id
+    );
+    if (!tx) return sendError(res, 404, 'PAYMENT_NOT_FOUND', `Payment transaction #${txId} not found.`);
+    if (tx.decision_status === 'REVERSED') {
+      return sendError(
+        res,
+        409,
+        'INVALID_STATE_TRANSITION',
+        `Transaction ${tx.transaction_code} has already been REVERSED and cannot be decided.`
+      );
+    }
+    if (tx.decision_status !== 'PENDING_REVIEW' && !reason) {
+      return sendError(
+        res,
+        422,
+        'VALIDATION_ERROR',
+        `Revising an existing decision for ${tx.transaction_code} requires an explicit reason.`
+      );
+    }
+
+    const prev = tx.decision_status;
+    const ts = nowIso();
+    const effectiveReason = reason || `Confirmed ${decision} by management.`;
+    tx.decision_status = decision;
+    tx.decision_by = auth.user.id;
+    tx.decision_at = ts;
+    tx.decision_reason = effectiveReason;
+    tx.updated_at = ts;
+
+    store.paymentDecisions.push({
+      id: store.nextPaymentDecisionId++,
+      organization_id: auth.organization.id,
+      payment_transaction_id: txId,
+      previous_decision: prev,
+      new_decision: decision,
+      reason: effectiveReason,
+      decided_by: auth.user.id,
+      decided_at: ts,
+    });
+
+    const caseRec = store.cases.find((c) => c.id === tx.case_id);
+    if (caseRec) recomputeCaseSettlementFlag(caseRec);
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: tx.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'PAYMENT_DECISION_RECORDED',
+      entity_type: 'payment_transaction',
+      entity_id: String(txId),
+      before_json: { decision_status: prev },
+      after_json: {
+        decision_status: decision,
+        payment_type: tx.payment_type,
+        amount: tx.amount,
+        reason: effectiveReason,
+      },
+    });
+
+    const payload = {
+      id: txId,
+      transaction_code: tx.transaction_code,
+      decision_status: decision,
+      payment_type: tx.payment_type,
+      amount: tx.amount,
+    };
+    const responseBody = { ok: true, data: payload };
+    if (idemHeader) {
+      store.idempotencyStore.set(idemStoreKey, {
+        request_hash: reqHash,
+        response_status: 200,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(200).json(responseBody);
+  });
+
+  app.post('/api/v1/payments/:id/resolve-attribution', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const txId = Number(req.params.id);
+    const ownerId = Number(req.body?.attributed_owner_id ?? 0);
+    const ohId =
+      req.body?.ownership_history_id && Number(req.body.ownership_history_id) > 0
+        ? Number(req.body.ownership_history_id)
+        : null;
+    const reason = String(req.body?.reason ?? '').trim();
+
+    if (ownerId <= 0 || !reason) {
+      return sendError(
+        res,
+        422,
+        'VALIDATION_ERROR',
+        'Executive owner and resolution reason are mandatory.'
+      );
+    }
+
+    const tx = store.paymentTransactions.find(
+      (t) => t.id === txId && t.organization_id === auth.organization.id
+    );
+    if (!tx) return sendError(res, 404, 'PAYMENT_NOT_FOUND', 'Payment transaction not found.');
+    if (!tx.attribution_status.startsWith('EXCEPTION_')) {
+      return sendError(
+        res,
+        409,
+        'INVALID_STATE_TRANSITION',
+        'Only unattributed/exception transactions can be resolved through this flow.'
+      );
+    }
+
+    const targetOwner = store.users.find(
+      (u) => u.id === ownerId && u.organization_id === auth.organization.id
+    );
+    if (!targetOwner) {
+      return sendError(res, 404, 'USER_NOT_FOUND', 'Target executive not found in this organization.');
+    }
+
+    const prevStatus = tx.attribution_status;
+    const prevOwnerId = tx.attributed_owner_id;
+    const ts = nowIso();
+
+    for (const pa of store.paymentAttributions) {
+      if (pa.payment_transaction_id === txId) pa.is_active = false;
+    }
+
+    store.paymentAttributions.push({
+      id: store.nextPaymentAttributionId++,
+      organization_id: auth.organization.id,
+      payment_transaction_id: txId,
+      case_id: tx.case_id,
+      previous_owner_id: prevOwnerId,
+      attributed_owner_id: ownerId,
+      ownership_history_id: ohId,
+      attribution_status: 'MANUAL_RESOLVED',
+      resolution_reason: reason,
+      is_active: true,
+      attributed_by: auth.user.id,
+      attributed_at: ts,
+    });
+
+    tx.attribution_status = 'MANUAL_RESOLVED';
+    tx.attributed_owner_id = ownerId;
+    tx.ownership_history_id = ohId;
+    tx.updated_at = ts;
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: tx.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'PAYMENT_ATTRIBUTION_RESOLVED',
+      entity_type: 'payment_transaction',
+      entity_id: String(txId),
+      before_json: { attribution_status: prevStatus, attributed_owner_id: prevOwnerId },
+      after_json: { attribution_status: 'MANUAL_RESOLVED', attributed_owner_id: ownerId, reason },
+    });
+
+    return sendOk(res, { id: txId, attribution_status: 'MANUAL_RESOLVED', attributed_owner_id: ownerId });
+  });
+
+  app.post('/api/v1/payments/:id/reverse', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const txId = Number(req.params.id);
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+    const idemStoreKey = `${auth.organization.id}:POST /api/v1/payments/${txId}/reverse:${idemHeader}`;
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(idemStoreKey);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) {
+          return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        }
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const revRef = String(req.body?.reversal_reference ?? '').trim();
+    const reason = String(req.body?.reason ?? '').trim();
+    if (!revRef || !reason) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Reversal reference and reason are mandatory.');
+    }
+
+    const tx = store.paymentTransactions.find(
+      (t) => t.id === txId && t.organization_id === auth.organization.id
+    );
+    if (!tx) return sendError(res, 404, 'PAYMENT_NOT_FOUND', 'Payment transaction not found.');
+    if (tx.decision_status !== 'PAID') {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', 'Only confirmed PAID transactions can be reversed.');
+    }
+
+    const ts = nowIso();
+    store.paymentReversals.push({
+      id: store.nextPaymentReversalId++,
+      organization_id: auth.organization.id,
+      client_id: tx.client_id,
+      payment_transaction_id: txId,
+      case_id: tx.case_id,
+      reversal_reference: revRef,
+      reversal_amount: tx.amount,
+      reason,
+      reversed_by: auth.user.id,
+      reversed_at: ts,
+    });
+
+    tx.decision_status = 'REVERSED';
+    tx.updated_at = ts;
+
+    store.paymentDecisions.push({
+      id: store.nextPaymentDecisionId++,
+      organization_id: auth.organization.id,
+      payment_transaction_id: txId,
+      previous_decision: 'PAID',
+      new_decision: 'REVERSED',
+      reason: `Reversal ${revRef}: ${reason}`,
+      decided_by: auth.user.id,
+      decided_at: ts,
+    });
+
+    const caseRec = store.cases.find((c) => c.id === tx.case_id);
+    if (caseRec) recomputeCaseSettlementFlag(caseRec);
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: tx.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'PAYMENT_REVERSED',
+      entity_type: 'payment_transaction',
+      entity_id: String(txId),
+      before_json: { decision_status: 'PAID' },
+      after_json: { decision_status: 'REVERSED', reversal_reference: revRef, reason },
+    });
+
+    const payload = { id: txId, decision_status: 'REVERSED', reversal_reference: revRef };
+    const responseBody = { ok: true, data: payload };
+    if (idemHeader) {
+      store.idempotencyStore.set(idemStoreKey, {
+        request_hash: reqHash,
+        response_status: 200,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(200).json(responseBody);
+  });
+
+  app.post('/api/v1/cases/:id/settle', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const caseId = Number(req.params.id);
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+    const idemStoreKey = `${auth.organization.id}:POST /api/v1/cases/${caseId}/settle:${idemHeader}`;
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(idemStoreKey);
+      if (existing && existing.expires_at > Date.now()) {
+        if (existing.request_hash !== reqHash) {
+          return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        }
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const notes = String(req.body?.settlement_notes ?? '').trim();
+    const settlementAmountRaw = req.body?.settlement_amount;
+    if (!notes) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Settlement confirmation notes are mandatory.');
+    }
+
+    const caseRec = store.cases.find(
+      (c) => c.id === caseId && c.organization_id === auth.organization.id
+    );
+    if (!caseRec) return sendError(res, 404, 'CASE_NOT_FOUND', 'Case not found.');
+    if (caseRec.settlement_status === 'CONFIRMED_SETTLED' || caseRec.case_status === 'ALREADY_PAID') {
+      return sendError(res, 409, 'ALREADY_SETTLED', 'Case settlement has already been confirmed.');
+    }
+
+    const paidTxs = store.paymentTransactions.filter(
+      (pt) => pt.case_id === caseId && pt.decision_status === 'PAID'
+    );
+    const paidTotal = sumDecimalStrings(paidTxs.map((pt) => pt.amount));
+    if (toPaise(paidTotal) <= 0n && !req.body?.override_zero_paid) {
+      return sendError(
+        res,
+        422,
+        'NO_PAID_TRANSACTIONS',
+        'At least one confirmed PAID transaction is required before confirming full settlement.'
+      );
+    }
+
+    const settledAmtNorm =
+      settlementAmountRaw !== undefined && settlementAmountRaw !== null && Number.isFinite(Number(settlementAmountRaw))
+        ? toDecimalString(Number(settlementAmountRaw))
+        : paidTotal;
+
+    const ts = nowIso();
+    const prevCaseStatus = caseRec.case_status;
+    const prevSettlementStatus = caseRec.settlement_status;
+
+    const openOh = store.ownershipHistory.find((oh) => oh.case_id === caseId && oh.released_at === null);
+    if (openOh) openOh.released_at = ts;
+
+    caseRec.case_status = 'ALREADY_PAID';
+    caseRec.settlement_status = 'CONFIRMED_SETTLED';
+    caseRec.current_owner_id = null;
+    caseRec.is_locked = true;
+    caseRec.row_version++;
+    caseRec.updated_at = ts;
+
+    store.caseSettlements.push({
+      id: store.nextSettlementId++,
+      organization_id: auth.organization.id,
+      client_id: caseRec.client_id,
+      case_id: caseId,
+      confirmed_paid_total: paidTotal,
+      foreclosure_amount: caseRec.approximate_foreclosure_amount,
+      settlement_amount: settledAmtNorm,
+      settlement_notes: notes,
+      confirmed_by: auth.user.id,
+      confirmed_at: ts,
+      is_active: true,
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: caseRec.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'CASE_SETTLEMENT_CONFIRMED',
+      entity_type: 'case',
+      entity_id: String(caseId),
+      before_json: { case_status: prevCaseStatus, settlement_status: prevSettlementStatus },
+      after_json: {
+        case_status: 'ALREADY_PAID',
+        settlement_status: 'CONFIRMED_SETTLED',
+        confirmed_paid_total: paidTotal,
+        notes,
+      },
+    });
+
+    const payload = { case_id: caseId, case_status: 'ALREADY_PAID', settlement_status: 'CONFIRMED_SETTLED' };
+    const responseBody = { ok: true, data: payload };
+    if (idemHeader) {
+      store.idempotencyStore.set(idemStoreKey, {
+        request_hash: reqHash,
+        response_status: 200,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(200).json(responseBody);
+  });
+
+  // -------------------------------------------------------------------------
+  // Phase 6: Rollback Management (Post-Settlement Exceptions, Isolated Credit)
+  // -------------------------------------------------------------------------
+  function computeOriginalCreditPayload(caseId: number, orgId: number) {
+    const ownershipHistory = store.ownershipHistory
+      .filter((oh) => oh.case_id === caseId)
+      .sort((a, b) => a.assigned_at.localeCompare(b.assigned_at) || a.id - b.id)
+      .map((oh) => {
+        const owner = store.users.find((u) => u.id === oh.owner_id);
+        return {
+          ...oh,
+          owner_name: owner?.full_name ?? 'Unknown',
+          owner_code: owner?.employee_code ?? '',
+          assigned_by_name: store.users.find((u) => u.id === oh.assigned_by)?.full_name ?? 'System',
+        };
+      });
+
+    const payments = store.paymentTransactions
+      .filter((pt) => pt.case_id === caseId && pt.organization_id === orgId)
+      .sort((a, b) => (a.payment_ts ?? a.created_at).localeCompare(b.payment_ts ?? b.created_at) || a.id - b.id)
+      .map(hydratePaymentTx);
+
+    const paidTx = payments.filter((p) => p.decision_status === 'PAID');
+    const dacPaidTotal = sumDecimalStrings(
+      paidTx.filter((p) => p.payment_type === 'DAC').map((p) => p.amount)
+    );
+    const ecsPaidTotal = sumDecimalStrings(
+      paidTx.filter((p) => p.payment_type === 'ECS').map((p) => p.amount)
+    );
+    const specialPaidTotal = sumDecimalStrings(
+      paidTx.filter((p) => p.payment_type === 'SPECIAL').map((p) => p.amount)
+    );
+    const reversedTotal = sumDecimalStrings(
+      payments.filter((p) => p.decision_status === 'REVERSED').map((p) => p.amount)
+    );
+    const totalPaidAllTypes = sumDecimalStrings([dacPaidTotal, ecsPaidTotal, specialPaidTotal]);
+
+    const activeSettlement = store.caseSettlements.find(
+      (cs) => cs.case_id === caseId && cs.organization_id === orgId && cs.is_active
+    );
+    const settlement = activeSettlement
+      ? {
+          ...activeSettlement,
+          confirmed_by_name:
+            store.users.find((u) => u.id === activeSettlement.confirmed_by)?.full_name ?? 'Management',
+        }
+      : null;
+
+    const reversals = store.paymentReversals
+      .filter((pr) => pr.case_id === caseId && pr.organization_id === orgId)
+      .sort((a, b) => b.reversed_at.localeCompare(a.reversed_at))
+      .map((pr) => ({
+        ...pr,
+        reversed_by_name: store.users.find((u) => u.id === pr.reversed_by)?.full_name ?? 'Management',
+      }));
+
+    const lastPaid = paidTx.length > 0 ? paidTx[paidTx.length - 1] : null;
+    const lastOh = ownershipHistory.length > 0 ? ownershipHistory[ownershipHistory.length - 1] : null;
+
+    return {
+      ownership_history: ownershipHistory,
+      payments,
+      reversals,
+      settlement,
+      dac_paid_total: dacPaidTotal,
+      ecs_paid_total: ecsPaidTotal,
+      special_paid_total: specialPaidTotal,
+      reversed_total: reversedTotal,
+      primary_owner_id: lastPaid?.attributed_owner_id ?? lastOh?.owner_id ?? null,
+      primary_owner_name: lastPaid?.attributed_owner_name ?? lastOh?.owner_name ?? null,
+      primary_owner_code: lastPaid?.attributed_owner_code ?? lastOh?.owner_code ?? null,
+      primary_oh_id: lastPaid?.ownership_history_id ?? lastOh?.id ?? null,
+      primary_tx_id: lastPaid?.id ?? null,
+      primary_payment_type: (lastPaid?.payment_type ?? 'DAC') as PaymentType,
+      total_paid_all_types: totalPaidAllTypes,
+    };
+  }
+
+  function hydrateRollbackRow(rb: RollbackCaseRecord) {
+    const c = store.cases.find((ca) => ca.id === rb.case_id);
+    const cl = store.clients.find((cli) => cli.id === rb.client_id);
+    const origU = rb.original_owner_id ? store.users.find((u) => u.id === rb.original_owner_id) : null;
+    const rbU = rb.current_rollback_executive_id
+      ? store.users.find((u) => u.id === rb.current_rollback_executive_id)
+      : null;
+    const abU = store.users.find((u) => u.id === rb.assigned_by);
+    const cbU = rb.closed_by ? store.users.find((u) => u.id === rb.closed_by) : null;
+
+    return {
+      ...rb,
+      agreement_id: c?.agreement_id ?? '',
+      customer_name: c?.customer_name ?? '',
+      mobile_number: c?.mobile_number ?? '',
+      city: c?.city ?? '',
+      bucket: c?.bucket ?? '',
+      emi_amount: c?.emi_amount ?? '0.00',
+      principal_outstanding: c?.principal_outstanding ?? '0.00',
+      approximate_foreclosure_amount: c?.approximate_foreclosure_amount ?? '0.00',
+      case_status: c?.case_status ?? 'ROLLBACK_ASSIGNED',
+      settlement_status: c?.settlement_status ?? 'CONFIRMED_SETTLED',
+      is_locked: c?.is_locked ?? true,
+      client_name: cl?.name ?? '',
+      client_code: cl?.code ?? '',
+      original_owner_name: origU?.full_name ?? null,
+      original_owner_code: origU?.employee_code ?? null,
+      rollback_executive_name: rbU?.full_name ?? null,
+      rollback_executive_code: rbU?.employee_code ?? null,
+      assigned_by_name: abU?.full_name ?? null,
+      closed_by_name: cbU?.full_name ?? null,
+    };
+  }
+
+  app.get('/api/v1/rollback', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const isMgmt = auth.user.role === 'MANAGEMENT';
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const perPage = Math.min(100, Math.max(1, Number(req.query.per_page ?? 25) || 25));
+
+    const status = String(req.query.status ?? 'ACTIVE').trim().toUpperCase();
+    const execId = Number(req.query.executive_id ?? 0) || 0;
+    const clientId = Number(req.query.client_id ?? 0) || 0;
+    const city = String(req.query.city ?? '').trim();
+    const bucket = String(req.query.bucket ?? '').trim();
+    const q = String(req.query.q ?? '').trim().toLowerCase();
+
+    const rows = store.rollbackCases
+      .filter((rb) => rb.organization_id === auth.organization.id)
+      .filter((rb) => {
+        if (!isMgmt && rb.current_rollback_executive_id !== auth.user.id) return false;
+        if (isMgmt && execId > 0 && rb.current_rollback_executive_id !== execId) return false;
+        if (isMgmt && clientId > 0 && rb.client_id !== clientId) return false;
+
+        if (status === 'ACTIVE') {
+          if (rb.rollback_status === 'ROLLBACK_CLOSED') return false;
+        } else if (
+          status === 'ROLLBACK_ASSIGNED' ||
+          status === 'IN_PROGRESS' ||
+          status === 'ESCALATED' ||
+          status === 'ROLLBACK_CLOSED'
+        ) {
+          if (rb.rollback_status !== status) return false;
+        }
+
+        const c = store.cases.find((ca) => ca.id === rb.case_id);
+        if (city && c?.city !== city) return false;
+        if (bucket && c?.bucket !== bucket) return false;
+        if (q) {
+          const hay = `${rb.rollback_code} ${c?.agreement_id ?? ''} ${c?.customer_name ?? ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => b.rollback_assigned_at.localeCompare(a.rollback_assigned_at) || b.id - a.id)
+      .map(hydrateRollbackRow);
+
+    const total = rows.length;
+    const start = (page - 1) * perPage;
+    return sendOk(res, rows.slice(start, start + perPage), {
+      page,
+      per_page: perPage,
+      total,
+      total_pos: sumDecimalStrings(rows.map((r) => r.original_payment_amount)),
+    });
+  });
+
+  app.get('/api/v1/rollback/eligible-cases', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const clientId = Number(req.query.client_id ?? 0) || 0;
+    const q = String(req.query.q ?? '').trim().toLowerCase();
+
+    const eligible = store.cases
+      .filter((c) => {
+        if (c.organization_id !== auth.organization.id) return false;
+        if (c.case_status !== 'ALREADY_PAID' || c.settlement_status !== 'CONFIRMED_SETTLED') return false;
+        const hasOpenRb = store.rollbackCases.some(
+          (rb) => rb.case_id === c.id && rb.is_active && rb.rollback_status !== 'ROLLBACK_CLOSED'
+        );
+        if (hasOpenRb) return false;
+        if (clientId > 0 && c.client_id !== clientId) return false;
+        if (q && !`${c.agreement_id} ${c.customer_name}`.toLowerCase().includes(q)) return false;
+        return true;
+      })
+      .map((c) => {
+        const cl = store.clients.find((cli) => cli.id === c.client_id);
+        const credit = computeOriginalCreditPayload(c.id, auth.organization.id);
+        return {
+          case_id: c.id,
+          agreement_id: c.agreement_id,
+          client_id: c.client_id,
+          client_name: cl?.name ?? '',
+          client_code: cl?.code ?? '',
+          customer_name: c.customer_name,
+          city: c.city,
+          bucket: c.bucket,
+          principal_outstanding: c.principal_outstanding,
+          approximate_foreclosure_amount: c.approximate_foreclosure_amount,
+          case_status: c.case_status,
+          settlement_status: c.settlement_status,
+          confirmed_paid_total: credit.settlement?.confirmed_paid_total ?? credit.total_paid_all_types,
+          settlement_amount: credit.settlement?.settlement_amount ?? credit.total_paid_all_types,
+          settled_at: credit.settlement?.confirmed_at ?? null,
+          paid_dac: credit.dac_paid_total,
+          paid_ecs: credit.ecs_paid_total,
+          paid_special: credit.special_paid_total,
+          original_owner_name: credit.primary_owner_name,
+          original_owner_code: credit.primary_owner_code,
+        };
+      })
+      .sort((a, b) => (b.settled_at ?? '').localeCompare(a.settled_at ?? '') || b.case_id - a.case_id)
+      .slice(0, 100);
+
+    return sendOk(res, eligible);
+  });
+
+  app.get('/api/v1/rollback/:id', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const rbId = Number(req.params.id);
+    const rb = store.rollbackCases.find(
+      (r) => r.id === rbId && r.organization_id === auth.organization.id
+    );
+    if (!rb) return sendError(res, 404, 'ROLLBACK_NOT_FOUND', 'Rollback case record not found.');
+
+    if (auth.user.role !== 'MANAGEMENT' && rb.current_rollback_executive_id !== auth.user.id) {
+      return sendError(res, 403, 'FORBIDDEN', 'You can only inspect rollback cases assigned to you.');
+    }
+
+    const hydrated = hydrateRollbackRow(rb);
+    const credit = computeOriginalCreditPayload(rb.case_id, auth.organization.id);
+    const assignments = store.rollbackAssignments
+      .filter((a) => a.rollback_case_id === rb.id)
+      .sort((a, b) => b.assigned_at.localeCompare(a.assigned_at) || b.id - a.id)
+      .map((a) => {
+        const execU = store.users.find((u) => u.id === a.rollback_executive_id);
+        const abU = store.users.find((u) => u.id === a.assigned_by);
+        return {
+          ...a,
+          rollback_executive_name: execU?.full_name ?? 'Executive',
+          rollback_executive_code: execU?.employee_code ?? '',
+          assigned_by_name: abU?.full_name ?? 'Management',
+        };
+      });
+
+    const history = store.rollbackHistory
+      .filter((h) => h.rollback_case_id === rb.id)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id)
+      .map((h) => {
+        const actor = store.users.find((u) => u.id === h.actor_id);
+        return {
+          ...h,
+          actor_name: actor?.full_name ?? 'System',
+          actor_code: actor?.employee_code ?? '',
+        };
+      });
+
+    return sendOk(res, {
+      rollback_case: hydrated,
+      original_credit: {
+        original_owner_id: rb.original_owner_id,
+        original_owner_name: hydrated.original_owner_name ?? credit.primary_owner_name,
+        original_owner_code: hydrated.original_owner_code ?? credit.primary_owner_code,
+        original_payment_amount: rb.original_payment_amount,
+        original_payment_type: rb.original_payment_type,
+        dac_paid_total: credit.dac_paid_total,
+        ecs_paid_total: credit.ecs_paid_total,
+        special_paid_total: credit.special_paid_total,
+        reversed_total: credit.reversed_total,
+        ownership_history: credit.ownership_history,
+        payments: credit.payments,
+        settlement: credit.settlement,
+      },
+      assignments,
+      history,
+      reversals: credit.reversals,
+    });
+  });
+
+  app.post('/api/v1/rollback/assign', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const idemStoreKey = `POST:/api/v1/rollback/assign:${auth.user.id}:${idemHeader}`;
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(idemStoreKey);
+      if (existing) {
+        if (existing.request_hash !== reqHash) {
+          return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        }
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const rawIds = req.body?.case_ids;
+    if (!Array.isArray(rawIds) || rawIds.length === 0) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Select at least one ALREADY_PAID case to assign for rollback.');
+    }
+    const caseIds = Array.from(
+      new Set(rawIds.map((v: unknown) => Number(v)).filter((v: number) => Number.isInteger(v) && v > 0))
+    );
+    const execId = Number(req.body?.rollback_executive_id ?? 0);
+    const remarks = String(req.body?.remarks ?? '').trim();
+
+    if (caseIds.length === 0 || execId <= 0 || !remarks) {
+      return sendError(
+        res,
+        422,
+        'VALIDATION_ERROR',
+        'Rollback executive, valid case selection, and rollback remarks are mandatory.'
+      );
+    }
+
+    const execUser = store.users.find(
+      (u) =>
+        u.id === execId &&
+        u.organization_id === auth.organization.id &&
+        u.status === 'ACTIVE' &&
+        u.role === 'EMPLOYEE'
+    );
+    if (!execUser) {
+      return sendError(res, 422, 'INVALID_EXECUTIVE', 'Rollback executive must be an active Employee.');
+    }
+
+    // Validate all cases atomically before mutating state
+    for (const cid of caseIds) {
+      const c = store.cases.find((ca) => ca.id === cid && ca.organization_id === auth.organization.id);
+      if (!c) return sendError(res, 404, 'CASE_NOT_FOUND', `Case #${cid} was not found.`);
+      if (c.case_status !== 'ALREADY_PAID' || c.settlement_status !== 'CONFIRMED_SETTLED') {
+        return sendError(
+          res,
+          409,
+          'INVALID_CASE_STATE',
+          `Agreement ${c.agreement_id} must be ALREADY_PAID / CONFIRMED_SETTLED before rollback assignment.`
+        );
+      }
+      if (!execUser.authorized_client_ids.includes(c.client_id)) {
+        return sendError(
+          res,
+          403,
+          'FORBIDDEN_CLIENT_SCOPE',
+          `Selected executive is not authorized for client #${c.client_id}.`
+        );
+      }
+      const hasOpenRb = store.rollbackCases.some(
+        (rb) => rb.case_id === c.id && rb.is_active && rb.rollback_status !== 'ROLLBACK_CLOSED'
+      );
+      if (hasOpenRb) {
+        return sendError(
+          res,
+          409,
+          'ROLLBACK_ALREADY_ACTIVE',
+          `Agreement ${c.agreement_id} already has an active rollback.`
+        );
+      }
+    }
+
+    const ts = nowIso();
+    const createdIds: number[] = [];
+
+    for (const cid of caseIds) {
+      const c = store.cases.find((ca) => ca.id === cid)!;
+      const prevCycles = store.rollbackCases.filter((rb) => rb.case_id === cid).map((rb) => rb.cycle_no);
+      const cycleNo = (prevCycles.length > 0 ? Math.max(...prevCycles) : 0) + 1;
+      const credit = computeOriginalCreditPayload(cid, auth.organization.id);
+      const rbId = store.nextRollbackCaseId++;
+      const rbCode = `RB-${auth.organization.id}-${String(rbId).padStart(4, '0')}`;
+
+      store.rollbackCases.push({
+        id: rbId,
+        organization_id: auth.organization.id,
+        client_id: c.client_id,
+        case_id: cid,
+        cycle_no: cycleNo,
+        rollback_code: rbCode,
+        original_owner_id: credit.primary_owner_id,
+        original_ownership_history_id: credit.primary_oh_id,
+        original_payment_transaction_id: credit.primary_tx_id,
+        original_payment_amount: credit.total_paid_all_types,
+        original_payment_type: credit.primary_payment_type,
+        original_credit_snapshot_json: {
+          original_owner_id: credit.primary_owner_id,
+          original_owner_name: credit.primary_owner_name,
+          dac_paid_total: credit.dac_paid_total,
+          ecs_paid_total: credit.ecs_paid_total,
+          special_paid_total: credit.special_paid_total,
+        },
+        rollback_status: 'ROLLBACK_ASSIGNED',
+        current_rollback_executive_id: execId,
+        rollback_assigned_at: ts,
+        rollback_closed_at: null,
+        rollback_remarks: remarks,
+        closure_outcome: null,
+        closure_notes: null,
+        assigned_by: auth.user.id,
+        closed_by: null,
+        is_active: true,
+        created_at: ts,
+        updated_at: ts,
+      });
+      createdIds.push(rbId);
+
+      store.rollbackAssignments.push({
+        id: store.nextRollbackAssignmentId++,
+        organization_id: auth.organization.id,
+        client_id: c.client_id,
+        rollback_case_id: rbId,
+        case_id: cid,
+        rollback_executive_id: execId,
+        assigned_by: auth.user.id,
+        assigned_at: ts,
+        released_at: null,
+        remarks,
+        is_active: true,
+      });
+
+      store.rollbackHistory.push({
+        id: store.nextRollbackHistoryId++,
+        organization_id: auth.organization.id,
+        client_id: c.client_id,
+        rollback_case_id: rbId,
+        case_id: cid,
+        event_type: 'ROLLBACK_ASSIGNED',
+        from_status: 'ALREADY_PAID',
+        to_status: 'ROLLBACK_ASSIGNED',
+        actor_id: auth.user.id,
+        remarks,
+        metadata_json: { rollback_executive_id: execId },
+        created_at: ts,
+      });
+
+      // Keep current_owner_id = null, is_locked = true, and original credit completely untouched
+      c.case_status = 'ROLLBACK_ASSIGNED';
+      c.current_owner_id = null;
+      c.is_locked = true;
+      c.row_version++;
+      c.updated_at = ts;
+
+      recordAudit(res, {
+        organization_id: auth.organization.id,
+        client_id: c.client_id,
+        user_id: auth.user.id,
+        role_code: 'MANAGEMENT',
+        action: 'ROLLBACK_ASSIGNED',
+        entity_type: 'rollback_case',
+        entity_id: String(rbId),
+        before_json: { case_status: 'ALREADY_PAID' },
+        after_json: {
+          case_status: 'ROLLBACK_ASSIGNED',
+          rollback_executive_id: execId,
+          remarks,
+        },
+      });
+    }
+
+    const payload = { assigned_count: createdIds.length, rollback_ids: createdIds };
+    const responseBody = { ok: true, data: payload };
+    if (idemHeader) {
+      store.idempotencyStore.set(idemStoreKey, {
+        request_hash: reqHash,
+        response_status: 201,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(201).json(responseBody);
+  });
+
+  app.post('/api/v1/rollback/:id/reassign', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const rbId = Number(req.params.id);
+    const execId = Number(req.body?.rollback_executive_id ?? 0);
+    const remarks = String(req.body?.remarks ?? '').trim();
+
+    if (execId <= 0 || !remarks) {
+      return sendError(
+        res,
+        422,
+        'VALIDATION_ERROR',
+        'Target rollback executive and reassignment remarks are mandatory.'
+      );
+    }
+
+    const rb = store.rollbackCases.find(
+      (r) => r.id === rbId && r.organization_id === auth.organization.id
+    );
+    if (!rb) return sendError(res, 404, 'ROLLBACK_NOT_FOUND', 'Rollback case not found.');
+    if (rb.rollback_status === 'ROLLBACK_CLOSED') {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', 'Closed rollback cases cannot be reassigned.');
+    }
+
+    const execUser = store.users.find(
+      (u) =>
+        u.id === execId &&
+        u.organization_id === auth.organization.id &&
+        u.status === 'ACTIVE' &&
+        u.role === 'EMPLOYEE' &&
+        u.authorized_client_ids.includes(rb.client_id)
+    );
+    if (!execUser) {
+      return sendError(
+        res,
+        422,
+        'INVALID_EXECUTIVE',
+        'Target executive must be an active Employee authorized for this client.'
+      );
+    }
+
+    const ts = nowIso();
+    const prevExec = rb.current_rollback_executive_id;
+
+    for (const a of store.rollbackAssignments) {
+      if (a.rollback_case_id === rb.id && a.is_active) {
+        a.released_at = ts;
+        a.is_active = false;
+      }
+    }
+
+    store.rollbackAssignments.push({
+      id: store.nextRollbackAssignmentId++,
+      organization_id: auth.organization.id,
+      client_id: rb.client_id,
+      rollback_case_id: rb.id,
+      case_id: rb.case_id,
+      rollback_executive_id: execId,
+      assigned_by: auth.user.id,
+      assigned_at: ts,
+      released_at: null,
+      remarks,
+      is_active: true,
+    });
+
+    rb.current_rollback_executive_id = execId;
+    rb.rollback_remarks = remarks;
+    rb.updated_at = ts;
+
+    store.rollbackHistory.push({
+      id: store.nextRollbackHistoryId++,
+      organization_id: auth.organization.id,
+      client_id: rb.client_id,
+      rollback_case_id: rb.id,
+      case_id: rb.case_id,
+      event_type: 'ROLLBACK_REASSIGNED',
+      from_status: rb.rollback_status,
+      to_status: rb.rollback_status,
+      actor_id: auth.user.id,
+      remarks,
+      metadata_json: { previous_executive_id: prevExec, new_executive_id: execId },
+      created_at: ts,
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: rb.client_id,
+      user_id: auth.user.id,
+      role_code: 'MANAGEMENT',
+      action: 'ROLLBACK_REASSIGNED',
+      entity_type: 'rollback_case',
+      entity_id: String(rb.id),
+      before_json: { current_rollback_executive_id: prevExec },
+      after_json: { current_rollback_executive_id: execId, remarks },
+    });
+
+    return sendOk(res, { id: rb.id, current_rollback_executive_id: execId });
+  });
+
+  app.post('/api/v1/rollback/:id/update-status', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const rbId = Number(req.params.id);
+    const nextRaw = String(req.body?.rollback_status ?? '').trim().toUpperCase();
+    const remarks = String(req.body?.remarks ?? '').trim();
+
+    if (!remarks) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Progress remarks are mandatory.');
+    }
+
+    const rb = store.rollbackCases.find(
+      (r) => r.id === rbId && r.organization_id === auth.organization.id
+    );
+    if (!rb) return sendError(res, 404, 'ROLLBACK_NOT_FOUND', 'Rollback case not found.');
+
+    if (auth.user.role !== 'MANAGEMENT' && rb.current_rollback_executive_id !== auth.user.id) {
+      return sendError(
+        res,
+        403,
+        'FORBIDDEN',
+        'Only the assigned rollback executive or Management can update progress.'
+      );
+    }
+    if (rb.rollback_status === 'ROLLBACK_CLOSED') {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', 'Rollback case is already closed.');
+    }
+
+    const allowed: RollbackStatus[] = ['ROLLBACK_ASSIGNED', 'IN_PROGRESS', 'ESCALATED'];
+    const finalStatus = (nextRaw || rb.rollback_status) as RollbackStatus;
+    if (!allowed.includes(finalStatus)) {
+      return sendError(
+        res,
+        422,
+        'VALIDATION_ERROR',
+        'Invalid rollback progress status. Use /close to finalize closure.'
+      );
+    }
+
+    const ts = nowIso();
+    const prevStatus = rb.rollback_status;
+    rb.rollback_status = finalStatus;
+    rb.rollback_remarks = remarks;
+    rb.updated_at = ts;
+
+    store.rollbackHistory.push({
+      id: store.nextRollbackHistoryId++,
+      organization_id: auth.organization.id,
+      client_id: rb.client_id,
+      rollback_case_id: rb.id,
+      case_id: rb.case_id,
+      event_type: finalStatus !== prevStatus ? 'STATUS_UPDATED' : 'REMARK_ADDED',
+      from_status: prevStatus,
+      to_status: finalStatus,
+      actor_id: auth.user.id,
+      remarks,
+      metadata_json: null,
+      created_at: ts,
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: rb.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'ROLLBACK_UPDATED',
+      entity_type: 'rollback_case',
+      entity_id: String(rb.id),
+      before_json: { rollback_status: prevStatus },
+      after_json: { rollback_status: finalStatus, remarks },
+    });
+
+    return sendOk(res, { id: rb.id, rollback_status: finalStatus });
+  });
+
+  app.post('/api/v1/rollback/:id/close', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const rbId = Number(req.params.id);
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const idemStoreKey = `POST:/api/v1/rollback/${rbId}/close:${auth.user.id}:${idemHeader}`;
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(idemStoreKey);
+      if (existing) {
+        if (existing.request_hash !== reqHash) {
+          return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        }
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const outcome = String(req.body?.closure_outcome ?? 'VALIDATED_NO_RECOVERY')
+      .trim()
+      .toUpperCase() as RollbackClosureOutcome;
+    const notes = String(req.body?.closure_notes ?? '').trim();
+    const allowedOutcomes: RollbackClosureOutcome[] = [
+      'RECOVERED',
+      'VALIDATED_NO_RECOVERY',
+      'REVERSAL_TRIGGERED',
+      'CLOSED_OTHER',
+    ];
+    if (!allowedOutcomes.includes(outcome) || !notes) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Valid closure outcome and closure notes are mandatory.');
+    }
+
+    const rb = store.rollbackCases.find(
+      (r) => r.id === rbId && r.organization_id === auth.organization.id
+    );
+    if (!rb) return sendError(res, 404, 'ROLLBACK_NOT_FOUND', 'Rollback case not found.');
+    if (rb.rollback_status === 'ROLLBACK_CLOSED') {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', 'Rollback case is already closed.');
+    }
+
+    const ts = nowIso();
+    const prevStatus = rb.rollback_status;
+    rb.rollback_status = 'ROLLBACK_CLOSED';
+    rb.rollback_closed_at = ts;
+    rb.closure_outcome = outcome;
+    rb.closure_notes = notes;
+    rb.closed_by = auth.user.id;
+    rb.updated_at = ts;
+
+    for (const a of store.rollbackAssignments) {
+      if (a.rollback_case_id === rb.id && a.is_active) {
+        a.released_at = ts;
+        a.is_active = false;
+      }
+    }
+
+    const c = store.cases.find((ca) => ca.id === rb.case_id);
+    const prevCaseStatus = c?.case_status ?? 'ROLLBACK_ASSIGNED';
+    if (c) {
+      c.case_status = 'ROLLBACK_CLOSED';
+      c.current_owner_id = null;
+      c.is_locked = true;
+      c.row_version++;
+      c.updated_at = ts;
+    }
+
+    store.rollbackHistory.push({
+      id: store.nextRollbackHistoryId++,
+      organization_id: auth.organization.id,
+      client_id: rb.client_id,
+      rollback_case_id: rb.id,
+      case_id: rb.case_id,
+      event_type: 'ROLLBACK_CLOSED',
+      from_status: prevStatus,
+      to_status: 'ROLLBACK_CLOSED',
+      actor_id: auth.user.id,
+      remarks: notes,
+      metadata_json: { closure_outcome: outcome },
+      created_at: ts,
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: rb.client_id,
+      user_id: auth.user.id,
+      role_code: 'MANAGEMENT',
+      action: 'ROLLBACK_CLOSED',
+      entity_type: 'rollback_case',
+      entity_id: String(rb.id),
+      before_json: { rollback_status: prevStatus, case_status: prevCaseStatus },
+      after_json: {
+        rollback_status: 'ROLLBACK_CLOSED',
+        case_status: 'ROLLBACK_CLOSED',
+        closure_outcome: outcome,
+        closure_notes: notes,
+      },
+    });
+
+    const payload = { id: rb.id, rollback_status: 'ROLLBACK_CLOSED', case_status: 'ROLLBACK_CLOSED' };
+    const responseBody = { ok: true, data: payload };
+    if (idemHeader) {
+      store.idempotencyStore.set(idemStoreKey, {
+        request_hash: reqHash,
+        response_status: 200,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(200).json(responseBody);
+  });
+
+  app.post('/api/v1/rollback/:id/reverse-payment', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const rbId = Number(req.params.id);
+    const idemHeader = String(req.headers['idempotency-key'] ?? '').trim();
+    const idemStoreKey = `POST:/api/v1/rollback/${rbId}/reverse-payment:${auth.user.id}:${idemHeader}`;
+    const reqHash = crypto.createHash('sha256').update(JSON.stringify(req.body ?? {})).digest('hex');
+
+    if (idemHeader) {
+      const existing = store.idempotencyStore.get(idemStoreKey);
+      if (existing) {
+        if (existing.request_hash !== reqHash) {
+          return sendError(res, 409, 'IDEMPOTENCY_CONFLICT', 'Idempotency-Key reused with different payload.');
+        }
+        return res.status(existing.response_status).json(existing.response_body);
+      }
+    }
+
+    const txId = Number(req.body?.payment_transaction_id ?? 0);
+    const revRef = String(req.body?.reversal_reference ?? '').trim();
+    const reason = String(req.body?.reason ?? '').trim();
+
+    if (txId <= 0 || !revRef || !reason) {
+      return sendError(
+        res,
+        422,
+        'VALIDATION_ERROR',
+        'Payment transaction, reversal reference, and reason are mandatory.'
+      );
+    }
+
+    const rb = store.rollbackCases.find(
+      (r) => r.id === rbId && r.organization_id === auth.organization.id
+    );
+    if (!rb) return sendError(res, 404, 'ROLLBACK_NOT_FOUND', 'Rollback case not found.');
+
+    const tx = store.paymentTransactions.find(
+      (t) => t.id === txId && t.case_id === rb.case_id && t.organization_id === auth.organization.id
+    );
+    if (!tx) {
+      return sendError(res, 404, 'PAYMENT_NOT_FOUND', 'Payment transaction does not belong to this rollback case.');
+    }
+    if (tx.decision_status !== 'PAID') {
+      return sendError(res, 409, 'INVALID_STATE_TRANSITION', 'Only confirmed PAID transactions can be reversed.');
+    }
+
+    const ts = nowIso();
+    const revId = store.nextPaymentReversalId++;
+    store.paymentReversals.push({
+      id: revId,
+      organization_id: auth.organization.id,
+      client_id: tx.client_id,
+      payment_transaction_id: txId,
+      case_id: tx.case_id,
+      reversal_reference: revRef,
+      reversal_amount: tx.amount,
+      reason,
+      reversed_by: auth.user.id,
+      reversed_at: ts,
+    });
+
+    store.paymentDecisions.push({
+      id: store.nextPaymentDecisionId++,
+      organization_id: auth.organization.id,
+      payment_transaction_id: txId,
+      previous_decision: 'PAID',
+      new_decision: 'REVERSED',
+      reason: `Rollback reversal ${revRef}: ${reason}`,
+      decided_by: auth.user.id,
+      decided_at: ts,
+    });
+
+    tx.decision_status = 'REVERSED';
+    tx.decision_by = auth.user.id;
+    tx.decision_at = ts;
+    tx.decision_reason = `Reversed via ${revRef}: ${reason}`;
+    tx.updated_at = ts;
+
+    store.rollbackHistory.push({
+      id: store.nextRollbackHistoryId++,
+      organization_id: auth.organization.id,
+      client_id: rb.client_id,
+      rollback_case_id: rb.id,
+      case_id: rb.case_id,
+      event_type: 'REVERSAL_LINKED',
+      from_status: rb.rollback_status,
+      to_status: rb.rollback_status,
+      actor_id: auth.user.id,
+      remarks: `Separate linked reversal ${revRef}: ${reason}`,
+      metadata_json: {
+        payment_transaction_id: txId,
+        reversal_id: revId,
+        reversal_reference: revRef,
+        amount: tx.amount,
+      },
+      created_at: ts,
+    });
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: tx.client_id,
+      user_id: auth.user.id,
+      role_code: 'MANAGEMENT',
+      action: 'PAYMENT_REVERSED',
+      entity_type: 'payment_transaction',
+      entity_id: String(txId),
+      before_json: { decision_status: 'PAID' },
+      after_json: {
+        decision_status: 'REVERSED',
+        reversal_reference: revRef,
+        rollback_case_id: rb.id,
+      },
+    });
+
+    const payload = { reversal_id: revId, payment_transaction_id: txId, decision_status: 'REVERSED' };
+    const responseBody = { ok: true, data: payload };
+    if (idemHeader) {
+      store.idempotencyStore.set(idemStoreKey, {
+        request_hash: reqHash,
+        response_status: 200,
+        response_body: responseBody,
+        expires_at: Date.now() + 24 * 60 * 60 * 1000,
+      });
+    }
+    return res.status(200).json(responseBody);
+  });
+
+  // -------------------------------------------------------------------------
+  // Global Search & Audit
+  // -------------------------------------------------------------------------
+  app.get('/api/v1/search', requireAuth(false), (req, res) => {
+    const { user, organization, authorizedClientIds } = res.locals.auth as AuthContext;
+    const q = String(req.query.q ?? '').trim().toLowerCase();
+    if (!q) return sendOk(res, { cases: [], clients: [], users: [] });
+
+    const matchedCases = store.cases
+      .filter(
+        (c) =>
+          c.organization_id === organization.id &&
+          (user.role === 'MANAGEMENT' ||
+            (authorizedClientIds.includes(c.client_id) && c.current_owner_id === user.id)) &&
+          (c.agreement_id.toLowerCase().includes(q) ||
+            c.customer_name.toLowerCase().includes(q) ||
+            c.mobile_number.includes(q))
+      )
+      .slice(0, 6)
+      .map((c) => ({
+        id: c.id,
+        agreement_id: c.agreement_id,
+        customer_name: c.customer_name,
+        mobile_number: c.mobile_number,
+        city: c.city,
+        bucket: c.bucket,
+        principal_outstanding: c.principal_outstanding,
+        case_status: c.case_status,
+      }));
+
+    const matchedClients = store.clients
+      .filter(
+        (c) =>
+          c.organization_id === organization.id &&
+          (user.role === 'MANAGEMENT' || authorizedClientIds.includes(c.id)) &&
+          (c.name.toLowerCase().includes(q) || c.code.toLowerCase().includes(q))
+      )
+      .slice(0, 5)
+      .map((c) => ({ id: c.id, name: c.name, code: c.code, status: c.status }));
+
+    const matchedUsers =
+      user.role === 'MANAGEMENT'
+        ? store.users
+            .filter(
+              (u) =>
+                u.organization_id === organization.id &&
+                (u.full_name.toLowerCase().includes(q) ||
+                  u.employee_code.toLowerCase().includes(q) ||
+                  u.mobile_number.includes(q))
+            )
+            .slice(0, 5)
+            .map((u) => ({
+              id: u.id,
+              full_name: u.full_name,
+              employee_code: u.employee_code,
+              city: u.city,
+              role: u.role,
+              status: u.status,
+            }))
+        : [];
+
+    return sendOk(res, { cases: matchedCases, clients: matchedClients, users: matchedUsers });
+  });
+
+  app.get('/api/v1/audit', requireAuth(false), requireManagement, (req, res) => {
+    const { organization } = res.locals.auth as AuthContext;
+    const rows = store.auditLogs.filter((a) => a.organization_id === organization.id).slice(0, 80);
+    return sendOk(res, rows, { page: 1, per_page: 80, total: rows.length });
+  });
+
+  app.use('/api', (req, res) => {
+    return sendError(res, 404, 'ROUTE_NOT_FOUND', `Endpoint ${req.method} ${req.originalUrl} was not found.`);
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const PORT = Number(process.env.PORT ?? 3000);
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Mahavtaar Intelligent Case Manager listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

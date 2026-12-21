@@ -1,0 +1,927 @@
+export type RoleCode = 'MANAGEMENT' | 'EMPLOYEE';
+export type RecordStatus = 'ACTIVE' | 'INACTIVE';
+export type ThemePreference = 'light' | 'dark' | 'system';
+
+export type CaseStatus =
+  | 'UNASSIGNED'
+  | 'ACTIVE'
+  | 'RELEASE_REQUESTED'
+  | 'READY_TO_ASSIGN'
+  | 'ALREADY_PAID'
+  | 'ROLLBACK_ASSIGNED'
+  | 'ROLLBACK_CLOSED'
+  | 'RESTRICTED';
+
+export type SettlementStatus =
+  | 'UNSETTLED'
+  | 'PARTIAL_PAID'
+  | 'PENDING_CONFIRMATION'
+  | 'CONFIRMED_SETTLED';
+
+export interface Organization {
+  id: number;
+  name: string;
+  code: string;
+  brand_color: string;
+  is_demo: boolean;
+}
+
+export interface ClientSummary {
+  id: number;
+  name: string;
+  code: string;
+  status?: RecordStatus;
+}
+
+export interface ClientRecord {
+  id: number;
+  organization_id: number;
+  name: string;
+  code: string;
+  contact_name: string | null;
+  contact_email: string | null;
+  contact_phone: string | null;
+  status: RecordStatus;
+  transfer_requires_management_approval: boolean;
+  confirm_word_case_threshold: number;
+  total_cases: number;
+  total_pos: string;
+  assigned_users_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserRecord {
+  id: number;
+  employee_code: string;
+  full_name: string;
+  email: string;
+  mobile_number: string;
+  city: string | null;
+  role: RoleCode;
+  status: RecordStatus;
+  theme_preference: ThemePreference;
+  max_active_cases: number;
+  max_active_pos: string;
+  allocation_weight: string;
+  active_cases_count: number;
+  active_pos: string;
+  authorized_clients: ClientSummary[];
+  last_login_at: string | null;
+  created_at: string;
+}
+
+export interface AuthSessionData {
+  csrf_token: string;
+  access_token?: string;
+  user: UserRecord;
+  organization: Organization;
+  authorized_clients: ClientSummary[];
+}
+
+export interface CaseRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  client_name: string;
+  client_code: string;
+  agreement_id: string;
+  customer_name: string;
+  mobile_number: string;
+  city: string;
+  bucket: string;
+  emi_amount: string;
+  principal_outstanding: string;
+  approximate_foreclosure_amount: string;
+  current_owner_id: number | null;
+  owner_name: string | null;
+  owner_code: string | null;
+  assigned_at: string | null;
+  case_status: CaseStatus;
+  settlement_status: SettlementStatus;
+  is_locked: boolean;
+  last_feedback_text: string | null;
+  last_feedback_at: string | null;
+  row_version: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OwnershipInterval {
+  id: number;
+  case_id: number;
+  owner_id: number;
+  owner_name: string;
+  owner_code: string;
+  assigned_at: string;
+  released_at: string | null;
+  assignment_type: string;
+  assigned_by: number;
+  assigned_by_name: string;
+  assignment_batch_id: number | null;
+  transfer_reference: number | null;
+  release_reference: number | null;
+}
+
+export interface AttributeHistoryRecord {
+  id: number;
+  field_name: string;
+  old_value: string | null;
+  new_value: string | null;
+  changed_by_name: string;
+  import_batch_id: number | null;
+  effective_from: string;
+}
+
+export interface CaseFeedbackRecord {
+  id: number;
+  user_id: number;
+  user_name: string;
+  employee_code: string;
+  contact_status: string;
+  feedback_code: string;
+  remarks: string;
+  next_follow_up_at: string | null;
+  created_at: string;
+}
+
+export interface CaseNoteRecord {
+  id: number;
+  user_id: number;
+  user_name: string;
+  user_role: RoleCode;
+  visibility: 'ALL_AUTHORIZED' | 'MANAGEMENT_ONLY';
+  note_text: string;
+  created_at: string;
+}
+
+export interface CaseDetailResponse {
+  case: CaseRecord;
+  ownership_history: OwnershipInterval[];
+  attribute_history: AttributeHistoryRecord[];
+  feedback: CaseFeedbackRecord[];
+  notes: CaseNoteRecord[];
+  audit_logs: AuditEntry[];
+  release_requests?: ReleaseRequestRecord[];
+  transfer_requests?: TransferRequestRecord[];
+  payments?: PaymentTransactionRecord[];
+  settlement?: CaseSettlementRecord | null;
+  rollback_case?: RollbackCaseRecord | null;
+}
+
+export interface ImportBatchRecord {
+  id: number;
+  client_id: number;
+  client_name: string;
+  client_code?: string;
+  import_type: 'MASTER_ALLOCATION' | 'PAYMENT';
+  original_filename: string;
+  status: string;
+  total_rows: number;
+  valid_rows: number;
+  error_rows: number;
+  duplicate_rows: number;
+  new_cases_count: number;
+  updated_cases_count: number;
+  skipped_unchanged_count: number;
+  uploaded_by_name?: string;
+  confirmed_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
+export interface ImportPreviewResponse {
+  batch: ImportBatchRecord;
+  errors: Array<{
+    id: number;
+    row_number: number;
+    agreement_id: string | null;
+    field_name: string | null;
+    error_code: string;
+    error_message: string;
+  }>;
+  sample_changes: Array<{
+    row_number: number;
+    agreement_id: string | null;
+    action_type: 'INSERT' | 'UPDATE';
+    diff_json: Record<string, { old: string; new: string }> | null;
+  }>;
+}
+
+export interface SavedViewRecord {
+  id: number;
+  name: string;
+  entity_type: string;
+  is_shared: boolean;
+  config: Record<string, string>;
+  created_at: string;
+}
+
+export interface AuditEntry {
+  id: number;
+  organization_id: number;
+  client_id: number | null;
+  user_id: number | null;
+  role_code: RoleCode | 'SYSTEM';
+  action: string;
+  entity_type: string;
+  entity_id: string | null;
+  before_json: unknown;
+  after_json: unknown;
+  request_id: string;
+  created_at: string;
+}
+
+export interface ApiMeta {
+  page: number;
+  per_page: number;
+  total: number;
+  total_pos?: string;
+}
+
+export interface ApiErrorPayload {
+  code: string;
+  message: string;
+  fields?: Record<string, string>;
+  request_id: string;
+}
+
+export type AllocationMethodCode =
+  | 'EQUAL'
+  | 'ROUND_ROBIN'
+  | 'ABC_RATIO'
+  | 'LOWER_MIDDLE_UPPER'
+  | 'POS_BALANCED'
+  | 'WEIGHTED'
+  | 'RANDOM_SHUFFLE'
+  | 'BUCKET_WISE'
+  | 'CITY_WISE'
+  | 'CAPACITY_BASED'
+  | 'CUSTOM'
+  | 'HYBRID'
+  | 'BULK_DIRECT';
+
+export interface AllocationExecutiveSnapshot {
+  user_id: number;
+  full_name: string;
+  employee_code: string;
+  city: string | null;
+  current_cases: number;
+  new_cases: number;
+  projected_cases: number;
+  max_cases: number;
+  current_pos: string;
+  new_pos: string;
+  projected_pos: string;
+  max_pos: string;
+  capacity_violated: boolean;
+}
+
+export interface AllocationExcludedItem {
+  case_id: number;
+  agreement_id: string;
+  customer_name: string;
+  bucket: string;
+  city: string;
+  principal_outstanding: string;
+  reason_code: string;
+  reason: string;
+}
+
+export interface AllocationPreviewAssignment {
+  batch_id?: number;
+  sequence_order: number;
+  case_id?: number;
+  agreement_id: string;
+  customer_name: string;
+  client_id?: number;
+  client_name?: string;
+  executive_id: number;
+  executive_name: string;
+  executive_code: string;
+  previous_owner_id?: number | null;
+  group_label?: string | null;
+  bucket: string;
+  city: string;
+  principal_outstanding: string;
+}
+
+export interface AllocationPreviewResponse {
+  batch_id: number;
+  preview_token: string;
+  seed_hex: string;
+  total_selected_cases: number;
+  total_selected_pos: string;
+  allocated_cases_count: number;
+  allocated_pos: string;
+  executives: AllocationExecutiveSnapshot[];
+  excluded: AllocationExcludedItem[];
+  unallocated: AllocationExcludedItem[];
+  has_capacity_violation: boolean;
+  imbalance_spread_pos: string;
+  imbalance_cv_pct: number;
+  bucket_matrix: Array<{ bucket: string; count: number; pos: string }>;
+  city_matrix: Array<{ city: string; count: number; pos: string }>;
+  lmu_breakdown: Array<{ group_label: string; count: number; pos: string }>;
+  sample_assignments: AllocationPreviewAssignment[];
+}
+
+export interface BulkAllocationError {
+  row_number: number;
+  agreement_id: string;
+  executive_identifier: string;
+  error_code: string;
+  error_message: string;
+}
+
+export interface BulkAllocationPreviewResponse {
+  batch_id: number;
+  preview_token: string;
+  total_selected_cases: number;
+  valid_cases_count: number;
+  allocated_cases_count: number;
+  allocated_pos: string;
+  invalid_rows_count: number;
+  can_commit: boolean;
+  executives: AllocationExecutiveSnapshot[];
+  errors: BulkAllocationError[];
+  sample_assignments: AllocationPreviewAssignment[];
+}
+
+export interface AllocationBatchRecord {
+  id: number;
+  organization_id: number;
+  client_id: number | null;
+  client_name?: string;
+  strategy_id: number | null;
+  source_mode: 'ENGINE' | 'BULK_UPLOAD' | 'BULK_PASTE' | 'MANUAL';
+  method_code: AllocationMethodCode;
+  original_filename: string | null;
+  status: 'PREVIEWED' | 'COMMITTED' | 'CANCELLED' | 'INVALIDATED';
+  config_json: Record<string, unknown>;
+  seed_hex: string | null;
+  total_selected_cases: number;
+  total_selected_pos: string;
+  allocated_cases_count: number;
+  allocated_pos: string;
+  unallocated_cases_count: number;
+  invalid_rows_count: number;
+  override_capacity_violations: boolean;
+  allow_reassign_existing: boolean;
+  imbalance_spread_pos: string;
+  imbalance_cv_pct: number;
+  created_by: number;
+  created_by_name?: string;
+  committed_by: number | null;
+  previewed_at: string;
+  committed_at: string | null;
+  created_at: string;
+}
+
+export interface AllocationBatchDetailResponse {
+  batch: AllocationBatchRecord;
+  executives: AllocationExecutiveSnapshot[];
+  preview_results: AllocationPreviewAssignment[];
+  errors: BulkAllocationError[];
+}
+
+export interface AllocationStrategyRecord {
+  id: number;
+  organization_id: number;
+  name: string;
+  description: string | null;
+  method_code: AllocationMethodCode;
+  config: Record<string, unknown>;
+  filters: Record<string, unknown> | null;
+  is_shared: boolean;
+  is_demo: boolean;
+  created_by: number;
+  created_by_name?: string;
+  created_at: string;
+}
+
+// Phase 4: Release Requests, Ready-to-Assign & Transfers
+export interface QueueCounts {
+  pending_releases: number;
+  ready_to_assign: number;
+  pending_transfers: number;
+  pending_payments: number;
+  unattributed_payments: number;
+  active_rollbacks: number;
+}
+
+export interface ReleaseReasonRecord {
+  id: number;
+  organization_id: number;
+  label: string;
+  is_system_default: boolean;
+  is_active: boolean;
+  created_at: string;
+}
+
+export type ReleaseRequestStatus =
+  | 'PENDING'
+  | 'NEEDS_CLARIFICATION'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'WITHDRAWN';
+
+export interface ReleaseRequestEventRecord {
+  id: number;
+  release_request_id: number;
+  actor_id: number;
+  actor_name?: string;
+  actor_code?: string;
+  event_type:
+    | 'SUBMITTED'
+    | 'CLARIFICATION_REQUESTED'
+    | 'CLARIFICATION_REPLIED'
+    | 'APPROVED'
+    | 'REJECTED'
+    | 'WITHDRAWN';
+  message: string | null;
+  created_at: string;
+}
+
+export interface ReleaseRequestRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  case_id: number;
+  requested_by: number;
+  current_owner_id: number;
+  release_reason_id: number | null;
+  reason_text: string;
+  remarks: string;
+  last_action_feedback: string;
+  status: ReleaseRequestStatus;
+  clarification_message: string | null;
+  clarification_reply: string | null;
+  decision_by: number | null;
+  decision_reason: string | null;
+  submitted_at: string;
+  decided_at: string | null;
+  agreement_id?: string;
+  customer_name?: string;
+  mobile_number?: string;
+  city?: string;
+  bucket?: string;
+  principal_outstanding?: string;
+  emi_amount?: string;
+  approximate_foreclosure_amount?: string;
+  case_status?: CaseStatus;
+  settlement_status?: SettlementStatus;
+  last_feedback_text?: string | null;
+  last_feedback_at?: string | null;
+  client_name?: string;
+  client_code?: string;
+  requested_by_name?: string;
+  requested_by_code?: string;
+  current_owner_name?: string | null;
+  current_owner_code?: string | null;
+  decision_by_name?: string | null;
+  current_assigned_at?: string | null;
+  events?: ReleaseRequestEventRecord[];
+}
+
+export interface ReleaseRequestDetailResponse {
+  request: ReleaseRequestRecord;
+  ownership_history: Array<{
+    id: number;
+    owner_id: number;
+    owner_name: string;
+    owner_code: string;
+    assigned_at: string;
+    released_at: string | null;
+    assignment_type: string;
+  }>;
+  feedback_history: CaseFeedbackRecord[];
+  payment_summary: {
+    payments: PaymentTransactionRecord[];
+    note: string;
+  };
+  events: ReleaseRequestEventRecord[];
+}
+
+export interface ReadyPoolCaseRecord {
+  id: number;
+  agreement_id: string;
+  client_id: number;
+  client_name: string;
+  client_code: string;
+  customer_name: string;
+  city: string;
+  bucket: string;
+  principal_outstanding: string;
+  emi_amount: string;
+  previous_owner_id: number | null;
+  previous_owner_name: string | null;
+  previous_owner_code: string | null;
+  previous_assigned_at: string | null;
+  release_reason: string;
+  release_approved_at: string;
+  days_in_pool: number;
+}
+
+export type TransferRequestStatus =
+  | 'PENDING_RECIPIENT'
+  | 'PENDING_MANAGEMENT'
+  | 'ACCEPTED'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'CANCELLED';
+
+export interface TransferRequestItemRecord {
+  id: number;
+  transfer_request_id: number;
+  client_id: number;
+  case_id: number;
+  agreement_id: string;
+  case_row_version: number;
+  item_status: 'PENDING' | 'TRANSFERRED' | 'FAILED_INELIGIBLE' | 'CANCELLED';
+  customer_name?: string;
+  city?: string;
+  bucket?: string;
+  principal_outstanding?: string;
+  client_name?: string;
+}
+
+export interface TransferRequestRecord {
+  id: number;
+  organization_id: number;
+  requesting_user_id: number;
+  receiving_user_id: number;
+  reason: string;
+  status: TransferRequestStatus;
+  requires_management_approval: boolean;
+  recipient_decision_reason: string | null;
+  recipient_decided_at: string | null;
+  management_decision_by: number | null;
+  management_decision_reason: string | null;
+  management_decided_at: string | null;
+  final_ownership_at: string | null;
+  created_at: string;
+  requesting_user_name?: string;
+  requesting_user_code?: string;
+  receiving_user_name?: string;
+  receiving_user_code?: string;
+  management_decision_by_name?: string | null;
+  items?: TransferRequestItemRecord[];
+}
+
+export interface TransferRecipientRecord {
+  id: number;
+  employee_code: string;
+  full_name: string;
+  city: string | null;
+  role: RoleCode;
+  authorized_client_ids: number[];
+}
+
+// Phase 5: Payments, Timestamp Attribution, Reversals & Explicit Settlement
+export type PaymentType = 'DAC' | 'ECS' | 'SPECIAL';
+export type PaymentDecisionStatus = 'PENDING_REVIEW' | 'PAID' | 'UNPAID' | 'REVERSED';
+export type AttributionStatus =
+  | 'ATTRIBUTED'
+  | 'EXCEPTION_NO_OWNER'
+  | 'EXCEPTION_AMBIGUOUS'
+  | 'EXCEPTION_NO_TIMESTAMP'
+  | 'MANUAL_RESOLVED';
+
+export interface CollectionTypeBucket {
+  paid_total: string;
+  paid_count: number;
+  pending_total: string;
+  pending_count: number;
+  unpaid_total: string;
+  reversed_total: string;
+}
+
+export interface CollectionsSummaryResponse {
+  dac: CollectionTypeBucket;
+  ecs: CollectionTypeBucket;
+  special: CollectionTypeBucket;
+  pending_review_count: number;
+  exceptions_count: number;
+}
+
+export interface PaymentTransactionRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  case_id: number;
+  agreement_id: string;
+  upload_batch_id: number | null;
+  transaction_code: string;
+  source_reference: string;
+  payment_idempotency_key: string;
+  amount: string;
+  payment_type: PaymentType;
+  raw_payment_date: string;
+  raw_payment_time: string | null;
+  raw_timestamp_string: string;
+  payment_ts: string | null;
+  decision_status: PaymentDecisionStatus;
+  decision_by: number | null;
+  decision_at: string | null;
+  decision_reason: string | null;
+  attribution_status: AttributionStatus;
+  attributed_owner_id: number | null;
+  ownership_history_id: number | null;
+  created_at: string;
+  updated_at: string;
+  customer_name?: string;
+  mobile_number?: string;
+  city?: string;
+  bucket?: string;
+  principal_outstanding?: string;
+  emi_amount?: string;
+  approximate_foreclosure_amount?: string;
+  case_status?: CaseStatus;
+  settlement_status?: SettlementStatus;
+  is_locked?: boolean;
+  client_name?: string;
+  client_code?: string;
+  attributed_owner_name?: string | null;
+  attributed_owner_code?: string | null;
+  decision_by_name?: string | null;
+}
+
+export interface PaymentAttributionRecord {
+  id: number;
+  payment_transaction_id: number;
+  case_id: number;
+  previous_owner_id: number | null;
+  attributed_owner_id: number | null;
+  ownership_history_id: number | null;
+  attribution_status: AttributionStatus;
+  resolution_reason: string | null;
+  is_active: boolean;
+  attributed_by: number | null;
+  attributed_at: string;
+  attributed_owner_name?: string | null;
+  attributed_by_name?: string | null;
+}
+
+export interface PaymentDecisionRecord {
+  id: number;
+  payment_transaction_id: number;
+  previous_decision: PaymentDecisionStatus | null;
+  new_decision: PaymentDecisionStatus;
+  reason: string | null;
+  decided_by: number;
+  decided_by_name?: string;
+  decided_at: string;
+}
+
+export interface PaymentReversalRecord {
+  id: number;
+  payment_transaction_id: number;
+  case_id: number;
+  reversal_reference: string;
+  reversal_amount: string;
+  reason: string;
+  reversed_by: number;
+  reversed_by_name?: string;
+  reversed_at: string;
+}
+
+export interface PaymentDetailResponse {
+  transaction: PaymentTransactionRecord;
+  ownership_history: OwnershipInterval[];
+  decisions: PaymentDecisionRecord[];
+  attributions: PaymentAttributionRecord[];
+  reversal: PaymentReversalRecord | null;
+}
+
+export interface PaymentUploadBatchRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  client_name?: string;
+  client_code?: string;
+  original_filename: string;
+  status: string;
+  total_rows: number;
+  valid_rows: number;
+  error_rows: number;
+  duplicate_rows: number;
+  attributed_rows: number;
+  exception_rows: number;
+  total_amount: string;
+  uploaded_by: number;
+  uploaded_by_name?: string;
+  confirmed_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
+export interface PaymentImportPreviewResponse {
+  batch: PaymentUploadBatchRecord;
+  errors: Array<{
+    id: number;
+    row_number: number;
+    agreement_id: string | null;
+    source_reference: string | null;
+    field_name: string | null;
+    error_code: string;
+    error_message: string;
+  }>;
+  sample_rows: Array<{
+    id: number;
+    row_number: number;
+    agreement_id: string | null;
+    source_reference: string | null;
+    payment_type: PaymentType | null;
+    amount: string | null;
+    raw_timestamp_string: string;
+    payment_ts: string | null;
+    attribution_status: AttributionStatus | null;
+    attributed_owner_id: number | null;
+    attributed_owner_name?: string | null;
+  }>;
+}
+
+export interface CaseSettlementRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  case_id: number;
+  confirmed_paid_total: string;
+  foreclosure_amount: string;
+  settlement_amount: string;
+  settlement_notes: string;
+  confirmed_by: number;
+  confirmed_by_name?: string;
+  confirmed_at: string;
+  is_active: boolean;
+}
+
+export interface SettlementCandidateRecord {
+  case_id: number;
+  agreement_id: string;
+  customer_name: string;
+  city: string;
+  bucket: string;
+  principal_outstanding: string;
+  approximate_foreclosure_amount: string;
+  case_status: CaseStatus;
+  settlement_status: SettlementStatus;
+  is_locked: boolean;
+  client_name: string;
+  client_code: string;
+  owner_name: string | null;
+  paid_dac: string;
+  paid_ecs: string;
+  paid_special: string;
+  total_paid_all_types: string;
+  tx_count: number;
+  settled_at: string | null;
+  settled_by_name: string | null;
+}
+
+// Phase 6: Rollback Management
+export type RollbackStatus =
+  | 'ROLLBACK_ASSIGNED'
+  | 'IN_PROGRESS'
+  | 'ESCALATED'
+  | 'ROLLBACK_CLOSED';
+
+export type RollbackClosureOutcome =
+  | 'RECOVERED'
+  | 'VALIDATED_NO_RECOVERY'
+  | 'REVERSAL_TRIGGERED'
+  | 'CLOSED_OTHER';
+
+export interface RollbackCaseRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  case_id: number;
+  cycle_no: number;
+  rollback_code: string;
+  original_owner_id: number | null;
+  original_ownership_history_id: number | null;
+  original_payment_transaction_id: number | null;
+  original_payment_amount: string;
+  original_payment_type: PaymentType;
+  original_credit_snapshot_json: Record<string, unknown>;
+  rollback_status: RollbackStatus;
+  current_rollback_executive_id: number | null;
+  rollback_assigned_at: string;
+  rollback_closed_at: string | null;
+  rollback_remarks: string;
+  closure_outcome: RollbackClosureOutcome | null;
+  closure_notes: string | null;
+  assigned_by: number;
+  closed_by: number | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+  agreement_id?: string;
+  customer_name?: string;
+  mobile_number?: string;
+  city?: string;
+  bucket?: string;
+  emi_amount?: string;
+  principal_outstanding?: string;
+  approximate_foreclosure_amount?: string;
+  case_status?: CaseStatus;
+  settlement_status?: SettlementStatus;
+  is_locked?: boolean;
+  client_name?: string;
+  client_code?: string;
+  original_owner_name?: string | null;
+  original_owner_code?: string | null;
+  rollback_executive_name?: string | null;
+  rollback_executive_code?: string | null;
+  assigned_by_name?: string | null;
+  closed_by_name?: string | null;
+}
+
+export interface RollbackAssignmentRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  rollback_case_id: number;
+  case_id: number;
+  rollback_executive_id: number;
+  assigned_by: number;
+  assigned_at: string;
+  released_at: string | null;
+  remarks: string;
+  is_active: boolean;
+  rollback_executive_name?: string;
+  rollback_executive_code?: string;
+  assigned_by_name?: string;
+}
+
+export interface RollbackHistoryRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  rollback_case_id: number;
+  case_id: number;
+  event_type:
+    | 'ROLLBACK_ASSIGNED'
+    | 'ROLLBACK_REASSIGNED'
+    | 'STATUS_UPDATED'
+    | 'REMARK_ADDED'
+    | 'REVERSAL_LINKED'
+    | 'ROLLBACK_CLOSED';
+  from_status: string | null;
+  to_status: string;
+  actor_id: number;
+  remarks: string;
+  metadata_json: Record<string, unknown> | null;
+  created_at: string;
+  actor_name?: string;
+  actor_code?: string;
+}
+
+export interface RollbackOriginalCreditPayload {
+  original_owner_id: number | null;
+  original_owner_name: string | null;
+  original_owner_code: string | null;
+  original_payment_amount: string;
+  original_payment_type: PaymentType;
+  dac_paid_total: string;
+  ecs_paid_total: string;
+  special_paid_total: string;
+  reversed_total: string;
+  ownership_history: OwnershipInterval[];
+  payments: PaymentTransactionRecord[];
+  settlement: CaseSettlementRecord | null;
+}
+
+export interface RollbackDetailResponse {
+  rollback_case: RollbackCaseRecord;
+  original_credit: RollbackOriginalCreditPayload;
+  assignments: RollbackAssignmentRecord[];
+  history: RollbackHistoryRecord[];
+  reversals: PaymentReversalRecord[];
+}
+
+export interface RollbackEligibleCaseRecord {
+  case_id: number;
+  agreement_id: string;
+  client_id: number;
+  client_name: string;
+  client_code: string;
+  customer_name: string;
+  city: string;
+  bucket: string;
+  principal_outstanding: string;
+  approximate_foreclosure_amount: string;
+  case_status: CaseStatus;
+  settlement_status: SettlementStatus;
+  confirmed_paid_total: string;
+  settlement_amount: string;
+  settled_at: string | null;
+  paid_dac: string;
+  paid_ecs: string;
+  paid_special: string;
+  original_owner_name: string | null;
+  original_owner_code: string | null;
+}
+

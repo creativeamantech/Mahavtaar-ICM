@@ -1,0 +1,257 @@
+<?php
+declare(strict_types=1);
+
+namespace Mahavtaar\Controllers;
+
+use Mahavtaar\Middleware\AuthMiddleware;
+use Mahavtaar\Services\AuditService;
+use Mahavtaar\Support\Http;
+use PDO;
+
+final class ClientsController
+{
+    public static function index(PDO $pdo): never
+    {
+        $ctx = AuthMiddleware::requireAuth($pdo, false);
+        [$page, $perPage, $offset] = Http::pagination();
+
+        $search = trim((string)($_GET['q'] ?? ''));
+        $status = strtoupper(trim((string)($_GET['status'] ?? '')));
+
+        $where = ['c.organization_id = :org_id'];
+        $params = [':org_id' => (int)$ctx['organization_id']];
+
+        if ($ctx['role_code'] !== 'MANAGEMENT') {
+            if ($ctx['authorized_client_ids'] === []) {
+                Http::success([], ['page' => $page, 'per_page' => $perPage, 'total' => 0]);
+            }
+            $ids = implode(',', array_map('intval', $ctx['authorized_client_ids']));
+            $where[] = "c.id IN ($ids)";
+        }
+
+        if ($status !== '' && in_array($status, ['ACTIVE', 'INACTIVE'], true)) {
+            $where[] = 'c.status = :status';
+            $params[':status'] = $status;
+        }
+        if ($search !== '') {
+            $where[] = '(c.name LIKE :q OR c.code LIKE :q OR c.contact_email LIKE :q)';
+            $params[':q'] = '%' . $search . '%';
+        }
+
+        $whereSql = implode(' AND ', $where);
+
+        $countStmt = $pdo->prepare("SELECT COUNT(*) FROM clients c WHERE $whereSql");
+        $countStmt->execute($params);
+        $total = (int)$countStmt->fetchColumn();
+
+        $sql = "SELECT
+                  c.id, c.name, c.code, c.contact_name, c.contact_email, c.contact_phone, c.status,
+                  c.created_at, c.updated_at,
+                  COALESCE(cs.transfer_requires_management_approval, 0) AS transfer_requires_management_approval,
+                  COALESCE(cs.confirm_word_case_threshold, 100) AS confirm_word_case_threshold,
+                  (SELECT COUNT(*) FROM cases ca WHERE ca.client_id = c.id) AS total_cases,
+                  (SELECT COALESCE(SUM(ca.principal_outstanding), 0.00) FROM cases ca WHERE ca.client_id = c.id) AS total_pos,
+                  (SELECT COUNT(*) FROM user_client_permissions ucp WHERE ucp.client_id = c.id AND ucp.can_view = 1) AS assigned_users_count
+                FROM clients c
+                LEFT JOIN client_settings cs ON cs.client_id = c.id AND cs.organization_id = c.organization_id
+                WHERE $whereSql
+                ORDER BY c.name ASC
+                LIMIT :limit OFFSET :offset";
+        $stmt = $pdo->prepare($sql);
+        foreach ($params as $k => $v) {
+            $stmt->bindValue($k, $v);
+        }
+        $stmt->bindValue(':limit', $perPage, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
+
+        Http::success($stmt->fetchAll(), [
+            'page' => $page,
+            'per_page' => $perPage,
+            'total' => $total,
+        ]);
+    }
+
+    public static function create(PDO $pdo): never
+    {
+        $ctx = AuthMiddleware::requireAuth($pdo, true);
+        AuthMiddleware::requireManagement($ctx);
+
+        $body = Http::jsonBody();
+        $idemKey = Http::checkIdempotency($pdo, (int)$ctx['organization_id'], (int)$ctx['user_id'], 'POST /api/v1/clients', $body);
+
+        $name = trim((string)($body['name'] ?? ''));
+        $code = strtoupper(trim((string)($body['code'] ?? '')));
+        $contactName = trim((string)($body['contact_name'] ?? ''));
+        $contactEmail = trim((string)($body['contact_email'] ?? ''));
+        $contactPhone = preg_replace('/\D+/', '', (string)($body['contact_phone'] ?? '')) ?? '';
+        $transferApproval = !empty($body['transfer_requires_management_approval']) ? 1 : 0;
+
+        $fields = [];
+        if ($name === '') $fields['name'] = 'Client name is required.';
+        if ($code === '' || preg_match('/^[A-Z0-9_]{2,32}$/', $code) !== 1) {
+            $fields['code'] = 'Use 2-32 uppercase letters, numbers, or underscores.';
+        }
+        if ($contactEmail !== '' && !filter_var($contactEmail, FILTER_VALIDATE_EMAIL)) {
+            $fields['contact_email'] = 'Enter a valid email address.';
+        }
+        if ($contactPhone !== '' && strlen($contactPhone) !== 10) {
+            $fields['contact_phone'] = 'Phone must be 10 digits.';
+        }
+        if ($fields !== []) {
+            Http::error(422, 'VALIDATION_ERROR', 'Invalid client details.', $fields);
+        }
+
+        $pdo->beginTransaction();
+        try {
+            $dup = $pdo->prepare('SELECT id FROM clients WHERE organization_id = :org_id AND code = :code LIMIT 1');
+            $dup->execute([':org_id' => $ctx['organization_id'], ':code' => $code]);
+            if ($dup->fetch()) {
+                $pdo->rollBack();
+                Http::error(409, 'DUPLICATE_CLIENT_CODE', "Client code {$code} already exists in this organization.");
+            }
+
+            $stmt = $pdo->prepare(
+                'INSERT INTO clients (organization_id, name, code, contact_name, contact_email, contact_phone, status)
+                 VALUES (:org_id, :name, :code, :cname, :cemail, :cphone, "ACTIVE")'
+            );
+            $stmt->execute([
+                ':org_id' => $ctx['organization_id'],
+                ':name' => $name,
+                ':code' => $code,
+                ':cname' => $contactName !== '' ? $contactName : null,
+                ':cemail' => $contactEmail !== '' ? $contactEmail : null,
+                ':cphone' => $contactPhone !== '' ? $contactPhone : null,
+            ]);
+            $clientId = (int)$pdo->lastInsertId();
+
+            $pdo->prepare(
+                'INSERT INTO client_settings (organization_id, client_id, transfer_requires_management_approval, confirm_word_case_threshold, updated_by)
+                 VALUES (:org_id, :cid, :tma, 100, :uid)'
+            )->execute([
+                ':org_id' => $ctx['organization_id'],
+                ':cid' => $clientId,
+                ':tma' => $transferApproval,
+                ':uid' => $ctx['user_id'],
+            ]);
+
+            $after = [
+                'id' => $clientId,
+                'name' => $name,
+                'code' => $code,
+                'status' => 'ACTIVE',
+                'transfer_requires_management_approval' => (bool)$transferApproval,
+            ];
+            AuditService::log(
+                $pdo,
+                (int)$ctx['organization_id'],
+                $clientId,
+                (int)$ctx['user_id'],
+                (string)$ctx['role_code'],
+                'CLIENT_CREATED',
+                'client',
+                $clientId,
+                null,
+                $after
+            );
+
+            $payload = ['ok' => true, 'data' => $after];
+            Http::storeIdempotency($pdo, (int)$ctx['organization_id'], (int)$ctx['user_id'], 'POST /api/v1/clients', $idemKey, $body, 201, $payload);
+            $pdo->commit();
+            Http::success($after, null, 201);
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    public static function update(PDO $pdo, int $clientId): never
+    {
+        $ctx = AuthMiddleware::requireAuth($pdo, true);
+        AuthMiddleware::requireManagement($ctx);
+
+        $body = Http::jsonBody();
+
+        $pdo->beginTransaction();
+        try {
+            $stmt = $pdo->prepare('SELECT * FROM clients WHERE id = :id AND organization_id = :org_id FOR UPDATE');
+            $stmt->execute([':id' => $clientId, ':org_id' => $ctx['organization_id']]);
+            $before = $stmt->fetch();
+            if (!$before) {
+                $pdo->rollBack();
+                Http::error(404, 'CLIENT_NOT_FOUND', 'Client record not found.');
+            }
+
+            $name = array_key_exists('name', $body) ? trim((string)$body['name']) : (string)$before['name'];
+            $status = array_key_exists('status', $body) ? strtoupper(trim((string)$body['status'])) : (string)$before['status'];
+            $contactName = array_key_exists('contact_name', $body) ? trim((string)$body['contact_name']) : $before['contact_name'];
+            $contactEmail = array_key_exists('contact_email', $body) ? trim((string)$body['contact_email']) : $before['contact_email'];
+            $contactPhone = array_key_exists('contact_phone', $body) ? (preg_replace('/\D+/', '', (string)$body['contact_phone']) ?? '') : $before['contact_phone'];
+
+            if ($name === '' || !in_array($status, ['ACTIVE', 'INACTIVE'], true)) {
+                $pdo->rollBack();
+                Http::error(422, 'VALIDATION_ERROR', 'Valid name and status (ACTIVE/INACTIVE) are required.');
+            }
+
+            $upd = $pdo->prepare(
+                'UPDATE clients SET name = :name, contact_name = :cname, contact_email = :cemail, contact_phone = :cphone, status = :status
+                 WHERE id = :id AND organization_id = :org_id'
+            );
+            $upd->execute([
+                ':name' => $name,
+                ':cname' => $contactName ?: null,
+                ':cemail' => $contactEmail ?: null,
+                ':cphone' => $contactPhone ?: null,
+                ':status' => $status,
+                ':id' => $clientId,
+                ':org_id' => $ctx['organization_id'],
+            ]);
+
+            if (array_key_exists('transfer_requires_management_approval', $body)) {
+                $pdo->prepare(
+                    'INSERT INTO client_settings (organization_id, client_id, transfer_requires_management_approval, updated_by)
+                     VALUES (:org_id, :cid, :tma, :uid)
+                     ON DUPLICATE KEY UPDATE transfer_requires_management_approval = VALUES(transfer_requires_management_approval), updated_by = VALUES(updated_by)'
+                )->execute([
+                    ':org_id' => $ctx['organization_id'],
+                    ':cid' => $clientId,
+                    ':tma' => !empty($body['transfer_requires_management_approval']) ? 1 : 0,
+                    ':uid' => $ctx['user_id'],
+                ]);
+            }
+
+            $after = [
+                'id' => $clientId,
+                'name' => $name,
+                'code' => $before['code'],
+                'contact_name' => $contactName ?: null,
+                'contact_email' => $contactEmail ?: null,
+                'contact_phone' => $contactPhone ?: null,
+                'status' => $status,
+            ];
+
+            AuditService::log(
+                $pdo,
+                (int)$ctx['organization_id'],
+                $clientId,
+                (int)$ctx['user_id'],
+                (string)$ctx['role_code'],
+                'CLIENT_UPDATED',
+                'client',
+                $clientId,
+                $before,
+                $after
+            );
+
+            $pdo->commit();
+            Http::success($after);
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+}

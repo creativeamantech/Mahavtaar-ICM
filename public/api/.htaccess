@@ -1,0 +1,11 @@
+Options -Indexes
+RewriteEngine On
+
+# Pass Authorization header to PHP on Hostinger Apache / FastCGI
+RewriteCond %{HTTP:Authorization} ^(.*)
+RewriteRule .* - [e=HTTP_AUTHORIZATION:%1]
+
+# Route all API requests through index.php
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule ^ index.php [QSA,L]

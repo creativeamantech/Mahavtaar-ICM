@@ -1,0 +1,6 @@
+{
+  "name": "Mahavtaar Intelligent Case Manager",
+  "description": "Enterprise-grade loan collection case management, allocation, payment reconciliation, and reporting platform for Mahavtaar Enterprises.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
