@@ -111,7 +111,7 @@ export function calculateMasterAllocation(input: MasterAllocationInputs): Master
     total: money(total),
     newTotal: money(newTotal),
     remaining: money(total - newTotal),
-    totalByEmi: emi === 0n ? null : ratio(total, 100n, emi),
+    totalByEmi: emi === 0n ? null : ratio(total, 10000n, emi),
     teamUnpaid: teamPaidCount === 1 ? null : 1,
     teamPaidCount,
     teamPaidPos: teamPaidCount === 1 ? money(pos) : null,
