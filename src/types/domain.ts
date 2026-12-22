@@ -8,8 +8,6 @@ export type CaseStatus =
   | 'RELEASE_REQUESTED'
   | 'READY_TO_ASSIGN'
   | 'ALREADY_PAID'
-  | 'ROLLBACK_ASSIGNED'
-  | 'ROLLBACK_CLOSED'
   | 'RESTRICTED';
 
 export type SettlementStatus =
@@ -92,6 +90,8 @@ export interface CaseRecord {
   bucket: string;
   emi_amount: string;
   principal_outstanding: string;
+  bcc_pending: string;
+  penal_pending: string;
   approximate_foreclosure_amount: string;
   current_owner_id: number | null;
   owner_name: string | null;
@@ -193,7 +193,8 @@ export interface CaseDetailResponse {
   transfer_requests?: TransferRequestRecord[];
   payments?: PaymentTransactionRecord[];
   settlement?: CaseSettlementRecord | null;
-  rollback_case?: RollbackCaseRecord | null;
+  reassignment_history?: PaidCaseReassignmentRecord[];
+  emi_analytics?: CaseEmiAnalytics;
 }
 
 export interface ImportBatchRecord {
@@ -434,7 +435,7 @@ export interface QueueCounts {
   pending_transfers: number;
   pending_payments: number;
   unattributed_payments: number;
-  active_rollbacks: number;
+  reassigned_paid_cases: number;
 }
 
 export interface ReleaseReasonRecord {
@@ -610,7 +611,6 @@ export type PaymentType = 'DAC' | 'ECS' | 'SPECIAL';
 export type PaymentDecisionStatus = 'PENDING_REVIEW' | 'PAID' | 'UNPAID' | 'REVERSED';
 export type AttributionStatus =
   | 'ATTRIBUTED'
-  | 'ATTRIBUTED_ROLLBACK'
   | 'ALREADY_PAID_NO_OWNER'
   | 'EXCEPTION_NO_OWNER'
   | 'EXCEPTION_AMBIGUOUS'
@@ -620,8 +620,6 @@ export type AttributionStatus =
 export interface CollectionTypeBucket {
   paid_total: string;
   paid_count: number;
-  rollback_paid_total: string;
-  rollback_paid_count: number;
   pending_total: string;
   pending_count: number;
   unpaid_total: string;
@@ -635,7 +633,6 @@ export interface CollectionsSummaryResponse {
   pending_review_count: number;
   exceptions_count: number;
   already_paid_no_owner_count: number;
-  rollback_count: number;
 }
 
 export interface PaymentTransactionRecord {
@@ -661,8 +658,6 @@ export interface PaymentTransactionRecord {
   attribution_status: AttributionStatus;
   attributed_owner_id: number | null;
   ownership_history_id: number | null;
-  is_rollback_payment: boolean;
-  rollback_case_id: number | null;
   created_at: string;
   updated_at: string;
   customer_name?: string;
@@ -775,7 +770,6 @@ export interface PaymentImportPreviewResponse {
     attribution_status: AttributionStatus | null;
     attributed_owner_id: number | null;
     attributed_owner_name?: string | null;
-    is_rollback_payment?: boolean;
   }>;
 }
 
@@ -817,152 +811,117 @@ export interface SettlementCandidateRecord {
   settled_by_name: string | null;
 }
 
-// Phase 6: Rollback Management
-export type RollbackStatus =
-  | 'ROLLBACK_ASSIGNED'
-  | 'IN_PROGRESS'
-  | 'ESCALATED'
-  | 'ROLLBACK_CLOSED';
-
-export type RollbackClosureOutcome =
-  | 'RECOVERED'
-  | 'VALIDATED_NO_RECOVERY'
-  | 'REVERSAL_TRIGGERED'
-  | 'CLOSED_OTHER';
-
-export interface RollbackCaseRecord {
+// Phase 6 Replacement: Reassign Paid Cases (Management-Only, Immutable Attribution)
+export interface PaidCaseReassignmentRecord {
   id: number;
+  reassignment_code: string;
   organization_id: number;
   client_id: number;
   case_id: number;
-  cycle_no: number;
-  rollback_code: string;
-  original_owner_id: number | null;
-  original_ownership_history_id: number | null;
-  original_payment_transaction_id: number | null;
-  original_payment_amount: string;
-  original_payment_type: PaymentType;
-  original_credit_snapshot_json: Record<string, unknown>;
-  rollback_status: RollbackStatus;
-  current_rollback_executive_id: number | null;
-  rollback_assigned_at: string;
-  rollback_closed_at: string | null;
-  rollback_remarks: string;
-  closure_outcome: RollbackClosureOutcome | null;
-  closure_notes: string | null;
-  assigned_by: number;
-  closed_by: number | null;
-  is_active: boolean;
+  agreement_id: string;
+  previous_executive_id: number | null;
+  new_executive_id: number;
+  reassigned_by: number;
+  reassigned_at: string;
+  reassigned_date_ist: string;
+  reassigned_time_ist: string;
+  reason: string;
+  previous_ownership_history_id: number | null;
+  new_ownership_history_id: number;
+  settlement_status_snapshot: SettlementStatus;
+  case_status_snapshot: CaseStatus;
   created_at: string;
-  updated_at: string;
-  agreement_id?: string;
   customer_name?: string;
-  mobile_number?: string;
   city?: string;
   bucket?: string;
-  emi_amount?: string;
   principal_outstanding?: string;
-  approximate_foreclosure_amount?: string;
-  case_status?: CaseStatus;
-  settlement_status?: SettlementStatus;
-  is_locked?: boolean;
   client_name?: string;
   client_code?: string;
-  original_owner_name?: string | null;
-  original_owner_code?: string | null;
-  rollback_executive_name?: string | null;
-  rollback_executive_code?: string | null;
-  assigned_by_name?: string | null;
-  closed_by_name?: string | null;
+  previous_executive_name?: string | null;
+  previous_executive_code?: string | null;
+  new_executive_name?: string;
+  new_executive_code?: string;
+  reassigned_by_name?: string;
+  reassigned_by_code?: string;
+  post_reassignment_dac?: string;
+  post_reassignment_tx_count?: number;
 }
 
-export interface RollbackAssignmentRecord {
-  id: number;
-  organization_id: number;
-  client_id: number;
-  rollback_case_id: number;
-  case_id: number;
-  rollback_executive_id: number;
-  assigned_by: number;
-  assigned_at: string;
-  released_at: string | null;
-  remarks: string;
-  is_active: boolean;
-  rollback_executive_name?: string;
-  rollback_executive_code?: string;
-  assigned_by_name?: string;
-}
-
-export interface RollbackHistoryRecord {
-  id: number;
-  organization_id: number;
-  client_id: number;
-  rollback_case_id: number;
-  case_id: number;
-  event_type:
-    | 'ROLLBACK_ASSIGNED'
-    | 'ROLLBACK_REASSIGNED'
-    | 'STATUS_UPDATED'
-    | 'REMARK_ADDED'
-    | 'REVERSAL_LINKED'
-    | 'ROLLBACK_CLOSED';
-  from_status: string | null;
-  to_status: string;
-  actor_id: number;
-  remarks: string;
-  metadata_json: Record<string, unknown> | null;
-  created_at: string;
-  actor_name?: string;
-  actor_code?: string;
-}
-
-export interface RollbackOriginalCreditPayload {
-  original_owner_id: number | null;
-  original_owner_name: string | null;
-  original_owner_code: string | null;
-  original_payment_amount: string;
-  original_payment_type: PaymentType;
-  dac_paid_total: string;
-  ecs_paid_total: string;
-  special_paid_total: string;
-  reversed_total: string;
-  ownership_history: OwnershipInterval[];
-  payments: PaymentTransactionRecord[];
-  settlement: CaseSettlementRecord | null;
-}
-
-export interface RollbackDetailResponse {
-  rollback_case: RollbackCaseRecord;
-  original_credit: RollbackOriginalCreditPayload;
-  assignments: RollbackAssignmentRecord[];
-  history: RollbackHistoryRecord[];
-  reversals: PaymentReversalRecord[];
-}
-
-export interface RollbackEligibleCaseRecord {
+export interface ReassignPaidEligibleCaseRecord {
   case_id: number;
   agreement_id: string;
   client_id: number;
   client_name: string;
   client_code: string;
   customer_name: string;
+  mobile_number: string;
   city: string;
   bucket: string;
   principal_outstanding: string;
   approximate_foreclosure_amount: string;
   case_status: CaseStatus;
   settlement_status: SettlementStatus;
+  is_locked: boolean;
+  current_owner_id: number | null;
+  current_owner_name: string | null;
+  current_owner_code: string | null;
+  previous_executive_id: number | null;
+  previous_executive_name: string | null;
+  previous_executive_code: string | null;
   confirmed_paid_total: string;
   settlement_amount: string;
   settled_at: string | null;
   paid_dac: string;
   paid_ecs: string;
   paid_special: string;
-  original_owner_name: string | null;
-  original_owner_code: string | null;
+  reassignment_count: number;
+  last_reassigned_at: string | null;
 }
 
-// Phase 7: Management Dashboard Hierarchy, Intelligence & 22 Collection Reports
+export interface ReassignPaidPreviewItem {
+  case_id: number;
+  agreement_id: string;
+  customer_name: string;
+  client_id: number;
+  client_name: string;
+  city: string;
+  bucket: string;
+  principal_outstanding: string;
+  case_status: CaseStatus;
+  settlement_status: SettlementStatus;
+  previous_executive_id: number | null;
+  previous_executive_name: string | null;
+  previous_executive_code: string | null;
+  previous_ownership_history_id: number | null;
+  will_close_open_interval: boolean;
+  historical_dac: string;
+  historical_ecs: string;
+  historical_special: string;
+}
+
+export interface ReassignPaidPreviewResponse {
+  target_executive: {
+    id: number;
+    full_name: string;
+    employee_code: string;
+    city: string | null;
+  };
+  reason: string;
+  summary: {
+    case_count: number;
+    total_pos: string;
+    already_assigned_count: number;
+    currently_unassigned_count: number;
+    confirmed_settled_count: number;
+    historical_dac_total: string;
+    historical_ecs_total: string;
+    historical_special_total: string;
+  };
+  items: ReassignPaidPreviewItem[];
+  guarantees: string[];
+}
+
+// Phase 7: Management Dashboard Hierarchy, Intelligence & 25 Collection Reports
 export type DashboardSortBy =
   | 'pos_desc'
   | 'case_count_desc'
@@ -998,20 +957,16 @@ export interface ManagementDashboardKpis {
   release_requests_count: number;
   release_requested_cases: number;
   release_requested_pos: string;
-  rollback_cases: number;
-  rollback_pos: string;
+  reassigned_paid_cases: number;
+  reassigned_paid_pos: string;
+  post_reassign_dac_collection: string;
+  post_reassign_dac_count: number;
   total_dac_collection: string;
   dac_paid_count: number;
-  dac_rollback_collection: string;
-  dac_rollback_count: number;
   total_ecs_collection: string;
   ecs_paid_count: number;
-  ecs_rollback_collection: string;
-  ecs_rollback_count: number;
   total_special_collection: string;
   special_paid_count: number;
-  special_rollback_collection: string;
-  special_rollback_count: number;
   already_paid_no_owner_count: number;
 }
 
@@ -1033,7 +988,7 @@ export interface HierarchyBreakdownRow {
   dac_collection: string;
   ecs_collection: string;
   special_collection: string;
-  rollback_dac_collection: string;
+  total_collection: string;
 }
 
 export interface HierarchyAgreementRow {
@@ -1055,6 +1010,8 @@ export interface HierarchyAgreementRow {
   dac_collection: string;
   ecs_collection: string;
   special_collection: string;
+  total_collection: string;
+  total_emis?: string;
 }
 
 export interface ReconciliationSummary {
@@ -1065,7 +1022,7 @@ export interface ReconciliationSummary {
   unassigned_cases: number;
   restricted_cases: number;
   settled_cases: number;
-  rollback_cases: number;
+  reassigned_paid_cases: number;
   discrepancies: string[];
   pos_unique_verified: boolean;
   dac_ecs_special_isolated: boolean;
@@ -1118,6 +1075,12 @@ export interface ManagementDashboardResponse {
     }>;
   };
   reconciliation: ReconciliationSummary;
+  banking_summary: BankingResolutionSummary;
+  active_targets: MonthlyTargetRecord[];
+  city_performance: CityPerformanceRow[];
+  team_performance: TeamPerformanceRow[];
+  bucket_performance: BucketPerformanceRow[];
+  shortfall_cases: ShortfallAgreementRow[];
   generated_at_utc: string;
 }
 
@@ -1155,18 +1118,14 @@ export interface EmployeeDashboardResponse {
   active_cases: number;
   active_pos: string;
   zero_feedback_cases: number;
+  reassigned_paid_cases: number;
+  reassigned_paid_pos: string;
   dac_collection: string;
   dac_count: number;
-  dac_rollback_collection: string;
-  dac_rollback_count: number;
   ecs_collection: string;
   ecs_count: number;
-  ecs_rollback_collection: string;
-  ecs_rollback_count: number;
   special_collection: string;
   special_count: number;
-  special_rollback_collection: string;
-  special_rollback_count: number;
   unpaid_payments_count: number;
   unpaid_payments_total: string;
   unpaid_records: Array<{
@@ -1179,13 +1138,21 @@ export interface EmployeeDashboardResponse {
     decision_status: PaymentDecisionStatus;
     decision_reason: string | null;
     raw_timestamp_string: string;
-    is_rollback_payment: boolean;
   }>;
   pending_release_requests: number;
   incoming_transfer_requests: number;
-  rollback_cases: number;
   bucket_breakdown: Array<{ bucket: string; case_count: number; total_pos: string }>;
   city_breakdown: Array<{ city: string; case_count: number; total_pos: string }>;
+  team_paid_cases: number;
+  team_paid_pos: string;
+  team_paid_pct: string;
+  team_rollback_cases: number;
+  team_rollback_pos: string;
+  team_rollback_pct: string;
+  total_collection: string;
+  total_emis_sum: string;
+  full_emis_total: number;
+  shortfall_total: string;
 }
 
 export interface ReportCatalogItem {
@@ -1199,7 +1166,7 @@ export interface ReportCatalogItem {
 export interface ReportColumnMeta {
   key: string;
   label: string;
-  type: 'text' | 'code' | 'count' | 'currency' | 'percent';
+  type: 'text' | 'code' | 'count' | 'currency' | 'percent' | 'decimal';
 }
 
 export interface ReportDetailResponse {
@@ -1213,5 +1180,239 @@ export interface ReportDetailResponse {
     series: Array<{ key: string; label: string; color: string }>;
   } | null;
 }
+
+// Banking EMI Resolution, Client/Bucket Rules & Multi-Target DRR Contracts
+export interface ClientBucketRuleRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  bucket_code: string;
+  display_label: string;
+  required_emis: number;
+  main_min_emis: number;
+  team_min_emis: number;
+  rollback_min_emis: number;
+  main_allows_pos_clear: boolean;
+  team_allows_pos_clear: boolean;
+  main_rollback_allows_pos_clear: boolean;
+  team_rollback_allows_pos_clear: boolean;
+  settlement_counts_for_main: boolean;
+  settlement_counts_for_team: boolean;
+  rollback_excludes_settlement: boolean;
+  foreclosure_counts_for_main: boolean;
+  foreclosure_counts_for_team: boolean;
+  is_active: boolean;
+  updated_at: string;
+}
+
+export interface MonthlyTargetRecord {
+  id: number;
+  organization_id: number;
+  client_id: number | null;
+  client_name?: string | null;
+  bucket_code: string | null;
+  target_name: string;
+  target_month: string;
+  target_percentage: string;
+  start_date: string;
+  end_date: string;
+  target_scope: 'MAIN' | 'TEAM' | 'BOTH';
+  is_active: boolean;
+  remaining_days: number;
+  created_by: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CaseEmiAnalytics {
+  dac_paid: string;
+  ecs_paid: string;
+  special_paid: string;
+  total_paid_amount: string;
+  remaining_pos: string;
+  remaining_foreclosure: string;
+  total_emis: string;
+  effective_dac_for_emi: string;
+  full_emis_paid: number;
+  max_pos_emis: number;
+  required_emis: number;
+  is_pos_cleared: boolean;
+  is_settled: boolean;
+  is_foreclosed: boolean;
+  qualifies_main_paid: boolean;
+  qualifies_team_paid: boolean;
+  qualifies_main_rollback: boolean;
+  qualifies_team_rollback: boolean;
+  emi_1_short: string;
+  emi_2_short: string;
+  emi_3_short: string;
+  emi_4_short: string;
+  emi_5_short: string;
+  total_next_shortfall: string;
+  next_emi_step: number | null;
+}
+
+export interface TargetMilestoneEvaluation {
+  target_id: number;
+  target_name: string;
+  target_month: string;
+  target_percentage: string;
+  end_date: string;
+  remaining_days: number;
+  target_scope: 'MAIN' | 'TEAM' | 'BOTH';
+  target_pos: string;
+  main_needed_pos: string;
+  team_needed_pos: string;
+  main_drr: string;
+  team_drr: string;
+}
+
+export interface BankingResolutionSummary {
+  total_cases: number;
+  total_pos: string;
+  total_emi_demand: string;
+  total_bcc_pending: string;
+  total_penal_pending: string;
+  total_approx_foreclosure: string;
+  dac_collection: string;
+  ecs_collection: string;
+  special_collection: string;
+  total_paid_collection: string;
+  total_remaining_pos: string;
+  total_remaining_foreclosure: string;
+  total_emis_sum: string;
+  main_paid_cases: number;
+  main_paid_pos: string;
+  main_paid_pct: string;
+  team_paid_cases: number;
+  team_paid_pos: string;
+  team_paid_pct: string;
+  main_rollback_cases: number;
+  main_rollback_pos: string;
+  main_rollback_pct: string;
+  team_rollback_cases: number;
+  team_rollback_pos: string;
+  team_rollback_pct: string;
+  emi_1_short_total: string;
+  emi_2_short_total: string;
+  emi_3_short_total: string;
+  emi_4_short_total: string;
+  emi_5_short_total: string;
+  total_shortfall: string;
+  shortfall_cases_count: number;
+  target_evaluations: TargetMilestoneEvaluation[];
+}
+
+export interface CityPerformanceRow {
+  priority_rank: number;
+  city: string;
+  case_count: number;
+  total_pos: string;
+  total_approx_foreclosure: string;
+  dac_collection: string;
+  ecs_collection: string;
+  special_collection: string;
+  total_paid_collection: string;
+  total_remaining_pos: string;
+  total_remaining_foreclosure: string;
+  total_emis_sum: string;
+  main_paid_cases: number;
+  main_paid_pos: string;
+  main_paid_pct: string;
+  team_paid_cases: number;
+  team_paid_pos: string;
+  team_paid_pct: string;
+  main_rollback_cases: number;
+  main_rollback_pos: string;
+  main_rollback_pct: string;
+  team_rollback_cases: number;
+  team_rollback_pos: string;
+  team_rollback_pct: string;
+  emi_1_short_total: string;
+  emi_2_short_total: string;
+  emi_3_short_total: string;
+  emi_4_short_total: string;
+  emi_5_short_total: string;
+  target_evaluations: TargetMilestoneEvaluation[];
+}
+
+export interface TeamPerformanceRow {
+  executive_id: number;
+  executive_name: string;
+  employee_code: string;
+  city: string | null;
+  case_count: number;
+  total_pos: string;
+  dac_collection: string;
+  ecs_collection: string;
+  special_collection: string;
+  total_paid_collection: string;
+  total_remaining_pos: string;
+  total_remaining_foreclosure: string;
+  total_emis_sum: string;
+  full_emis_count: number;
+  team_paid_cases: number;
+  team_paid_pos: string;
+  team_paid_pct: string;
+  team_rollback_cases: number;
+  team_rollback_pos: string;
+  team_rollback_pct: string;
+  emi_1_short_total: string;
+  emi_2_short_total: string;
+  emi_3_short_total: string;
+  emi_4_short_total: string;
+  emi_5_short_total: string;
+}
+
+export interface BucketPerformanceRow {
+  bucket: string;
+  required_emis: number;
+  case_count: number;
+  total_pos: string;
+  main_paid_pos: string;
+  main_paid_pct: string;
+  team_paid_pos: string;
+  team_paid_pct: string;
+  main_rollback_pos: string;
+  main_rollback_pct: string;
+  team_rollback_pos: string;
+  team_rollback_pct: string;
+  total_shortfall: string;
+}
+
+export interface ShortfallAgreementRow {
+  case_id: number;
+  agreement_id: string;
+  customer_name: string;
+  city: string;
+  bucket: string;
+  owner_name: string | null;
+  emi_amount: string;
+  principal_outstanding: string;
+  bcc_pending: string;
+  penal_pending: string;
+  approximate_foreclosure_amount: string;
+  dac_paid: string;
+  ecs_paid: string;
+  special_paid: string;
+  total_paid_amount: string;
+  remaining_pos: string;
+  remaining_foreclosure: string;
+  total_emis: string;
+  full_emis_paid: number;
+  required_emis: number;
+  qualifies_main_paid: boolean;
+  qualifies_team_paid: boolean;
+  qualifies_main_rollback: boolean;
+  qualifies_team_rollback: boolean;
+  emi_1_short: string;
+  emi_2_short: string;
+  emi_3_short: string;
+  emi_4_short: string;
+  emi_5_short: string;
+  next_emi_step: number | null;
+  total_next_shortfall: string;
+}
+
 
 

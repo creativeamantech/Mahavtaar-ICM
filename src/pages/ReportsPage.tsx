@@ -218,7 +218,9 @@ export function ReportsPage() {
       key: col.key,
       header: col.label,
       align:
-        col.type === 'count' || col.type === 'currency' || col.type === 'percent' ? 'right' : 'left',
+        col.type === 'count' || col.type === 'currency' || col.type === 'percent' || col.type === 'decimal'
+          ? 'right'
+          : 'left',
       render: (row) => {
         const val = row[col.key];
         if (col.type === 'currency') {
@@ -241,6 +243,9 @@ export function ReportsPage() {
               {formatINR(String(val ?? '0.00'))}
             </span>
           );
+        }
+        if (col.type === 'decimal') {
+          return <span className="tabular-nums font-medium">{String(val ?? '0.00')}</span>;
         }
         if (col.type === 'count') {
           return <span className="tabular-nums font-medium">{formatCount(Number(val ?? 0))}</span>;
@@ -291,16 +296,23 @@ export function ReportsPage() {
       const label = k
         .replace(/_/g, ' ')
         .replace(/\b\w/g, (m) => m.toUpperCase());
+      const isDecimal = k.includes('emi');
       const isCurrency =
-        k.includes('pos') ||
-        k.includes('paid') ||
-        k.includes('amount') ||
-        k.includes('collection') ||
-        k.includes('dac') ||
-        k.includes('ecs') ||
-        k.includes('special');
+        !isDecimal &&
+        (k.includes('pos') ||
+          k.includes('paid') ||
+          k.includes('amount') ||
+          k.includes('collection') ||
+          k.includes('foreclosure') ||
+          k.includes('dac') ||
+          k.includes('ecs') ||
+          k.includes('special'));
       const isCount = k.includes('count') || k.includes('cases') || k.includes('rows');
-      const formatted = isCurrency && !isCount ? formatINR(String(v)) : formatCount(Number(v));
+      const formatted = isDecimal
+        ? String(v ?? '0.00')
+        : isCurrency && !isCount
+          ? formatINR(String(v))
+          : formatCount(Number(v));
       const colorVar = k.includes('dac')
         ? 'var(--pay-dac)'
         : k.includes('ecs')
@@ -328,7 +340,7 @@ export function ReportsPage() {
             Collection Reports Hub
           </h1>
           <p className="text-[13px] text-[var(--text-muted)] mt-1 mb-0">
-            All 22 operational, allocation, timestamp-attribution, rollback &amp; governance reports ·
+            All 28 operational, allocation, timestamp-attribution, EMI resolution, reassignment &amp; governance reports ·
             DAC, ECS &amp; SPECIAL columns never combined
           </p>
         </div>
@@ -701,11 +713,14 @@ export function ReportsPage() {
             <DataTable
               columns={tableColumns}
               rows={detail?.rows ?? []}
-              rowKey={(row) =>
-                String(
-                  row.id ??
+              rowKey={(row, idx) =>
+                `${reportKey}-${idx}-${String(
+                  row.reassignment_code ??
+                    row.transaction_code ??
+                    row.id ??
                     row.case_id ??
                     row.agreement_id ??
+                    row.batch_id ??
                     row.dimension ??
                     row.executive_code ??
                     row.client_code ??
@@ -713,8 +728,8 @@ export function ReportsPage() {
                     row.age_band ??
                     row.exception_status ??
                     row.file_name ??
-                    JSON.stringify(row)
-                )
+                    'row'
+                )}`
               }
               loading={loading}
               error={error}

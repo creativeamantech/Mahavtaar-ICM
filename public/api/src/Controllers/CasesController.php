@@ -5,6 +5,7 @@ namespace Mahavtaar\Controllers;
 
 use Mahavtaar\Middleware\AuthMiddleware;
 use Mahavtaar\Services\AuditService;
+use Mahavtaar\Services\EmiAnalyticsService;
 use Mahavtaar\Support\Http;
 use PDO;
 
@@ -53,7 +54,7 @@ final class CasesController
         $caseStatus = strtoupper(trim((string)($_GET['case_status'] ?? '')));
         $validStatuses = [
             'UNASSIGNED', 'ACTIVE', 'RELEASE_REQUESTED', 'READY_TO_ASSIGN',
-            'ALREADY_PAID', 'ROLLBACK_ASSIGNED', 'ROLLBACK_CLOSED', 'RESTRICTED',
+            'ALREADY_PAID', 'RESTRICTED',
         ];
         if ($caseStatus !== '' && in_array($caseStatus, $validStatuses, true)) {
             $where[] = 'c.case_status = :case_status';
@@ -167,7 +168,7 @@ final class CasesController
         $sql = "SELECT
                   c.id, c.client_id, cl.name AS client_name, cl.code AS client_code,
                   c.agreement_id, c.customer_name, c.mobile_number, c.city, c.bucket,
-                  c.emi_amount, c.principal_outstanding, c.approximate_foreclosure_amount,
+                  c.emi_amount, c.principal_outstanding, c.bcc_pending, c.penal_pending, c.approximate_foreclosure_amount,
                   c.current_owner_id, u.full_name AS owner_name, u.employee_code AS owner_code,
                   c.case_status, c.settlement_status, c.is_locked,
                   c.last_feedback_text, c.last_feedback_at, c.row_version,
@@ -360,8 +361,28 @@ final class CasesController
         $cshStmt->execute([':cid' => $caseId, ':org_id' => $ctx['organization_id']]);
         $statusHistory = $cshStmt->fetchAll();
 
+        $reasStmt = $pdo->prepare(
+            "SELECT r.*,
+                    u_prev.full_name AS previous_executive_name, u_prev.employee_code AS previous_executive_code,
+                    u_new.full_name AS new_executive_name, u_new.employee_code AS new_executive_code,
+                    u_by.full_name AS reassigned_by_name, u_by.employee_code AS reassigned_by_code,
+                    DATE_FORMAT(CONVERT_TZ(r.reassigned_at, '+00:00', '+05:30'), '%Y-%m-%d') AS reassigned_date_ist,
+                    CONCAT(DATE_FORMAT(CONVERT_TZ(r.reassigned_at, '+00:00', '+05:30'), '%H:%i:%s'), ' IST') AS reassigned_time_ist
+             FROM paid_case_reassignments r
+             LEFT JOIN users u_prev ON u_prev.id = r.previous_executive_id
+             INNER JOIN users u_new ON u_new.id = r.new_executive_id
+             INNER JOIN users u_by ON u_by.id = r.reassigned_by
+             WHERE r.case_id = :cid AND r.organization_id = :org_id
+             ORDER BY r.reassigned_at DESC, r.id DESC"
+        );
+        $reasStmt->execute([':cid' => $caseId, ':org_id' => $ctx['organization_id']]);
+        $reassignmentHistory = $reasStmt->fetchAll();
+
+        $emiAnalytics = EmiAnalyticsService::evaluateCaseById($pdo, (int)$ctx['organization_id'], $case);
+
         Http::success([
             'case' => $case,
+            'emi_analytics' => $emiAnalytics,
             'ownership_history' => $ownership,
             'attribute_history' => $attributes,
             'case_status_history' => $statusHistory,
@@ -370,6 +391,7 @@ final class CasesController
             'audit_logs' => $audits,
             'payments' => $payments,
             'settlement' => $settlement,
+            'reassignment_history' => $reassignmentHistory,
         ]);
     }
 
@@ -577,7 +599,7 @@ final class CasesController
         $stmt = $pdo->prepare(
             "SELECT
                c.agreement_id, cl.name AS client_name, c.customer_name, c.mobile_number,
-               c.city, c.bucket, c.emi_amount, c.principal_outstanding,
+               c.city, c.bucket, c.emi_amount, c.principal_outstanding, c.bcc_pending, c.penal_pending,
                c.approximate_foreclosure_amount, COALESCE(u.full_name, 'Unassigned') AS owner_name,
                c.case_status, c.settlement_status, c.last_feedback_text
              FROM cases c
@@ -620,7 +642,7 @@ final class CasesController
         $out = fopen('php://output', 'wb');
         fputcsv($out, [
             'Agreement ID', 'Client', 'Customer Name', 'Mobile Number', 'City', 'Bucket',
-            'EMI Amount', 'Principal Outstanding', 'Approx Foreclosure', 'Owner',
+            'EMI Amount', 'Principal Outstanding', 'BCC Pending', 'Penal Pending', 'Approx Foreclosure', 'Owner',
             'Case Status', 'Settlement Status', 'Latest Feedback',
         ]);
         foreach ($rows as $r) {

@@ -4,7 +4,9 @@ declare(strict_types=1);
 namespace Mahavtaar\Controllers;
 
 use Mahavtaar\Middleware\AuthMiddleware;
+use Mahavtaar\Services\AllocationEngine;
 use Mahavtaar\Services\AuditService;
+use Mahavtaar\Services\EmiAnalyticsService;
 use Mahavtaar\Support\Http;
 use PDO;
 
@@ -24,15 +26,21 @@ final class ReportsController
         ['key' => 'special_city_bucket', 'category' => 'DAC & Channel Collections', 'title' => 'Special by City and Bucket', 'description' => 'Confirmed Paid, Pending, Unpaid, and Reversed SPECIAL scheme amounts by City & Bucket.', 'has_payment_columns' => true],
         ['key' => 'unpaid_city_bucket', 'category' => 'Portfolio Status & Lifecycle', 'title' => 'Unpaid Cases by City and Bucket', 'description' => 'Unique unpaid case count and unpaid POS grouped by City & Bucket.', 'has_payment_columns' => false],
         ['key' => 'paid_city_bucket', 'category' => 'Portfolio Status & Lifecycle', 'title' => 'Paid Cases by City and Bucket', 'description' => 'Unique paid case count and paid POS grouped by City & Bucket.', 'has_payment_columns' => false],
-        ['key' => 'rollback_city_bucket', 'category' => 'Portfolio Status & Lifecycle', 'title' => 'Rollback by City and Bucket', 'description' => 'Post-settlement rollback cases, POS, and original payment amounts by City & Bucket.', 'has_payment_columns' => true],
+        ['key' => 'reassigned_paid_cases', 'category' => 'Portfolio Status & Lifecycle', 'title' => 'Reassigned Paid Cases', 'description' => 'Unique previously Paid cases reassigned for follow-up collection with unique POS and channel totals.', 'has_payment_columns' => true],
+        ['key' => 'new_dac_after_reassignment', 'category' => 'DAC & Channel Collections', 'title' => 'New DAC Collection After Reassignment', 'description' => 'Confirmed Paid DAC receipts collected after reassignment, attributed by payment timestamp.', 'has_payment_columns' => true],
+        ['key' => 'executive_historical_attribution', 'category' => 'DAC & Channel Collections', 'title' => 'Executive-wise Historical Payment Attribution', 'description' => 'Historical vs post-reassignment executive credit ledger with DAC, ECS, and SPECIAL kept separate.', 'has_payment_columns' => true],
         ['key' => 'released_by_executive', 'category' => 'Portfolio Status & Lifecycle', 'title' => 'Released Cases by Executive', 'description' => 'Release request volumes (Pending, Clarification, Approved, Rejected, Withdrawn) by executive.', 'has_payment_columns' => false],
         ['key' => 'ready_to_assign_ageing', 'category' => 'Portfolio Status & Lifecycle', 'title' => 'Ready-to-Assign Ageing', 'description' => 'Approved released pool cases grouped by ageing bucket (0–2d, 3–7d, 8–14d, 15+d) with POS.', 'has_payment_columns' => false],
         ['key' => 'ownership_duration', 'category' => 'Audit & Operational Analytics', 'title' => 'Ownership Duration', 'description' => 'Half-open ownership intervals [assigned_at, released_at) with exact duration days.', 'has_payment_columns' => false],
+        ['key' => 'reassignment_history', 'category' => 'Audit & Operational Analytics', 'title' => 'Reassignment History', 'description' => 'Immutable audit ledger of Paid case reassignments with executive and ownership references.', 'has_payment_columns' => false],
         ['key' => 'transfer_history', 'category' => 'Audit & Operational Analytics', 'title' => 'Transfer History', 'description' => 'Batch and direct transfer request audit log with status, case count, and POS.', 'has_payment_columns' => false],
         ['key' => 'payment_attribution_history', 'category' => 'Audit & Operational Analytics', 'title' => 'Payment Attribution History', 'description' => 'Timestamp-based ownership attribution ledger and manual exception resolutions.', 'has_payment_columns' => true],
         ['key' => 'allocation_performance', 'category' => 'Audit & Operational Analytics', 'title' => 'Allocation Performance', 'description' => 'Committed allocation batches with algorithm, case count, POS, and spread metrics.', 'has_payment_columns' => false],
         ['key' => 'executive_workload_comparison', 'category' => 'Audit & Operational Analytics', 'title' => 'Executive Workload Comparison', 'description' => 'Active cases, active POS, capacity utilization %, and separate DAC/ECS/SPECIAL totals.', 'has_payment_columns' => true],
         ['key' => 'allocation_gap_analysis', 'category' => 'Audit & Operational Analytics', 'title' => 'Allocation Gap Analysis', 'description' => 'City + Bucket assignment penetration %, unassigned count/POS, and pool backlog.', 'has_payment_columns' => false],
+        ['key' => 'city_emi_performance', 'category' => 'Banking EMI & DRR', 'title' => 'City Priority Main vs Team EMI Performance', 'description' => 'Cities sorted by Loan Count DESC showing Main Paid POS/%, Team Paid POS/%, and 2-EMI Rollback KPIs.', 'has_payment_columns' => true],
+        ['key' => 'emi_shortfall_analysis', 'category' => 'Banking EMI & DRR', 'title' => '1-5 EMI Shortfall & Foreclosure Ledger', 'description' => 'Agreement-level POS, EMI, BCC/Penal, Approx Foreclosure, POS-capped Full EMIs, and 1-5 EMI Shortfall.', 'has_payment_columns' => true],
+        ['key' => 'target_drr_tracker', 'category' => 'Banking EMI & DRR', 'title' => 'Multi-Target Needed POS & DRR Tracker', 'description' => 'Monthly target milestones evaluated per City priority row with Needed POS and Daily Run Rate (DRR).', 'has_payment_columns' => true],
     ];
 
     public static function catalog(PDO $pdo): never
@@ -250,12 +258,11 @@ final class ReportsController
             $stmt->execute($execParams);
             $rows = $stmt->fetchAll();
 
-            // Separate payments per executive (DAC, ECS, SPECIAL never combined; includes of which rollback DAC)
+            // Separate payments per executive (DAC, ECS, SPECIAL never combined)
             $pStmt = $pdo->prepare(
                 "SELECT
                    pt.attributed_owner_id AS user_id,
                    COALESCE(SUM(CASE WHEN pt.payment_type = 'DAC' AND pt.decision_status = 'PAID' THEN pt.amount ELSE 0.00 END), 0.00) AS dac_paid,
-                   COALESCE(SUM(CASE WHEN pt.payment_type = 'DAC' AND pt.decision_status = 'PAID' AND pt.is_rollback_payment = 1 THEN pt.amount ELSE 0.00 END), 0.00) AS of_which_rollback_dac,
                    COALESCE(SUM(CASE WHEN pt.payment_type = 'ECS' AND pt.decision_status = 'PAID' THEN pt.amount ELSE 0.00 END), 0.00) AS ecs_paid,
                    COALESCE(SUM(CASE WHEN pt.payment_type = 'SPECIAL' AND pt.decision_status = 'PAID' THEN pt.amount ELSE 0.00 END), 0.00) AS special_paid
                  FROM payment_transactions pt
@@ -273,9 +280,13 @@ final class ReportsController
                 $capCases = max(1, (int)($r['max_active_cases'] ?? 100));
                 $r['utilization_pct'] = round(((int)$r['active_cases'] / $capCases) * 100, 1);
                 $r['dac_paid'] = $payMap[$uid]['dac_paid'] ?? '0.00';
-                $r['of_which_rollback_dac'] = $payMap[$uid]['of_which_rollback_dac'] ?? '0.00';
                 $r['ecs_paid'] = $payMap[$uid]['ecs_paid'] ?? '0.00';
                 $r['special_paid'] = $payMap[$uid]['special_paid'] ?? '0.00';
+                $r['total_paid'] = AllocationEngine::paiseToDecimal(
+                    AllocationEngine::toPaise((string)$r['dac_paid'])
+                    + AllocationEngine::toPaise((string)$r['ecs_paid'])
+                    + AllocationEngine::toPaise((string)$r['special_paid'])
+                );
                 $r['assigned_count'] = (int)$r['active_cases'];
                 $r['case_count'] = (int)$r['active_cases'];
                 $r['total_pos'] = (string)$r['active_pos'];
@@ -293,18 +304,18 @@ final class ReportsController
                     ['key' => 'max_active_cases', 'label' => 'Case Cap', 'type' => 'count'],
                     ['key' => 'utilization_pct', 'label' => 'Utilization %', 'type' => 'percent'],
                     ['key' => 'dac_paid', 'label' => 'DAC Paid', 'type' => 'currency'],
-                    ['key' => 'of_which_rollback_dac', 'label' => 'of which Rollback (DAC)', 'type' => 'currency'],
                     ['key' => 'ecs_paid', 'label' => 'ECS Paid', 'type' => 'currency'],
                     ['key' => 'special_paid', 'label' => 'SPECIAL Paid', 'type' => 'currency'],
+                    ['key' => 'total_paid', 'label' => 'Total Paid', 'type' => 'currency'],
                 ],
                 'rows' => $rows,
                 'summary' => [
                     'total_cases' => array_sum(array_map(fn($x) => (int)$x['active_cases'], $rows)),
-                    'total_pos' => number_format(array_sum(array_map(fn($x) => (float)$x['active_pos'], $rows)), 2, '.', ''),
-                    'dac_paid' => number_format(array_sum(array_map(fn($x) => (float)$x['dac_paid'], $rows)), 2, '.', ''),
-                    'of_which_rollback_dac' => number_format(array_sum(array_map(fn($x) => (float)$x['of_which_rollback_dac'], $rows)), 2, '.', ''),
-                    'ecs_paid' => number_format(array_sum(array_map(fn($x) => (float)$x['ecs_paid'], $rows)), 2, '.', ''),
-                    'special_paid' => number_format(array_sum(array_map(fn($x) => (float)$x['special_paid'], $rows)), 2, '.', ''),
+                    'total_pos' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['active_pos']), $rows))),
+                    'dac_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['dac_paid']), $rows))),
+                    'ecs_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['ecs_paid']), $rows))),
+                    'special_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['special_paid']), $rows))),
+                    'total_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['total_paid']), $rows))),
                 ],
                 'chart' => ['type' => 'bar', 'xKey' => 'executive_name', 'series' => [['key' => 'active_pos', 'label' => 'Active POS', 'color' => 'var(--brand-primary)']]],
             ];
@@ -328,7 +339,6 @@ final class ReportsController
                    COUNT(DISTINCT pt.case_id) AS unique_cases,
                    COALESCE(SUM(CASE WHEN pt.payment_type = 'DAC' AND pt.decision_status = 'PAID' THEN pt.amount ELSE 0.00 END), 0.00) AS dac_paid,
                    SUM(CASE WHEN pt.payment_type = 'DAC' AND pt.decision_status = 'PAID' THEN 1 ELSE 0 END) AS dac_count,
-                   COALESCE(SUM(CASE WHEN pt.payment_type = 'DAC' AND pt.decision_status = 'PAID' AND pt.is_rollback_payment = 1 THEN pt.amount ELSE 0.00 END), 0.00) AS of_which_rollback_dac,
                    COALESCE(SUM(CASE WHEN pt.payment_type = 'ECS' AND pt.decision_status = 'PAID' THEN pt.amount ELSE 0.00 END), 0.00) AS ecs_paid,
                    SUM(CASE WHEN pt.payment_type = 'ECS' AND pt.decision_status = 'PAID' THEN 1 ELSE 0 END) AS ecs_count,
                    COALESCE(SUM(CASE WHEN pt.payment_type = 'SPECIAL' AND pt.decision_status = 'PAID' THEN pt.amount ELSE 0.00 END), 0.00) AS special_paid,
@@ -345,6 +355,11 @@ final class ReportsController
             $stmt->execute(array_merge($params, $payParams));
             $rows = $stmt->fetchAll();
             foreach ($rows as &$r) {
+                $r['total_paid'] = AllocationEngine::paiseToDecimal(
+                    AllocationEngine::toPaise((string)$r['dac_paid'])
+                    + AllocationEngine::toPaise((string)$r['ecs_paid'])
+                    + AllocationEngine::toPaise((string)$r['special_paid'])
+                );
                 $r['drill_route'] = '/payments';
             }
             unset($r);
@@ -354,12 +369,12 @@ final class ReportsController
                 ['key' => 'dim_b', 'label' => str_contains($key, 'city_bucket') || str_contains($key, 'employee_bucket') ? 'Bucket' : (str_contains($key, 'employee_city') ? 'City' : 'Code / Group'), 'type' => 'text'],
                 ['key' => 'unique_cases', 'label' => 'Unique Cases', 'type' => 'count'],
                 ['key' => 'dac_paid', 'label' => 'DAC Paid', 'type' => 'currency'],
-                ['key' => 'of_which_rollback_dac', 'label' => 'of which Rollback (DAC)', 'type' => 'currency'],
                 ['key' => 'dac_count', 'label' => 'DAC Tx', 'type' => 'count'],
                 ['key' => 'ecs_paid', 'label' => 'ECS Paid', 'type' => 'currency'],
                 ['key' => 'ecs_count', 'label' => 'ECS Tx', 'type' => 'count'],
                 ['key' => 'special_paid', 'label' => 'SPECIAL Paid', 'type' => 'currency'],
                 ['key' => 'special_count', 'label' => 'SPECIAL Tx', 'type' => 'count'],
+                ['key' => 'total_paid', 'label' => 'Total Paid', 'type' => 'currency'],
                 ['key' => 'pending_amount', 'label' => 'Pending Review', 'type' => 'currency'],
                 ['key' => 'reversed_amount', 'label' => 'Reversed', 'type' => 'currency'],
             ];
@@ -368,10 +383,10 @@ final class ReportsController
                 'columns' => $columns,
                 'rows' => $rows,
                 'summary' => [
-                    'dac_paid' => number_format(array_sum(array_map(fn($x) => (float)$x['dac_paid'], $rows)), 2, '.', ''),
-                    'of_which_rollback_dac' => number_format(array_sum(array_map(fn($x) => (float)$x['of_which_rollback_dac'], $rows)), 2, '.', ''),
-                    'ecs_paid' => number_format(array_sum(array_map(fn($x) => (float)$x['ecs_paid'], $rows)), 2, '.', ''),
-                    'special_paid' => number_format(array_sum(array_map(fn($x) => (float)$x['special_paid'], $rows)), 2, '.', ''),
+                    'dac_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['dac_paid']), $rows))),
+                    'ecs_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['ecs_paid']), $rows))),
+                    'special_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['special_paid']), $rows))),
+                    'total_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['total_paid']), $rows))),
                 ],
                 'chart' => [
                     'type' => 'bar',
@@ -385,12 +400,354 @@ final class ReportsController
             ];
         }
 
-        // Paid / Unpaid / Allocation Gap / Rollback by City and Bucket (C3/M2 mutually exclusive semantics + M1 sorting)
-        if (in_array($key, ['unpaid_city_bucket', 'paid_city_bucket', 'allocation_gap_analysis', 'rollback_city_bucket'], true)) {
+        // Report A: Reassigned Paid Cases (unique cases, never sum POS across payment joins)
+        if ($key === 'reassigned_paid_cases') {
+            $stmt = $pdo->prepare(
+                "SELECT
+                   c.id AS case_id,
+                   c.agreement_id,
+                   c.customer_name,
+                   cl.name AS client_name,
+                   c.city,
+                   c.bucket,
+                   c.principal_outstanding,
+                   c.principal_outstanding AS total_pos,
+                   c.case_status,
+                   c.settlement_status,
+                   COALESCE(uprev.full_name, 'Unassigned') AS previous_executive,
+                   COALESCE(ucurr.full_name, 'Unassigned') AS current_executive,
+                   agg.reassignment_count,
+                   latest.reassignment_code AS latest_reassignment_code,
+                   DATE_FORMAT(CONVERT_TZ(latest.reassigned_at, '+00:00', '+05:30'), '%Y-%m-%d') AS reassigned_date_ist,
+                   agg.first_reassigned_at
+                 FROM cases c
+                 INNER JOIN (
+                   SELECT case_id, COUNT(*) AS reassignment_count, MIN(reassigned_at) AS first_reassigned_at, MAX(id) AS latest_id
+                   FROM paid_case_reassignments
+                   WHERE organization_id = :org_id_sub
+                   GROUP BY case_id
+                 ) agg ON agg.case_id = c.id
+                 INNER JOIN paid_case_reassignments latest ON latest.id = agg.latest_id
+                 LEFT JOIN clients cl ON cl.id = c.client_id
+                 LEFT JOIN users ucurr ON ucurr.id = c.current_owner_id
+                 LEFT JOIN users uprev ON uprev.id = latest.previous_executive_id
+                 WHERE {$caseWhereSql}
+                 ORDER BY c.principal_outstanding DESC"
+            );
+            $stmt->execute(array_merge([':org_id_sub' => $orgId], $params));
+            $rows = $stmt->fetchAll();
+
+            $payMap = [];
+            if (!empty($rows)) {
+                $pStmt = $pdo->prepare(
+                    "SELECT
+                       pt.case_id,
+                       COALESCE(SUM(CASE
+                         WHEN pt.payment_type = 'DAC' AND pt.decision_status = 'PAID'
+                          AND NOT EXISTS (SELECT 1 FROM paid_case_reassignments pcr2 WHERE pcr2.case_id = pt.case_id AND pcr2.new_ownership_history_id = pt.ownership_history_id)
+                          AND (pt.payment_ts IS NULL OR pt.payment_ts < (SELECT MIN(pcr3.reassigned_at) FROM paid_case_reassignments pcr3 WHERE pcr3.case_id = pt.case_id))
+                         THEN pt.amount ELSE 0.00 END), 0.00) AS pre_reassignment_dac,
+                       COALESCE(SUM(CASE
+                         WHEN pt.payment_type = 'DAC' AND pt.decision_status = 'PAID'
+                          AND (EXISTS (SELECT 1 FROM paid_case_reassignments pcr2 WHERE pcr2.case_id = pt.case_id AND pcr2.new_ownership_history_id = pt.ownership_history_id)
+                               OR (pt.payment_ts IS NOT NULL AND pt.payment_ts >= (SELECT MIN(pcr3.reassigned_at) FROM paid_case_reassignments pcr3 WHERE pcr3.case_id = pt.case_id)))
+                         THEN pt.amount ELSE 0.00 END), 0.00) AS post_reassignment_dac,
+                       COALESCE(SUM(CASE WHEN pt.payment_type = 'ECS' AND pt.decision_status = 'PAID' THEN pt.amount ELSE 0.00 END), 0.00) AS ecs_paid,
+                       COALESCE(SUM(CASE WHEN pt.payment_type = 'SPECIAL' AND pt.decision_status = 'PAID' THEN pt.amount ELSE 0.00 END), 0.00) AS special_paid
+                     FROM payment_transactions pt
+                     INNER JOIN cases c ON c.id = pt.case_id
+                     WHERE {$caseWhereSql} {$payDateSql}
+                       AND EXISTS (SELECT 1 FROM paid_case_reassignments pcr WHERE pcr.case_id = pt.case_id)
+                     GROUP BY pt.case_id"
+                );
+                $pStmt->execute(array_merge($params, $payParams));
+                foreach ($pStmt->fetchAll() as $p) {
+                    $payMap[(int)$p['case_id']] = $p;
+                }
+            }
+
+            foreach ($rows as &$r) {
+                $cidRow = (int)$r['case_id'];
+                $p = $payMap[$cidRow] ?? null;
+                $r['pre_reassignment_dac'] = $p['pre_reassignment_dac'] ?? '0.00';
+                $r['post_reassignment_dac'] = $p['post_reassignment_dac'] ?? '0.00';
+                $r['ecs_paid'] = $p['ecs_paid'] ?? '0.00';
+                $r['special_paid'] = $p['special_paid'] ?? '0.00';
+                $r['total_paid'] = AllocationEngine::paiseToDecimal(
+                    AllocationEngine::toPaise((string)$r['pre_reassignment_dac'])
+                    + AllocationEngine::toPaise((string)$r['post_reassignment_dac'])
+                    + AllocationEngine::toPaise((string)$r['ecs_paid'])
+                    + AllocationEngine::toPaise((string)$r['special_paid'])
+                );
+                $r['drill_route'] = '/cases?caseId=' . $cidRow;
+                unset($r['case_id'], $r['first_reassigned_at']);
+            }
+            unset($r);
+
+            return [
+                'columns' => [
+                    ['key' => 'agreement_id', 'label' => 'Agreement ID', 'type' => 'code'],
+                    ['key' => 'customer_name', 'label' => 'Customer', 'type' => 'text'],
+                    ['key' => 'city', 'label' => 'City', 'type' => 'text'],
+                    ['key' => 'bucket', 'label' => 'Bucket', 'type' => 'text'],
+                    ['key' => 'principal_outstanding', 'label' => 'Unique POS', 'type' => 'currency'],
+                    ['key' => 'settlement_status', 'label' => 'Settlement Status', 'type' => 'text'],
+                    ['key' => 'previous_executive', 'label' => 'Previous Executive', 'type' => 'text'],
+                    ['key' => 'current_executive', 'label' => 'Current Executive', 'type' => 'text'],
+                    ['key' => 'reassignment_count', 'label' => 'Reassignments', 'type' => 'count'],
+                    ['key' => 'pre_reassignment_dac', 'label' => 'Historical DAC', 'type' => 'currency'],
+                    ['key' => 'post_reassignment_dac', 'label' => 'New DAC (Post)', 'type' => 'currency'],
+                    ['key' => 'ecs_paid', 'label' => 'ECS Paid', 'type' => 'currency'],
+                    ['key' => 'special_paid', 'label' => 'SPECIAL Paid', 'type' => 'currency'],
+                    ['key' => 'total_paid', 'label' => 'Total Paid', 'type' => 'currency'],
+                ],
+                'rows' => $rows,
+                'summary' => [
+                    'total_cases' => count($rows),
+                    'total_pos' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['principal_outstanding']), $rows))),
+                    'dac_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['post_reassignment_dac']), $rows))),
+                    'ecs_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['ecs_paid']), $rows))),
+                    'special_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['special_paid']), $rows))),
+                    'total_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['total_paid']), $rows))),
+                ],
+                'chart' => [
+                    'type' => 'bar',
+                    'xKey' => 'agreement_id',
+                    'series' => [
+                        ['key' => 'pre_reassignment_dac', 'label' => 'Historical DAC', 'color' => 'var(--pay-ecs)'],
+                        ['key' => 'post_reassignment_dac', 'label' => 'New DAC (Post)', 'color' => 'var(--pay-dac)'],
+                    ],
+                ],
+            ];
+        }
+
+        // Report B: Reassignment History (10 required audit fields)
+        if ($key === 'reassignment_history') {
+            $rDateSql = '';
+            $rDateParams = [];
+            if (!empty($query['date_from']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$query['date_from']) === 1) {
+                $rDateSql .= " AND DATE_FORMAT(CONVERT_TZ(r.reassigned_at, '+00:00', '+05:30'), '%Y-%m-%d') >= :rdf";
+                $rDateParams[':rdf'] = $query['date_from'];
+            }
+            if (!empty($query['date_to']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$query['date_to']) === 1) {
+                $rDateSql .= " AND DATE_FORMAT(CONVERT_TZ(r.reassigned_at, '+00:00', '+05:30'), '%Y-%m-%d') <= :rdt";
+                $rDateParams[':rdt'] = $query['date_to'];
+            }
+            $stmt = $pdo->prepare(
+                "SELECT
+                   r.reassignment_code,
+                   c.agreement_id,
+                   CASE WHEN uprev.id IS NOT NULL THEN CONCAT(uprev.full_name, ' (', uprev.employee_code, ')') ELSE 'None (Unassigned)' END AS previous_executive,
+                   CONCAT(unew.full_name, ' (', unew.employee_code, ')') AS new_executive,
+                   CONCAT(uby.full_name, ' (', uby.employee_code, ')') AS reassigned_by,
+                   DATE_FORMAT(CONVERT_TZ(r.reassigned_at, '+00:00', '+05:30'), '%Y-%m-%d') AS reassigned_date_ist,
+                   DATE_FORMAT(CONVERT_TZ(r.reassigned_at, '+00:00', '+05:30'), '%H:%i:%s IST') AS reassigned_time_ist,
+                   r.reason,
+                   CASE WHEN r.previous_ownership_history_id IS NOT NULL THEN CONCAT('OH-', r.previous_ownership_history_id) ELSE '—' END AS prev_ownership_ref,
+                   CONCAT('OH-', r.new_ownership_history_id) AS new_ownership_ref
+                 FROM paid_case_reassignments r
+                 INNER JOIN cases c ON c.id = r.case_id
+                 LEFT JOIN users uprev ON uprev.id = r.previous_executive_id
+                 INNER JOIN users unew ON unew.id = r.new_executive_id
+                 INNER JOIN users uby ON uby.id = r.reassigned_by
+                 WHERE {$caseWhereSql} {$rDateSql}
+                 ORDER BY r.reassigned_at DESC, r.id DESC"
+            );
+            $stmt->execute(array_merge($params, $rDateParams));
+            $rows = $stmt->fetchAll();
+            foreach ($rows as &$r) {
+                $r['drill_route'] = '/reassign-paid-cases?tab=history';
+            }
+            unset($r);
+
+            return [
+                'columns' => [
+                    ['key' => 'reassignment_code', 'label' => 'Reassignment ID', 'type' => 'code'],
+                    ['key' => 'agreement_id', 'label' => 'Agreement ID', 'type' => 'code'],
+                    ['key' => 'previous_executive', 'label' => 'Previous Executive', 'type' => 'text'],
+                    ['key' => 'new_executive', 'label' => 'New Executive', 'type' => 'text'],
+                    ['key' => 'reassigned_by', 'label' => 'Reassigned By', 'type' => 'text'],
+                    ['key' => 'reassigned_date_ist', 'label' => 'Date (IST)', 'type' => 'text'],
+                    ['key' => 'reassigned_time_ist', 'label' => 'Time (IST)', 'type' => 'text'],
+                    ['key' => 'reason', 'label' => 'Reason', 'type' => 'text'],
+                    ['key' => 'prev_ownership_ref', 'label' => 'Prev Ownership Ref', 'type' => 'code'],
+                    ['key' => 'new_ownership_ref', 'label' => 'New Ownership Ref', 'type' => 'code'],
+                ],
+                'rows' => $rows,
+                'summary' => ['row_count' => count($rows)],
+                'chart' => null,
+            ];
+        }
+
+        // Report C: New DAC Collection After Reassignment
+        if ($key === 'new_dac_after_reassignment') {
+            $stmt = $pdo->prepare(
+                "SELECT
+                   COALESCE(
+                     (SELECT pcr1.reassignment_code FROM paid_case_reassignments pcr1 WHERE pcr1.new_ownership_history_id = pt.ownership_history_id LIMIT 1),
+                     (SELECT pcr2.reassignment_code FROM paid_case_reassignments pcr2 WHERE pcr2.case_id = pt.case_id AND pt.payment_ts >= pcr2.reassigned_at ORDER BY pcr2.reassigned_at DESC, pcr2.id DESC LIMIT 1),
+                     '—'
+                   ) AS reassignment_code,
+                   c.agreement_id,
+                   c.customer_name,
+                   c.city,
+                   c.bucket,
+                   pt.transaction_code,
+                   pt.source_reference,
+                   CASE WHEN u.id IS NOT NULL THEN CONCAT(u.full_name, ' (', u.employee_code, ')') ELSE 'Unattributed' END AS attributed_executive,
+                   CASE WHEN pt.ownership_history_id IS NOT NULL THEN CONCAT('OH-', pt.ownership_history_id) ELSE '—' END AS ownership_ref,
+                   pt.raw_timestamp_string AS payment_timestamp,
+                   pt.amount
+                 FROM payment_transactions pt
+                 INNER JOIN cases c ON c.id = pt.case_id
+                 LEFT JOIN users u ON u.id = pt.attributed_owner_id
+                 WHERE {$caseWhereSql} {$payDateSql}
+                   AND pt.decision_status = 'PAID'
+                   AND pt.payment_type = 'DAC'
+                   AND (
+                     EXISTS (SELECT 1 FROM paid_case_reassignments r1 WHERE r1.new_ownership_history_id = pt.ownership_history_id)
+                     OR (pt.payment_ts IS NOT NULL AND EXISTS (SELECT 1 FROM paid_case_reassignments r2 WHERE r2.case_id = pt.case_id AND pt.payment_ts >= r2.reassigned_at))
+                   )
+                 ORDER BY pt.payment_ts DESC, pt.id DESC"
+            );
+            $stmt->execute(array_merge($params, $payParams));
+            $rows = $stmt->fetchAll();
+            foreach ($rows as &$r) {
+                $r['drill_route'] = '/payments';
+            }
+            unset($r);
+
+            return [
+                'columns' => [
+                    ['key' => 'reassignment_code', 'label' => 'Reassignment ID', 'type' => 'code'],
+                    ['key' => 'agreement_id', 'label' => 'Agreement ID', 'type' => 'code'],
+                    ['key' => 'customer_name', 'label' => 'Customer', 'type' => 'text'],
+                    ['key' => 'city', 'label' => 'City', 'type' => 'text'],
+                    ['key' => 'bucket', 'label' => 'Bucket', 'type' => 'text'],
+                    ['key' => 'transaction_code', 'label' => 'Tx Code', 'type' => 'code'],
+                    ['key' => 'source_reference', 'label' => 'UTR / Ref', 'type' => 'code'],
+                    ['key' => 'attributed_executive', 'label' => 'Attributed Executive', 'type' => 'text'],
+                    ['key' => 'ownership_ref', 'label' => 'Ownership Ref', 'type' => 'code'],
+                    ['key' => 'payment_timestamp', 'label' => 'Payment Timestamp', 'type' => 'text'],
+                    ['key' => 'amount', 'label' => 'New DAC Paid', 'type' => 'currency'],
+                ],
+                'rows' => $rows,
+                'summary' => [
+                    'row_count' => count($rows),
+                    'dac_paid' => number_format(array_sum(array_map(fn($x) => (float)$x['amount'], $rows)), 2, '.', ''),
+                ],
+                'chart' => !empty($rows)
+                    ? ['type' => 'bar', 'xKey' => 'attributed_executive', 'series' => [['key' => 'amount', 'label' => 'New DAC Collected', 'color' => 'var(--pay-dac)']]]
+                    : null,
+            ];
+        }
+
+        // Report D: Executive-wise Historical Payment Attribution
+        if ($key === 'executive_historical_attribution') {
+            $stmt = $pdo->prepare(
+                "SELECT
+                   pt.attributed_owner_id,
+                   COALESCE(u.full_name, 'Unattributed / No Owner') AS executive_name,
+                   COALESCE(u.employee_code, '—') AS employee_code,
+                   COUNT(DISTINCT pt.case_id) AS unique_cases,
+                   COALESCE(SUM(CASE
+                     WHEN pt.payment_type = 'DAC' AND pt.decision_status = 'PAID'
+                      AND NOT EXISTS (SELECT 1 FROM paid_case_reassignments r1 WHERE r1.new_ownership_history_id = pt.ownership_history_id)
+                      AND NOT (pt.payment_ts IS NOT NULL AND EXISTS (SELECT 1 FROM paid_case_reassignments r2 WHERE r2.case_id = pt.case_id AND pt.payment_ts >= r2.reassigned_at))
+                     THEN pt.amount ELSE 0.00 END), 0.00) AS historical_dac_paid,
+                   COALESCE(SUM(CASE
+                     WHEN pt.payment_type = 'DAC' AND pt.decision_status = 'PAID'
+                      AND (EXISTS (SELECT 1 FROM paid_case_reassignments r1 WHERE r1.new_ownership_history_id = pt.ownership_history_id)
+                           OR (pt.payment_ts IS NOT NULL AND EXISTS (SELECT 1 FROM paid_case_reassignments r2 WHERE r2.case_id = pt.case_id AND pt.payment_ts >= r2.reassigned_at)))
+                     THEN pt.amount ELSE 0.00 END), 0.00) AS post_reassign_dac_paid,
+                   COALESCE(SUM(CASE WHEN pt.payment_type = 'DAC' AND pt.decision_status = 'PAID' THEN pt.amount ELSE 0.00 END), 0.00) AS dac_paid,
+                   COALESCE(SUM(CASE WHEN pt.payment_type = 'ECS' AND pt.decision_status = 'PAID' THEN pt.amount ELSE 0.00 END), 0.00) AS ecs_paid,
+                   COALESCE(SUM(CASE WHEN pt.payment_type = 'SPECIAL' AND pt.decision_status = 'PAID' THEN pt.amount ELSE 0.00 END), 0.00) AS special_paid,
+                   COALESCE(SUM(CASE WHEN pt.decision_status = 'REVERSED' THEN pt.amount ELSE 0.00 END), 0.00) AS reversed_amount
+                 FROM payment_transactions pt
+                 INNER JOIN cases c ON c.id = pt.case_id
+                 LEFT JOIN users u ON u.id = pt.attributed_owner_id
+                 WHERE {$caseWhereSql} {$payDateSql}
+                   AND pt.decision_status IN ('PAID','REVERSED')
+                 GROUP BY pt.attributed_owner_id, u.full_name, u.employee_code"
+            );
+            $stmt->execute(array_merge($params, $payParams));
+            $rows = $stmt->fetchAll();
+
+            // Sum unique POS per attributed owner without multiplying by payment rows
+            $posStmt = $pdo->prepare(
+                "SELECT
+                   sub.owner_id,
+                   COALESCE(SUM(c2.principal_outstanding), 0.00) AS total_pos
+                 FROM (
+                   SELECT DISTINCT pt.attributed_owner_id AS owner_id, pt.case_id
+                   FROM payment_transactions pt
+                   INNER JOIN cases c ON c.id = pt.case_id
+                   WHERE {$caseWhereSql} {$payDateSql}
+                     AND pt.decision_status IN ('PAID','REVERSED')
+                 ) sub
+                 INNER JOIN cases c2 ON c2.id = sub.case_id
+                 GROUP BY sub.owner_id"
+            );
+            $posStmt->execute(array_merge($params, $payParams));
+            $posMap = [];
+            foreach ($posStmt->fetchAll() as $p) {
+                $k = $p['owner_id'] === null ? 'UNATTRIBUTED' : (string)$p['owner_id'];
+                $posMap[$k] = $p['total_pos'];
+            }
+
+            foreach ($rows as &$r) {
+                $k = $r['attributed_owner_id'] === null ? 'UNATTRIBUTED' : (string)$r['attributed_owner_id'];
+                $r['total_pos'] = $posMap[$k] ?? '0.00';
+                $r['case_count'] = (int)$r['unique_cases'];
+                $r['total_paid'] = AllocationEngine::paiseToDecimal(
+                    AllocationEngine::toPaise((string)$r['dac_paid'])
+                    + AllocationEngine::toPaise((string)$r['ecs_paid'])
+                    + AllocationEngine::toPaise((string)$r['special_paid'])
+                );
+                $r['drill_route'] = '/payments';
+                unset($r['attributed_owner_id']);
+            }
+            unset($r);
+            $rows = self::sortCategoryRows($rows, $sortBy);
+
+            return [
+                'columns' => [
+                    ['key' => 'executive_name', 'label' => 'Executive', 'type' => 'text'],
+                    ['key' => 'employee_code', 'label' => 'Code', 'type' => 'code'],
+                    ['key' => 'unique_cases', 'label' => 'Attributed Cases', 'type' => 'count'],
+                    ['key' => 'total_pos', 'label' => 'Unique Case POS', 'type' => 'currency'],
+                    ['key' => 'historical_dac_paid', 'label' => 'Historical DAC Paid', 'type' => 'currency'],
+                    ['key' => 'post_reassign_dac_paid', 'label' => 'Post-Reassign DAC Paid', 'type' => 'currency'],
+                    ['key' => 'dac_paid', 'label' => 'Total DAC Paid', 'type' => 'currency'],
+                    ['key' => 'ecs_paid', 'label' => 'ECS Paid', 'type' => 'currency'],
+                    ['key' => 'special_paid', 'label' => 'SPECIAL Paid', 'type' => 'currency'],
+                    ['key' => 'total_paid', 'label' => 'Total Paid', 'type' => 'currency'],
+                    ['key' => 'reversed_amount', 'label' => 'Reversed', 'type' => 'currency'],
+                ],
+                'rows' => $rows,
+                'summary' => [
+                    'dac_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['dac_paid']), $rows))),
+                    'ecs_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['ecs_paid']), $rows))),
+                    'special_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['special_paid']), $rows))),
+                    'total_paid' => AllocationEngine::paiseToDecimal(array_sum(array_map(fn($x) => AllocationEngine::toPaise((string)$x['total_paid']), $rows))),
+                ],
+                'chart' => [
+                    'type' => 'bar',
+                    'xKey' => 'executive_name',
+                    'series' => [
+                        ['key' => 'historical_dac_paid', 'label' => 'Historical DAC', 'color' => 'var(--pay-dac)'],
+                        ['key' => 'post_reassign_dac_paid', 'label' => 'Post-Reassign DAC', 'color' => 'var(--pay-ecs)'],
+                    ],
+                ],
+            ];
+        }
+
+        // Paid / Unpaid / Allocation Gap by City and Bucket (C3/M2 mutually exclusive semantics + M1 sorting)
+        if (in_array($key, ['unpaid_city_bucket', 'paid_city_bucket', 'allocation_gap_analysis'], true)) {
             $filterCond = match ($key) {
                 'unpaid_city_bucket' => "AND {$isUnpaidCond}",
                 'paid_city_bucket' => "AND {$isPaidCond}",
-                'rollback_city_bucket' => "AND c.case_status IN ('ROLLBACK_ASSIGNED','ROLLBACK_CLOSED')",
                 default => '',
             };
             $stmt = $pdo->prepare(
@@ -411,9 +768,7 @@ final class ReportsController
             foreach ($rows as &$r) {
                 $r['gap_pct'] = (int)$r['case_count'] > 0 ? round(((int)$r['unassigned_count'] / (int)$r['case_count']) * 100, 1) : 0;
                 $r['unpaid_pos'] = $key === 'unpaid_city_bucket' ? $r['total_pos'] : $r['unassigned_pos'];
-                $r['drill_route'] = $key === 'rollback_city_bucket'
-                    ? '/rollback'
-                    : '/cases?city=' . urlencode((string)$r['city']) . '&bucket=' . urlencode((string)$r['bucket']);
+                $r['drill_route'] = '/cases?city=' . urlencode((string)$r['city']) . '&bucket=' . urlencode((string)$r['bucket']);
             }
             unset($r);
             $rows = self::sortCategoryRows($rows, $sortBy);
@@ -565,6 +920,156 @@ final class ReportsController
                 ['key' => 'attribution_status', 'label' => 'Attribution', 'type' => 'text'],
                 ['key' => 'attributed_owner', 'label' => 'Attributed Owner', 'type' => 'text'],
                 ['key' => 'raw_timestamp_string', 'label' => 'Payment Timestamp', 'type' => 'text'],
+            ];
+        } elseif (in_array($key, ['city_emi_performance', 'emi_shortfall_analysis', 'target_drr_tracker'], true)) {
+            $payDateClauses = [];
+            if (!empty($query['date_from']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$query['date_from']) === 1) {
+                $payDateClauses[] = "CONVERT_TZ(pt.payment_ts, '+00:00', '+05:30') >= :df";
+            }
+            if (!empty($query['date_to']) && preg_match('/^\d{4}-\d{2}-\d{2}$/', (string)$query['date_to']) === 1) {
+                $payDateClauses[] = "CONVERT_TZ(pt.payment_ts, '+00:00', '+05:30') <= :dt";
+            }
+            $bundle = EmiAnalyticsService::computeBundle($pdo, $orgId, $caseWhereSql, $params, $payDateClauses, $payParams, $query);
+
+            if ($key === 'city_emi_performance') {
+                return [
+                    'columns' => [
+                        ['key' => 'priority_rank', 'label' => 'Priority #', 'type' => 'count'],
+                        ['key' => 'city', 'label' => 'City', 'type' => 'text'],
+                        ['key' => 'case_count', 'label' => 'Loan Count', 'type' => 'count'],
+                        ['key' => 'total_pos', 'label' => 'Total POS', 'type' => 'currency'],
+                        ['key' => 'dac_collection', 'label' => 'DAC Paid', 'type' => 'currency'],
+                        ['key' => 'ecs_collection', 'label' => 'ECS Paid', 'type' => 'currency'],
+                        ['key' => 'special_collection', 'label' => 'SPECIAL Paid', 'type' => 'currency'],
+                        ['key' => 'total_paid_collection', 'label' => 'Total Paid', 'type' => 'currency'],
+                        ['key' => 'total_remaining_pos', 'label' => 'Rem. POS', 'type' => 'currency'],
+                        ['key' => 'total_remaining_foreclosure', 'label' => 'Rem. FC', 'type' => 'currency'],
+                        ['key' => 'total_emis_sum', 'label' => 'Total EMIs', 'type' => 'decimal'],
+                        ['key' => 'main_paid_pos', 'label' => 'Main Paid POS', 'type' => 'currency'],
+                        ['key' => 'main_paid_pct', 'label' => 'Main %', 'type' => 'percent'],
+                        ['key' => 'team_paid_pos', 'label' => 'Team Paid POS', 'type' => 'currency'],
+                        ['key' => 'team_paid_pct', 'label' => 'Team %', 'type' => 'percent'],
+                        ['key' => 'main_rollback_pos', 'label' => 'Main Rollback POS', 'type' => 'currency'],
+                        ['key' => 'main_rollback_pct', 'label' => 'Main RB %', 'type' => 'percent'],
+                        ['key' => 'team_rollback_pos', 'label' => 'Team Rollback POS', 'type' => 'currency'],
+                        ['key' => 'team_rollback_pct', 'label' => 'Team RB %', 'type' => 'percent'],
+                    ],
+                    'rows' => $bundle['city_performance'],
+                    'summary' => [
+                        'total_cases' => $bundle['banking_summary']['total_cases'],
+                        'total_pos' => $bundle['banking_summary']['total_pos'],
+                        'total_paid_collection' => $bundle['banking_summary']['total_paid_collection'],
+                        'total_remaining_pos' => $bundle['banking_summary']['total_remaining_pos'],
+                        'total_remaining_foreclosure' => $bundle['banking_summary']['total_remaining_foreclosure'],
+                        'total_emis_sum' => $bundle['banking_summary']['total_emis_sum'],
+                        'main_paid_pos' => $bundle['banking_summary']['main_paid_pos'],
+                        'main_paid_pct' => $bundle['banking_summary']['main_paid_pct'],
+                        'team_paid_pos' => $bundle['banking_summary']['team_paid_pos'],
+                        'team_paid_pct' => $bundle['banking_summary']['team_paid_pct'],
+                        'main_rollback_pos' => $bundle['banking_summary']['main_rollback_pos'],
+                        'team_rollback_pos' => $bundle['banking_summary']['team_rollback_pos'],
+                    ],
+                    'chart' => [
+                        'type' => 'bar',
+                        'xKey' => 'city',
+                        'series' => [
+                            ['key' => 'main_paid_pos', 'label' => 'Main Paid POS', 'color' => 'var(--brand-primary)'],
+                            ['key' => 'team_paid_pos', 'label' => 'Team Paid POS', 'color' => 'var(--pay-ecs)'],
+                            ['key' => 'main_rollback_pos', 'label' => 'Main Rollback POS', 'color' => 'var(--pay-special)'],
+                        ],
+                    ],
+                ];
+            }
+
+            if ($key === 'emi_shortfall_analysis') {
+                $sRows = array_map(static function (array $r): array {
+                    $r['drill_route'] = '/cases?q=' . urlencode((string)$r['agreement_id']);
+                    return $r;
+                }, $bundle['shortfall_cases']);
+                return [
+                    'columns' => [
+                        ['key' => 'agreement_id', 'label' => 'Loan / Agreement ID', 'type' => 'code'],
+                        ['key' => 'customer_name', 'label' => 'Customer', 'type' => 'text'],
+                        ['key' => 'city', 'label' => 'City', 'type' => 'text'],
+                        ['key' => 'bucket', 'label' => 'Bucket', 'type' => 'code'],
+                        ['key' => 'principal_outstanding', 'label' => 'POS', 'type' => 'currency'],
+                        ['key' => 'emi_amount', 'label' => 'EMI', 'type' => 'currency'],
+                        ['key' => 'bcc_pending', 'label' => 'BCC Pending', 'type' => 'currency'],
+                        ['key' => 'penal_pending', 'label' => 'Penal Pending', 'type' => 'currency'],
+                        ['key' => 'approximate_foreclosure_amount', 'label' => 'Approx Foreclosure', 'type' => 'currency'],
+                        ['key' => 'dac_paid', 'label' => 'DAC Paid', 'type' => 'currency'],
+                        ['key' => 'ecs_paid', 'label' => 'ECS Paid', 'type' => 'currency'],
+                        ['key' => 'special_paid', 'label' => 'SPECIAL Paid', 'type' => 'currency'],
+                        ['key' => 'total_paid_amount', 'label' => 'Total Paid', 'type' => 'currency'],
+                        ['key' => 'remaining_pos', 'label' => 'Rem. POS', 'type' => 'currency'],
+                        ['key' => 'remaining_foreclosure', 'label' => 'Rem. FC', 'type' => 'currency'],
+                        ['key' => 'total_emis', 'label' => 'Total EMI', 'type' => 'decimal'],
+                        ['key' => 'full_emis_paid', 'label' => 'Full EMIs', 'type' => 'count'],
+                        ['key' => 'emi_1_short', 'label' => '1 EMI Short', 'type' => 'currency'],
+                        ['key' => 'emi_2_short', 'label' => '2 EMI Short', 'type' => 'currency'],
+                        ['key' => 'emi_3_short', 'label' => '3 EMI Short', 'type' => 'currency'],
+                        ['key' => 'emi_4_short', 'label' => '4 EMI Short', 'type' => 'currency'],
+                        ['key' => 'emi_5_short', 'label' => '5 EMI Short', 'type' => 'currency'],
+                    ],
+                    'rows' => $sRows,
+                    'summary' => [
+                        'shortfall_cases' => $bundle['banking_summary']['shortfall_cases_count'],
+                        'total_paid_collection' => $bundle['banking_summary']['total_paid_collection'],
+                        'total_remaining_pos' => $bundle['banking_summary']['total_remaining_pos'],
+                        'total_emis_sum' => $bundle['banking_summary']['total_emis_sum'],
+                        'emi_1_short_total' => $bundle['banking_summary']['emi_1_short_total'],
+                        'emi_2_short_total' => $bundle['banking_summary']['emi_2_short_total'],
+                        'emi_3_short_total' => $bundle['banking_summary']['emi_3_short_total'],
+                        'total_shortfall' => $bundle['banking_summary']['total_shortfall'],
+                    ],
+                    'chart' => null,
+                ];
+            }
+
+            // target_drr_tracker
+            $dRows = [];
+            foreach ($bundle['city_performance'] as $cityRow) {
+                foreach ($cityRow['target_evaluations'] as $te) {
+                    $dRows[] = [
+                        'priority_rank' => $cityRow['priority_rank'],
+                        'city' => $cityRow['city'],
+                        'case_count' => $cityRow['case_count'],
+                        'total_pos' => $cityRow['total_pos'],
+                        'main_paid_pos' => $cityRow['main_paid_pos'],
+                        'target_name' => $te['target_name'],
+                        'target_percentage' => $te['target_percentage'],
+                        'end_date' => $te['end_date'],
+                        'remaining_days' => $te['remaining_days'],
+                        'target_pos' => $te['target_pos'],
+                        'main_needed_pos' => $te['main_needed_pos'],
+                        'main_drr' => $te['main_drr'],
+                        'team_needed_pos' => $te['team_needed_pos'],
+                        'team_drr' => $te['team_drr'],
+                    ];
+                }
+            }
+            return [
+                'columns' => [
+                    ['key' => 'priority_rank', 'label' => 'Priority #', 'type' => 'count'],
+                    ['key' => 'city', 'label' => 'City', 'type' => 'text'],
+                    ['key' => 'case_count', 'label' => 'Loan Count', 'type' => 'count'],
+                    ['key' => 'target_name', 'label' => 'Target Milestone', 'type' => 'text'],
+                    ['key' => 'target_percentage', 'label' => 'Target %', 'type' => 'percent'],
+                    ['key' => 'end_date', 'label' => 'End Date', 'type' => 'code'],
+                    ['key' => 'remaining_days', 'label' => 'Days Left', 'type' => 'count'],
+                    ['key' => 'target_pos', 'label' => 'Target POS', 'type' => 'currency'],
+                    ['key' => 'main_needed_pos', 'label' => 'Main Needed POS', 'type' => 'currency'],
+                    ['key' => 'main_drr', 'label' => 'Main DRR', 'type' => 'currency'],
+                    ['key' => 'team_needed_pos', 'label' => 'Team Needed POS', 'type' => 'currency'],
+                    ['key' => 'team_drr', 'label' => 'Team DRR', 'type' => 'currency'],
+                ],
+                'rows' => $dRows,
+                'summary' => [
+                    'active_targets' => count($bundle['active_targets']),
+                    'total_pos' => $bundle['banking_summary']['total_pos'],
+                    'main_paid_pos' => $bundle['banking_summary']['main_paid_pos'],
+                ],
+                'chart' => null,
             ];
         } else {
             // allocation_performance

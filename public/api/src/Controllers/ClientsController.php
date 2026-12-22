@@ -5,6 +5,7 @@ namespace Mahavtaar\Controllers;
 
 use Mahavtaar\Middleware\AuthMiddleware;
 use Mahavtaar\Services\AuditService;
+use Mahavtaar\Services\EmiAnalyticsService;
 use Mahavtaar\Support\Http;
 use PDO;
 
@@ -134,6 +135,8 @@ final class ClientsController
                 ':tma' => $transferApproval,
                 ':uid' => $ctx['user_id'],
             ]);
+
+            EmiAnalyticsService::seedDefaultBucketRulesForClient($pdo, (int)$ctx['organization_id'], $clientId);
 
             $after = [
                 'id' => $clientId,

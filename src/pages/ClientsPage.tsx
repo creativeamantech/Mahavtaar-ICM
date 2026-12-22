@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Building2, Plus, RefreshCw, Search } from 'lucide-react';
+import { Building2, Plus, RefreshCw, Search, SlidersHorizontal } from 'lucide-react';
+import { ClientBucketRulesDrawer } from '../components/banking/ClientBucketRulesDrawer';
 import { Button } from '../components/ui/Button';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { DataTable, type DataTableColumn } from '../components/ui/DataTable';
@@ -56,6 +57,7 @@ export function ClientsPage() {
 
   // Status toggle confirm dialog
   const [statusTarget, setStatusTarget] = useState<ClientRecord | null>(null);
+  const [rulesClientId, setRulesClientId] = useState<number | null>(null);
 
   const updateParams = (updates: Record<string, string | null>) => {
     const next = new URLSearchParams(searchParams);
@@ -451,7 +453,21 @@ export function ClientsPage() {
             : 'Organization-scoped client record'
         }
         headerActions={
-          editingClient ? <StatusBadge status={editingClient.status} /> : undefined
+          editingClient ? (
+            <div className="flex items-center gap-2">
+              {isManagement && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setRulesClientId(editingClient.id)}
+                  iconLeft={<SlidersHorizontal className="w-3.5 h-3.5" />}
+                >
+                  Bucket Rules
+                </Button>
+              )}
+              <StatusBadge status={editingClient.status} />
+            </div>
+          ) : undefined
         }
         footer={
           isManagement ? (
@@ -595,6 +611,13 @@ export function ClientsPage() {
               ]
             : undefined
         }
+      />
+
+      <ClientBucketRulesDrawer
+        open={rulesClientId !== null}
+        onClose={() => setRulesClientId(null)}
+        clientId={rulesClientId}
+        clients={rows}
       />
     </div>
   );

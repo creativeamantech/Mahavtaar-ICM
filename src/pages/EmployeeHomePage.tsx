@@ -8,9 +8,9 @@ import {
   IndianRupee,
   MapPin,
   RefreshCw,
-  RotateCcw,
   Shield,
   UploadCloud,
+  UserCheck,
   Wallet,
 } from 'lucide-react';
 import { Button } from '../components/ui/Button';
@@ -94,7 +94,7 @@ export function EmployeeHomePage() {
         </div>
       </div>
 
-      {/* Primary KPIs: Cases, POS, Pending Releases, Incoming Transfers, Rollback */}
+      {/* Primary KPIs: Cases, POS, Pending Releases, Incoming Transfers */}
       <section aria-label="My portfolio summary" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <KpiCard
           label="My Active Cases"
@@ -130,25 +130,25 @@ export function EmployeeHomePage() {
         <KpiCard
           label="Incoming Transfer Requests"
           value={formatCount(dashboard?.incoming_transfer_requests ?? 0)}
-          secondaryValue={`${formatCount(dashboard?.rollback_cases ?? 0)} active rollback case(s)`}
+          secondaryValue={`${formatCount(dashboard?.reassigned_paid_cases ?? 0)} reassigned Paid case(s)`}
           icon={<ArrowRightLeft className="w-4 h-4" />}
           loading={loading}
           onClick={() => navigate('/transfers?tab=incoming')}
         />
       </section>
 
-      {/* Strictly Separated Collections Cards: DAC, ECS, SPECIAL + of which rollback */}
-      <section aria-label="My collections by channel" className="grid grid-cols-1 md:grid-cols-3 gap-3">
+      {/* Strictly Separated Collections Cards: DAC, ECS, SPECIAL + Companion Total */}
+      <section aria-label="My collections by channel" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
         <KpiCard
           label="My DAC Collection"
           value={dashboard ? formatINRCompact(dashboard.dac_collection) : '₹0'}
           exactValueTooltip={dashboard ? formatINR(dashboard.dac_collection) : undefined}
           secondaryValue={
             dashboard
-              ? `${formatCount(dashboard.dac_count)} Paid DAC · of which rollback: ${formatINRCompact(dashboard.dac_rollback_collection)} (${formatCount(dashboard.dac_rollback_count)})`
+              ? `${formatCount(dashboard.dac_count)} Paid DAC`
               : '0 Paid DAC'
           }
-          definitionTooltip="Verified Paid DAC collections attributed by actual payment timestamp to your ownership or rollback intervals."
+          definitionTooltip="Verified Paid DAC collections attributed strictly by actual payment timestamp to your ownership intervals."
           accentColorVar="var(--pay-dac)"
           icon={<IndianRupee className="w-4 h-4" />}
           loading={loading}
@@ -160,7 +160,7 @@ export function EmployeeHomePage() {
           exactValueTooltip={dashboard ? formatINR(dashboard.ecs_collection) : undefined}
           secondaryValue={
             dashboard
-              ? `${formatCount(dashboard.ecs_count)} Paid ECS · of which rollback: ${formatINRCompact(dashboard.ecs_rollback_collection)} (${formatCount(dashboard.ecs_rollback_count)})`
+              ? `${formatCount(dashboard.ecs_count)} Paid ECS`
               : '0 Paid ECS'
           }
           definitionTooltip="Verified Paid ECS mandate collections tracked separately. Never combined into DAC."
@@ -175,7 +175,7 @@ export function EmployeeHomePage() {
           exactValueTooltip={dashboard ? formatINR(dashboard.special_collection) : undefined}
           secondaryValue={
             dashboard
-              ? `${formatCount(dashboard.special_count)} Paid Special · of which rollback: ${formatINRCompact(dashboard.special_rollback_collection)} (${formatCount(dashboard.special_rollback_count)})`
+              ? `${formatCount(dashboard.special_count)} Paid Special`
               : '0 Paid Special'
           }
           definitionTooltip="Verified Paid SPECIAL settlements/schemes tracked separately. Never combined into DAC."
@@ -184,9 +184,66 @@ export function EmployeeHomePage() {
           loading={loading}
           onClick={() => navigate('/payments')}
         />
+        <KpiCard
+          label="My Total Collection"
+          value={dashboard ? formatINRCompact(dashboard.total_collection) : '₹0'}
+          exactValueTooltip={dashboard ? formatINR(dashboard.total_collection) : undefined}
+          secondaryValue="DAC + ECS + SPECIAL combined"
+          definitionTooltip="Sum of verified Paid DAC, ECS, and SPECIAL attributed to your ownership intervals (used for Total EMI = Total / EMI)."
+          icon={<IndianRupee className="w-4 h-4" />}
+          loading={loading}
+          onClick={() => navigate('/payments')}
+        />
       </section>
 
-      {/* Zero-feedback attention callout + Rollback & Queues */}
+      {/* Team EMI Resolution & Rollback Performance (Strictly Full-EMI Team Formula) */}
+      <section aria-label="My Team EMI resolution KPIs" className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <KpiCard
+          label="Team Paid POS"
+          value={dashboard ? `${dashboard.team_paid_pct}%` : '0.00%'}
+          exactValueTooltip={dashboard ? formatINR(dashboard.team_paid_pos) : undefined}
+          secondaryValue={
+            dashboard
+              ? `${formatINRCompact(dashboard.team_paid_pos)} · ${formatCount(dashboard.team_paid_cases)} loan(s)`
+              : '0 loan(s)'
+          }
+          definitionTooltip="Principal exposure on cases meeting full EMI threshold, Settlement, or Foreclosure (excludes POS-clear below 1 EMI)."
+          loading={loading}
+          onClick={() => navigate('/my-cases')}
+        />
+        <KpiCard
+          label="Team Rollback POS"
+          value={dashboard ? `${dashboard.team_rollback_pct}%` : '0.00%'}
+          exactValueTooltip={dashboard ? formatINR(dashboard.team_rollback_pos) : undefined}
+          secondaryValue={
+            dashboard
+              ? `${formatINRCompact(dashboard.team_rollback_pos)} · ${formatCount(dashboard.team_rollback_cases)} loan(s)`
+              : '0 loan(s)'
+          }
+          definitionTooltip="2+ Full EMIs or Foreclosure resolution performance metric (excludes Settlements and POS-clear below 2 EMIs)."
+          loading={loading}
+          onClick={() => navigate('/my-cases')}
+        />
+        <KpiCard
+          label="Total / Full EMIs"
+          value={dashboard?.total_emis_sum ?? '0.00'}
+          secondaryValue={`${formatCount(dashboard?.full_emis_total ?? 0)} POS-capped full EMI(s)`}
+          definitionTooltip="Total EMI = Total Paid / EMI summed across assigned cases, alongside POS-capped full EMIs."
+          loading={loading}
+          onClick={() => navigate('/payments')}
+        />
+        <KpiCard
+          label="Next EMI Shortfall"
+          value={dashboard ? formatINRCompact(dashboard.shortfall_total) : '₹0'}
+          exactValueTooltip={dashboard ? formatINR(dashboard.shortfall_total) : undefined}
+          secondaryValue="Gap to complete next EMI on partial Paid loans"
+          definitionTooltip="Amount needed across your partial-paid accounts to reach the next full EMI milestone."
+          loading={loading}
+          onClick={() => navigate('/my-cases')}
+        />
+      </section>
+
+      {/* Zero-feedback attention callout + Reassigned Paid Cases & Queues */}
       <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex items-center justify-between gap-4">
           <div className="min-w-0">
@@ -228,18 +285,18 @@ export function EmployeeHomePage() {
         <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="text-[14px] font-semibold text-[var(--text-primary)] flex items-center gap-2">
-              <RotateCcw
-                className="w-4 h-4 text-[var(--status-rollback-fg)] shrink-0"
+              <UserCheck
+                className="w-4 h-4 text-[var(--brand-primary)] shrink-0"
                 aria-hidden="true"
               />
-              <span>My Rollback Cases</span>
+              <span>Reassigned Paid Cases</span>
             </div>
             <p className="text-[12px] text-[var(--text-muted)] mt-1 mb-0 tabular-nums">
-              {formatCount(dashboard?.rollback_cases ?? 0)} isolated post-settlement task(s) assigned.
+              {formatCount(dashboard?.reassigned_paid_cases ?? 0)} Paid case(s) assigned ({formatINRCompact(dashboard?.reassigned_paid_pos ?? '0.00')}).
             </p>
           </div>
-          <Button variant="secondary" size="sm" onClick={() => navigate('/rollback')}>
-            View Rollbacks
+          <Button variant="secondary" size="sm" onClick={() => navigate('/my-cases?case_status=ALREADY_PAID')}>
+            View Cases
           </Button>
         </div>
       </section>
@@ -414,11 +471,6 @@ export function EmployeeHomePage() {
                   <tr key={rec.id} className="hover:bg-[var(--bg-subtle)]">
                     <td className="py-2.5 px-4 font-mono text-[12px] font-semibold text-[var(--text-primary)] whitespace-nowrap">
                       {rec.transaction_code}
-                      {rec.is_rollback_payment && (
-                        <span className="ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-[var(--status-rollback-bg)] text-[var(--status-rollback-fg)]">
-                          Rollback
-                        </span>
-                      )}
                     </td>
                     <td className="py-2.5 px-3">
                       <div className="font-mono font-medium text-[var(--brand-primary)]">

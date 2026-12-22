@@ -64,9 +64,7 @@ final class PaymentsController
         if (
             !$c ||
             $c['case_status'] === 'ALREADY_PAID' ||
-            $c['settlement_status'] === 'CONFIRMED_SETTLED' ||
-            $c['case_status'] === 'ROLLBACK_ASSIGNED' ||
-            $c['case_status'] === 'ROLLBACK_CLOSED'
+            $c['settlement_status'] === 'CONFIRMED_SETTLED'
         ) {
             return;
         }
@@ -180,8 +178,6 @@ final class PaymentsController
                 pt.payment_type,
                 COALESCE(SUM(CASE WHEN pt.decision_status = 'PAID' THEN pt.amount ELSE 0.00 END), 0.00) AS paid_total,
                 SUM(CASE WHEN pt.decision_status = 'PAID' THEN 1 ELSE 0 END) AS paid_count,
-                COALESCE(SUM(CASE WHEN pt.decision_status = 'PAID' AND pt.is_rollback_payment = 1 THEN pt.amount ELSE 0.00 END), 0.00) AS rollback_paid_total,
-                SUM(CASE WHEN pt.decision_status = 'PAID' AND pt.is_rollback_payment = 1 THEN 1 ELSE 0 END) AS rollback_paid_count,
                 COALESCE(SUM(CASE WHEN pt.decision_status = 'PENDING_REVIEW' THEN pt.amount ELSE 0.00 END), 0.00) AS pending_total,
                 SUM(CASE WHEN pt.decision_status = 'PENDING_REVIEW' THEN 1 ELSE 0 END) AS pending_count,
                 COALESCE(SUM(CASE WHEN pt.decision_status = 'UNPAID' THEN pt.amount ELSE 0.00 END), 0.00) AS unpaid_total,
@@ -196,8 +192,6 @@ final class PaymentsController
             $grouped[$r['payment_type']] = [
                 'paid_total' => (string)$r['paid_total'],
                 'paid_count' => (int)$r['paid_count'],
-                'rollback_paid_total' => (string)$r['rollback_paid_total'],
-                'rollback_paid_count' => (int)$r['rollback_paid_count'],
                 'pending_total' => (string)$r['pending_total'],
                 'pending_count' => (int)$r['pending_count'],
                 'unpaid_total' => (string)$r['unpaid_total'],
@@ -208,8 +202,6 @@ final class PaymentsController
         $empty = [
             'paid_total' => '0.00',
             'paid_count' => 0,
-            'rollback_paid_total' => '0.00',
-            'rollback_paid_count' => 0,
             'pending_total' => '0.00',
             'pending_count' => 0,
             'unpaid_total' => '0.00',
@@ -220,8 +212,7 @@ final class PaymentsController
             "SELECT
                 SUM(CASE WHEN decision_status = 'PENDING_REVIEW' THEN 1 ELSE 0 END) AS pending_review_count,
                 SUM(CASE WHEN attribution_status IN ('EXCEPTION_NO_OWNER','EXCEPTION_AMBIGUOUS','EXCEPTION_NO_TIMESTAMP') THEN 1 ELSE 0 END) AS exceptions_count,
-                SUM(CASE WHEN attribution_status = 'ALREADY_PAID_NO_OWNER' THEN 1 ELSE 0 END) AS already_paid_no_owner_count,
-                SUM(CASE WHEN is_rollback_payment = 1 THEN 1 ELSE 0 END) AS rollback_count
+                SUM(CASE WHEN attribution_status = 'ALREADY_PAID_NO_OWNER' THEN 1 ELSE 0 END) AS already_paid_no_owner_count
              FROM payment_transactions pt
              WHERE {$whereSql}"
         );
@@ -235,7 +226,6 @@ final class PaymentsController
             'pending_review_count' => (int)($qRow['pending_review_count'] ?? 0),
             'exceptions_count' => (int)($qRow['exceptions_count'] ?? 0),
             'already_paid_no_owner_count' => (int)($qRow['already_paid_no_owner_count'] ?? 0),
-            'rollback_count' => (int)($qRow['rollback_count'] ?? 0),
         ]);
     }
 
@@ -274,8 +264,6 @@ final class PaymentsController
             $where[] = "pt.attribution_status IN ('EXCEPTION_NO_OWNER','EXCEPTION_AMBIGUOUS','EXCEPTION_NO_TIMESTAMP')";
         } elseif ($queue === 'ALREADY_PAID_NO_OWNER') {
             $where[] = "pt.attribution_status = 'ALREADY_PAID_NO_OWNER'";
-        } elseif ($queue === 'ROLLBACK') {
-            $where[] = 'pt.is_rollback_payment = 1';
         }
 
         $ptype = strtoupper(trim((string)($_GET['payment_type'] ?? '')));
@@ -474,10 +462,6 @@ final class PaymentsController
         $lookupDupTx = $pdo->prepare(
             'SELECT id FROM payment_transactions WHERE organization_id = :org_id AND payment_idempotency_key = :ikey LIMIT 1'
         );
-        $lookupRb = $pdo->prepare(
-            'SELECT rollback_case_id, rollback_executive_id FROM rollback_assignments
-             WHERE case_id = :cid AND assigned_at <= :pts AND (released_at IS NULL OR :pts2 < released_at)'
-        );
         $lookupOh = $pdo->prepare(
             'SELECT id, owner_id FROM case_ownership_history
              WHERE case_id = :cid AND assigned_at <= :pts AND (released_at IS NULL OR :pts2 < released_at)'
@@ -491,7 +475,6 @@ final class PaymentsController
              SET agreement_id = :aid, case_id = :cid, source_reference = :sref, payment_type = :ptype,
                  amount = :amt, raw_decision = :rdec, payment_ts = :pts, attribution_status = :ast,
                  attributed_owner_id = :aoid, ownership_history_id = :ohid,
-                 is_rollback_payment = :isrb, rollback_case_id = :rbcid,
                  payment_idempotency_key = :ikey, action_type = :act
              WHERE id = :id'
         );
@@ -519,28 +502,28 @@ final class PaymentsController
             if ($aid === '' || $sref === '') {
                 $errRows++;
                 $insErr->execute([':bid' => $batchId, ':rnum' => $row['row_number'], ':aid' => $aid ?: null, ':sref' => $sref ?: null, ':fld' => $aid === '' ? 'agreement_id' : 'source_reference', ':ecode' => 'MISSING_REQUIRED_FIELD', ':emsg' => 'Agreement ID and Source Reference are mandatory.', ':raw' => $row['raw_json']]);
-                $updRow->execute([':aid' => $aid ?: null, ':cid' => null, ':sref' => $sref ?: null, ':ptype' => null, ':amt' => null, ':rdec' => $rawDec ?: null, ':pts' => null, ':ast' => null, ':aoid' => null, ':ohid' => null, ':isrb' => 0, ':rbcid' => null, ':ikey' => null, ':act' => 'ERROR', ':id' => $row['id']]);
+                $updRow->execute([':aid' => $aid ?: null, ':cid' => null, ':sref' => $sref ?: null, ':ptype' => null, ':amt' => null, ':rdec' => $rawDec ?: null, ':pts' => null, ':ast' => null, ':aoid' => null, ':ohid' => null, ':ikey' => null, ':act' => 'ERROR', ':id' => $row['id']]);
                 continue;
             }
 
             if ($rawDec !== '' && !in_array($rawDec, ['PAID', 'UNPAID'], true)) {
                 $errRows++;
                 $insErr->execute([':bid' => $batchId, ':rnum' => $row['row_number'], ':aid' => $aid, ':sref' => $sref, ':fld' => 'decision', ':ecode' => 'INVALID_DECISION', ':emsg' => "Decision column must be PAID, UNPAID, or blank (got '{$rawDec}').", ':raw' => $row['raw_json']]);
-                $updRow->execute([':aid' => $aid, ':cid' => null, ':sref' => $sref, ':ptype' => null, ':amt' => null, ':rdec' => $rawDec, ':pts' => null, ':ast' => null, ':aoid' => null, ':ohid' => null, ':isrb' => 0, ':rbcid' => null, ':ikey' => null, ':act' => 'ERROR', ':id' => $row['id']]);
+                $updRow->execute([':aid' => $aid, ':cid' => null, ':sref' => $sref, ':ptype' => null, ':amt' => null, ':rdec' => $rawDec, ':pts' => null, ':ast' => null, ':aoid' => null, ':ohid' => null, ':ikey' => null, ':act' => 'ERROR', ':id' => $row['id']]);
                 continue;
             }
 
             if (!in_array($ptype, ['DAC', 'ECS', 'SPECIAL'], true)) {
                 $errRows++;
                 $insErr->execute([':bid' => $batchId, ':rnum' => $row['row_number'], ':aid' => $aid, ':sref' => $sref, ':fld' => 'payment_type', ':ecode' => 'INVALID_PAYMENT_TYPE', ':emsg' => "Payment type must be DAC, ECS, or SPECIAL (got '{$ptype}').", ':raw' => $row['raw_json']]);
-                $updRow->execute([':aid' => $aid, ':cid' => null, ':sref' => $sref, ':ptype' => null, ':amt' => null, ':rdec' => $rawDec ?: null, ':pts' => null, ':ast' => null, ':aoid' => null, ':ohid' => null, ':isrb' => 0, ':rbcid' => null, ':ikey' => null, ':act' => 'ERROR', ':id' => $row['id']]);
+                $updRow->execute([':aid' => $aid, ':cid' => null, ':sref' => $sref, ':ptype' => null, ':amt' => null, ':rdec' => $rawDec ?: null, ':pts' => null, ':ast' => null, ':aoid' => null, ':ohid' => null, ':ikey' => null, ':act' => 'ERROR', ':id' => $row['id']]);
                 continue;
             }
 
             if (preg_match('/^\d+(\.\d{1,2})?$/', $amtRaw) !== 1 || (float)$amtRaw <= 0.0) {
                 $errRows++;
                 $insErr->execute([':bid' => $batchId, ':rnum' => $row['row_number'], ':aid' => $aid, ':sref' => $sref, ':fld' => 'amount', ':ecode' => 'INVALID_AMOUNT', ':emsg' => 'Amount must be a positive decimal with up to 2 decimal places.', ':raw' => $row['raw_json']]);
-                $updRow->execute([':aid' => $aid, ':cid' => null, ':sref' => $sref, ':ptype' => $ptype, ':amt' => null, ':rdec' => $rawDec ?: null, ':pts' => null, ':ast' => null, ':aoid' => null, ':ohid' => null, ':isrb' => 0, ':rbcid' => null, ':ikey' => null, ':act' => 'ERROR', ':id' => $row['id']]);
+                $updRow->execute([':aid' => $aid, ':cid' => null, ':sref' => $sref, ':ptype' => $ptype, ':amt' => null, ':rdec' => $rawDec ?: null, ':pts' => null, ':ast' => null, ':aoid' => null, ':ohid' => null, ':ikey' => null, ':act' => 'ERROR', ':id' => $row['id']]);
                 continue;
             }
             $amtNorm = number_format((float)$amtRaw, 2, '.', '');
@@ -550,7 +533,7 @@ final class PaymentsController
             if (!$caseId) {
                 $errRows++;
                 $insErr->execute([':bid' => $batchId, ':rnum' => $row['row_number'], ':aid' => $aid, ':sref' => $sref, ':fld' => 'agreement_id', ':ecode' => 'CASE_NOT_FOUND', ':emsg' => "Agreement ID {$aid} does not exist under this client.", ':raw' => $row['raw_json']]);
-                $updRow->execute([':aid' => $aid, ':cid' => null, ':sref' => $sref, ':ptype' => $ptype, ':amt' => $amtNorm, ':rdec' => $rawDec ?: null, ':pts' => null, ':ast' => null, ':aoid' => null, ':ohid' => null, ':isrb' => 0, ':rbcid' => null, ':ikey' => null, ':act' => 'ERROR', ':id' => $row['id']]);
+                $updRow->execute([':aid' => $aid, ':cid' => null, ':sref' => $sref, ':ptype' => $ptype, ':amt' => $amtNorm, ':rdec' => $rawDec ?: null, ':pts' => null, ':ast' => null, ':aoid' => null, ':ohid' => null, ':ikey' => null, ':act' => 'ERROR', ':id' => $row['id']]);
                 continue;
             }
             $caseId = (int)$caseId;
@@ -563,7 +546,7 @@ final class PaymentsController
             if (isset($seenKeys[$idemKey])) {
                 $dupRows++;
                 $insErr->execute([':bid' => $batchId, ':rnum' => $row['row_number'], ':aid' => $aid, ':sref' => $sref, ':fld' => 'source_reference', ':ecode' => 'DUPLICATE_IN_FILE', ':emsg' => "Duplicate payment transaction inside file ({$sref}).", ':raw' => $row['raw_json']]);
-                $updRow->execute([':aid' => $aid, ':cid' => $caseId, ':sref' => $sref, ':ptype' => $ptype, ':amt' => $amtNorm, ':rdec' => $rawDec ?: null, ':pts' => $utcTs, ':ast' => null, ':aoid' => null, ':ohid' => null, ':isrb' => 0, ':rbcid' => null, ':ikey' => $idemKey, ':act' => 'DUPLICATE', ':id' => $row['id']]);
+                $updRow->execute([':aid' => $aid, ':cid' => $caseId, ':sref' => $sref, ':ptype' => $ptype, ':amt' => $amtNorm, ':rdec' => $rawDec ?: null, ':pts' => $utcTs, ':ast' => null, ':aoid' => null, ':ohid' => null, ':ikey' => $idemKey, ':act' => 'DUPLICATE', ':id' => $row['id']]);
                 continue;
             }
             $seenKeys[$idemKey] = true;
@@ -572,48 +555,31 @@ final class PaymentsController
             if ($lookupDupTx->fetch()) {
                 $dupRows++;
                 $insErr->execute([':bid' => $batchId, ':rnum' => $row['row_number'], ':aid' => $aid, ':sref' => $sref, ':fld' => 'source_reference', ':ecode' => 'DUPLICATE_EXISTING_TRANSACTION', ':emsg' => "Transaction {$sref} already exists in the ledger.", ':raw' => $row['raw_json']]);
-                $updRow->execute([':aid' => $aid, ':cid' => $caseId, ':sref' => $sref, ':ptype' => $ptype, ':amt' => $amtNorm, ':rdec' => $rawDec ?: null, ':pts' => $utcTs, ':ast' => null, ':aoid' => null, ':ohid' => null, ':isrb' => 0, ':rbcid' => null, ':ikey' => $idemKey, ':act' => 'DUPLICATE', ':id' => $row['id']]);
+                $updRow->execute([':aid' => $aid, ':cid' => $caseId, ':sref' => $sref, ':ptype' => $ptype, ':amt' => $amtNorm, ':rdec' => $rawDec ?: null, ':pts' => $utcTs, ':ast' => null, ':aoid' => null, ':ohid' => null, ':ikey' => $idemKey, ':act' => 'DUPLICATE', ':id' => $row['id']]);
                 continue;
             }
 
-            // R1-R4 Attribution Query: check rollback intervals first, then ownership intervals, then R2 Paid-No-Owner
+            // R1-R4 Attribution Query: strictly match immutable half-open ownership intervals [assigned_at, released_at)
             $attrStatus = 'EXCEPTION_NO_TIMESTAMP';
             $attrOwnerId = null;
             $ohId = null;
-            $isRollback = 0;
-            $rbCaseId = null;
             if ($parsedTs['ok'] && $utcTs !== null) {
-                $lookupRb->execute([':cid' => $caseId, ':pts' => $utcTs, ':pts2' => $utcTs]);
-                $rbMatches = $lookupRb->fetchAll();
-                if (count($rbMatches) === 1) {
-                    $attrStatus = 'ATTRIBUTED_ROLLBACK';
-                    $attrOwnerId = (int)$rbMatches[0]['rollback_executive_id'];
-                    $isRollback = 1;
-                    $rbCaseId = (int)$rbMatches[0]['rollback_case_id'];
+                $lookupOh->execute([':cid' => $caseId, ':pts' => $utcTs, ':pts2' => $utcTs]);
+                $matches = $lookupOh->fetchAll();
+                if (count($matches) === 1) {
+                    $attrStatus = 'ATTRIBUTED';
+                    $attrOwnerId = (int)$matches[0]['owner_id'];
+                    $ohId = (int)$matches[0]['id'];
                     $attrRows++;
-                } elseif (count($rbMatches) > 1) {
+                } elseif (count($matches) > 1) {
                     $attrStatus = 'EXCEPTION_AMBIGUOUS';
-                    $isRollback = 1;
-                    $rbCaseId = (int)$rbMatches[0]['rollback_case_id'];
                     $excRows++;
+                } elseif ($rawDec === 'PAID') {
+                    $attrStatus = 'ALREADY_PAID_NO_OWNER';
+                    $attrRows++;
                 } else {
-                    $lookupOh->execute([':cid' => $caseId, ':pts' => $utcTs, ':pts2' => $utcTs]);
-                    $matches = $lookupOh->fetchAll();
-                    if (count($matches) === 1) {
-                        $attrStatus = 'ATTRIBUTED';
-                        $attrOwnerId = (int)$matches[0]['owner_id'];
-                        $ohId = (int)$matches[0]['id'];
-                        $attrRows++;
-                    } elseif (count($matches) > 1) {
-                        $attrStatus = 'EXCEPTION_AMBIGUOUS';
-                        $excRows++;
-                    } elseif ($rawDec === 'PAID') {
-                        $attrStatus = 'ALREADY_PAID_NO_OWNER';
-                        $attrRows++;
-                    } else {
-                        $attrStatus = 'EXCEPTION_NO_OWNER';
-                        $excRows++;
-                    }
+                    $attrStatus = 'EXCEPTION_NO_OWNER';
+                    $excRows++;
                 }
             } else {
                 $excRows++;
@@ -632,8 +598,6 @@ final class PaymentsController
                 ':ast' => $attrStatus,
                 ':aoid' => $attrOwnerId,
                 ':ohid' => $ohId,
-                ':isrb' => $isRollback,
-                ':rbcid' => $rbCaseId,
                 ':ikey' => $idemKey,
                 ':act' => 'IMPORT',
                 ':id' => $row['id'],
@@ -721,9 +685,9 @@ final class PaymentsController
                  (organization_id, client_id, case_id, agreement_id, upload_batch_id, transaction_code, source_reference,
                   payment_idempotency_key, amount, payment_type, raw_payment_date, raw_payment_time, raw_timestamp_string,
                   payment_ts, decision_status, decision_by, decision_at, decision_reason,
-                  attribution_status, attributed_owner_id, ownership_history_id, is_rollback_payment, rollback_case_id)
+                  attribution_status, attributed_owner_id, ownership_history_id)
                  VALUES (:org_id, :cid, :case_id, :aid, :bid, :tcode, :sref, :ikey, :amt, :ptype, :rdate, :rtime, :rstr,
-                         :pts, :dstat, :dby, :dat, :dreason, :ast, :aoid, :ohid, :isrb, :rbcid)"
+                         :pts, :dstat, :dby, :dat, :dreason, :ast, :aoid, :ohid)"
             );
             $insAttr = $pdo->prepare(
                 'INSERT INTO payment_attributions
@@ -771,15 +735,11 @@ final class PaymentsController
                     ':ast' => $r['attribution_status'],
                     ':aoid' => $r['attributed_owner_id'],
                     ':ohid' => $r['ownership_history_id'],
-                    ':isrb' => (int)($r['is_rollback_payment'] ?? 0),
-                    ':rbcid' => $r['rollback_case_id'],
                 ]);
                 $txId = (int)$pdo->lastInsertId();
                 $attrReason = null;
                 if ($r['attribution_status'] === 'ALREADY_PAID_NO_OWNER') {
                     $attrReason = 'Automatic R2 Already Paid - No Owner (no executive credit)';
-                } elseif (!empty($r['is_rollback_payment'])) {
-                    $attrReason = 'Attributed to rollback executive interval (R3)';
                 }
                 $insAttr->execute([
                     ':org_id' => $ctx['organization_id'],

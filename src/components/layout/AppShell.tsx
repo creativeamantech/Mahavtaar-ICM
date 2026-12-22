@@ -17,13 +17,13 @@ import {
   Menu,
   Monitor,
   Moon,
-  RotateCcw,
   Search,
   Shuffle,
   Sun,
   Upload,
   UploadCloud,
   User,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -60,7 +60,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     pending_transfers: 0,
     pending_payments: 0,
     unattributed_payments: 0,
-    active_rollbacks: 0,
+    reassigned_paid_cases: 0,
   });
 
   const refreshQueueCounts = useCallback(async () => {
@@ -143,10 +143,10 @@ export function AppShell({ children }: { children: ReactNode }) {
           badge: queueCounts.ready_to_assign,
         },
         {
-          to: '/rollback',
-          label: 'Rollback',
-          icon: <RotateCcw className="w-4 h-4 shrink-0" />,
-          badge: queueCounts.active_rollbacks,
+          to: '/reassign-paid-cases',
+          label: 'Reassign Paid Cases',
+          icon: <UserCheck className="w-4 h-4 shrink-0" />,
+          badge: queueCounts.reassigned_paid_cases,
         },
         { to: '/employees', label: 'Employees', icon: <Users className="w-4 h-4 shrink-0" /> },
         { to: '/imports', label: 'Master Imports', icon: <Upload className="w-4 h-4 shrink-0" /> },
@@ -192,12 +192,6 @@ export function AppShell({ children }: { children: ReactNode }) {
             badge: queueCounts.pending_releases,
           },
           {
-            to: '/rollback',
-            label: 'Rollback Cases',
-            icon: <RotateCcw className="w-4 h-4 shrink-0" />,
-            badge: queueCounts.active_rollbacks,
-          },
-          {
             to: '/clients',
             label: 'Authorized Clients',
             icon: <Building2 className="w-4 h-4 shrink-0" />,
@@ -224,7 +218,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     if (path.startsWith('/transfers')) return 'Transfers';
     if (path.startsWith('/payments')) return isManagement ? 'Payments & Collections' : 'Collection';
     if (path.startsWith('/reports')) return 'Collection Reports';
-    if (path.startsWith('/rollback')) return isManagement ? 'Rollback Management' : 'My Rollback Cases';
+    if (path.startsWith('/reassign-paid-cases')) return 'Reassign Paid Cases';
     if (path.startsWith('/imports')) return 'Master Imports';
     if (path.startsWith('/my-cases')) return 'My Cases';
     if (path.startsWith('/profile')) return 'Profile';

@@ -137,16 +137,16 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
           {
             id: 'nav-reports',
             group: 'Navigation',
-            label: '22 Collection Reports Hub',
-            meta: 'Portfolio, attribution, ageing & governance reports with CSV export',
+            label: '28 Collection Reports Hub',
+            meta: 'Portfolio, EMI resolution, attribution, reassignment & governance reports with CSV export',
             onSelect: () => navigate('/reports'),
           },
           {
-            id: 'nav-rollback',
+            id: 'nav-reassign-paid',
             group: 'Navigation',
-            label: 'Rollback Management',
-            meta: 'Assign settled cases for rollback without altering original credit',
-            onSelect: () => navigate('/rollback'),
+            label: 'Reassign Paid Cases',
+            meta: 'Reassign previously Paid cases for follow-up collection without altering credit',
+            onSelect: () => navigate('/reassign-paid-cases'),
           },
           {
             id: 'nav-imports',
@@ -214,13 +214,6 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             onSelect: () => navigate('/payments'),
           },
           {
-            id: 'nav-emp-rollback',
-            group: 'Navigation',
-            label: 'My Rollback Cases',
-            meta: 'Isolated post-settlement rollback tasks assigned to you',
-            onSelect: () => navigate('/rollback'),
-          },
-          {
             id: 'nav-clients',
             group: 'Navigation',
             label: 'Authorized Clients',
@@ -258,7 +251,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
           {
             id: 'act-open-reports',
             group: 'Quick Actions',
-            label: 'Open 22 Collection Reports & Export CSV',
+            label: 'Open 28 Collection Reports & Export CSV',
             meta: 'Run filtered portfolio, collection & audit reports',
             onSelect: () => navigate('/reports'),
           },
@@ -270,11 +263,11 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             onSelect: () => navigate('/payments'),
           },
           {
-            id: 'act-assign-rollback',
+            id: 'act-reassign-paid',
             group: 'Quick Actions',
-            label: 'Assign Settled Case for Rollback',
-            meta: 'Review ALREADY_PAID cases & assign rollback executives',
-            onSelect: () => navigate('/rollback?tab=eligible'),
+            label: 'Reassign Paid Cases for Follow-up',
+            meta: 'Select ALREADY_PAID / settled cases and assign target executive with preview',
+            onSelect: () => navigate('/reassign-paid-cases?tab=eligible'),
           },
           {
             id: 'act-import-master',

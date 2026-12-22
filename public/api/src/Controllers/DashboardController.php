@@ -4,7 +4,9 @@ declare(strict_types=1);
 namespace Mahavtaar\Controllers;
 
 use Mahavtaar\Middleware\AuthMiddleware;
+use Mahavtaar\Services\AllocationEngine;
 use Mahavtaar\Services\AuditService;
+use Mahavtaar\Services\EmiAnalyticsService;
 use Mahavtaar\Support\Http;
 use PDO;
 
@@ -129,8 +131,8 @@ final class DashboardController
               COALESCE(SUM(CASE WHEN c.case_status = 'READY_TO_ASSIGN' THEN c.principal_outstanding ELSE 0.00 END), 0.00) AS ready_to_assign_pos,
               SUM(CASE WHEN c.case_status = 'RELEASE_REQUESTED' THEN 1 ELSE 0 END) AS release_requested_cases,
               COALESCE(SUM(CASE WHEN c.case_status = 'RELEASE_REQUESTED' THEN c.principal_outstanding ELSE 0.00 END), 0.00) AS release_requested_pos,
-              SUM(CASE WHEN c.case_status IN ('ROLLBACK_ASSIGNED', 'ROLLBACK_CLOSED') THEN 1 ELSE 0 END) AS rollback_cases,
-              COALESCE(SUM(CASE WHEN c.case_status IN ('ROLLBACK_ASSIGNED', 'ROLLBACK_CLOSED') THEN c.principal_outstanding ELSE 0.00 END), 0.00) AS rollback_pos,
+              SUM(CASE WHEN EXISTS (SELECT 1 FROM paid_case_reassignments pcr WHERE pcr.case_id = c.id) THEN 1 ELSE 0 END) AS reassigned_paid_cases,
+              COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM paid_case_reassignments pcr WHERE pcr.case_id = c.id) THEN c.principal_outstanding ELSE 0.00 END), 0.00) AS reassigned_paid_pos,
               SUM(CASE WHEN c.case_status = 'RESTRICTED' THEN 1 ELSE 0 END) AS restricted_cases,
               SUM(CASE WHEN c.case_status = 'ALREADY_PAID' THEN 1 ELSE 0 END) AS settled_cases
             FROM cases c
@@ -140,7 +142,7 @@ final class DashboardController
         $kStmt->execute($params);
         $kRow = $kStmt->fetch();
 
-        // 2. Separate Payment Aggregations (DAC, ECS, SPECIAL strictly isolated; includes "of which rollback" totals)
+        // 2. Separate Payment Aggregations (DAC, ECS, SPECIAL strictly isolated)
         $payWhere = [$whereSql, "pt.decision_status = 'PAID'"];
         $payParams = array_merge($params, $payDateParams);
         foreach ($payDateClauses as $pc) {
@@ -152,9 +154,7 @@ final class DashboardController
             "SELECT
                pt.payment_type,
                COALESCE(SUM(pt.amount), 0.00) AS paid_total,
-               COUNT(*) AS paid_count,
-               COALESCE(SUM(CASE WHEN pt.is_rollback_payment = 1 THEN pt.amount ELSE 0.00 END), 0.00) AS rollback_total,
-               SUM(CASE WHEN pt.is_rollback_payment = 1 THEN 1 ELSE 0 END) AS rollback_count
+               COUNT(*) AS paid_count
              FROM payment_transactions pt
              INNER JOIN cases c ON c.id = pt.case_id
              WHERE {$payWhereSql}
@@ -166,10 +166,24 @@ final class DashboardController
             $payMap[$pr['payment_type']] = [
                 'total' => (string)$pr['paid_total'],
                 'count' => (int)$pr['paid_count'],
-                'rollback_total' => (string)$pr['rollback_total'],
-                'rollback_count' => (int)$pr['rollback_count'],
             ];
         }
+
+        $postReassignStmt = $pdo->prepare(
+            "SELECT
+               COALESCE(SUM(pt.amount), 0.00) AS post_dac_total,
+               COUNT(*) AS post_dac_count
+             FROM payment_transactions pt
+             INNER JOIN cases c ON c.id = pt.case_id
+             WHERE {$payWhereSql}
+               AND pt.payment_type = 'DAC'
+               AND (
+                 EXISTS (SELECT 1 FROM paid_case_reassignments pcr WHERE pcr.case_id = pt.case_id AND pcr.new_ownership_history_id = pt.ownership_history_id)
+                 OR (pt.payment_ts IS NOT NULL AND pt.payment_ts >= (SELECT MIN(pcr2.reassigned_at) FROM paid_case_reassignments pcr2 WHERE pcr2.case_id = pt.case_id))
+               )"
+        );
+        $postReassignStmt->execute($payParams);
+        $postReassignRow = $postReassignStmt->fetch() ?: ['post_dac_total' => '0.00', 'post_dac_count' => 0];
 
         $noOwnerStmt = $pdo->prepare(
             "SELECT COUNT(*) FROM payment_transactions pt INNER JOIN cases c ON c.id = pt.case_id
@@ -328,6 +342,9 @@ final class DashboardController
         // Live Reconciliation invariant check (Section 33.11)
         $reconciliation = self::computeReconciliation($pdo, $orgId, isset($query['client_id']) ? (int)$query['client_id'] : null);
 
+        // Banking EMI Resolution, Main vs Team Paid/Rollback KPIs, 1-5 EMI Shortfalls & Multi-Target City Priority DRR
+        $bankingBundle = EmiAnalyticsService::computeBundle($pdo, $orgId, $whereSql, $params, $payDateClauses, $payDateParams, $query);
+
         Http::success([
             'kpis' => [
                 'total_cases' => (int)($kRow['total_cases'] ?? 0),
@@ -353,22 +370,24 @@ final class DashboardController
                 'release_requests_count' => $openReleaseReqCount,
                 'release_requested_cases' => (int)($kRow['release_requested_cases'] ?? 0),
                 'release_requested_pos' => (string)($kRow['release_requested_pos'] ?? '0.00'),
-                'rollback_cases' => (int)($kRow['rollback_cases'] ?? 0),
-                'rollback_pos' => (string)($kRow['rollback_pos'] ?? '0.00'),
+                'reassigned_paid_cases' => (int)($kRow['reassigned_paid_cases'] ?? 0),
+                'reassigned_paid_pos' => (string)($kRow['reassigned_paid_pos'] ?? '0.00'),
+                'post_reassign_dac_collection' => (string)($postReassignRow['post_dac_total'] ?? '0.00'),
+                'post_reassign_dac_count' => (int)($postReassignRow['post_dac_count'] ?? 0),
                 'total_dac_collection' => $payMap['DAC']['total'] ?? '0.00',
                 'dac_paid_count' => $payMap['DAC']['count'] ?? 0,
-                'dac_rollback_collection' => $payMap['DAC']['rollback_total'] ?? '0.00',
-                'dac_rollback_count' => $payMap['DAC']['rollback_count'] ?? 0,
                 'total_ecs_collection' => $payMap['ECS']['total'] ?? '0.00',
                 'ecs_paid_count' => $payMap['ECS']['count'] ?? 0,
-                'ecs_rollback_collection' => $payMap['ECS']['rollback_total'] ?? '0.00',
-                'ecs_rollback_count' => $payMap['ECS']['rollback_count'] ?? 0,
                 'total_special_collection' => $payMap['SPECIAL']['total'] ?? '0.00',
                 'special_paid_count' => $payMap['SPECIAL']['count'] ?? 0,
-                'special_rollback_collection' => $payMap['SPECIAL']['rollback_total'] ?? '0.00',
-                'special_rollback_count' => $payMap['SPECIAL']['rollback_count'] ?? 0,
                 'already_paid_no_owner_count' => $alreadyPaidNoOwnerCount,
             ],
+            'banking_summary' => $bankingBundle['banking_summary'],
+            'active_targets' => $bankingBundle['active_targets'],
+            'city_performance' => $bankingBundle['city_performance'],
+            'team_performance' => $bankingBundle['team_performance'],
+            'bucket_performance' => $bankingBundle['bucket_performance'],
+            'shortfall_cases' => $bankingBundle['shortfall_cases'],
             'facets' => [
                 'buckets' => $buckets,
                 'cities' => $cities,
@@ -486,6 +505,14 @@ final class DashboardController
             foreach ($rows as &$r) {
                 $r['has_partial_payment'] = (bool)$r['has_partial_payment'];
                 $r['is_unclassified'] = (bool)$r['is_unclassified'];
+                $totColP = AllocationEngine::toPaise((string)$r['dac_collection'])
+                    + AllocationEngine::toPaise((string)$r['ecs_collection'])
+                    + AllocationEngine::toPaise((string)$r['special_collection']);
+                $r['total_collection'] = AllocationEngine::paiseToDecimal($totColP);
+                $r['total_emis'] = EmiAnalyticsService::dividePaiseToDecimalRatio(
+                    $totColP,
+                    AllocationEngine::toPaise((string)$r['emi_amount'])
+                );
             }
             unset($r);
             return array_slice(self::sortHierarchyRows($rows, $sortBy), 0, 100);
@@ -555,8 +582,7 @@ final class DashboardController
               {$groupExpr} AS dim_key,
               COALESCE(SUM(CASE WHEN pt.payment_type = 'DAC' THEN pt.amount ELSE 0.00 END), 0.00) AS dac_collection,
               COALESCE(SUM(CASE WHEN pt.payment_type = 'ECS' THEN pt.amount ELSE 0.00 END), 0.00) AS ecs_collection,
-              COALESCE(SUM(CASE WHEN pt.payment_type = 'SPECIAL' THEN pt.amount ELSE 0.00 END), 0.00) AS special_collection,
-              COALESCE(SUM(CASE WHEN pt.payment_type = 'DAC' AND pt.is_rollback_payment = 1 THEN pt.amount ELSE 0.00 END), 0.00) AS rollback_dac_collection
+              COALESCE(SUM(CASE WHEN pt.payment_type = 'SPECIAL' THEN pt.amount ELSE 0.00 END), 0.00) AS special_collection
             FROM payment_transactions pt
             INNER JOIN cases c ON c.id = pt.case_id
             {$joinSql}
@@ -584,7 +610,11 @@ final class DashboardController
             $row['dac_collection'] = $p ? (string)$p['dac_collection'] : '0.00';
             $row['ecs_collection'] = $p ? (string)$p['ecs_collection'] : '0.00';
             $row['special_collection'] = $p ? (string)$p['special_collection'] : '0.00';
-            $row['rollback_dac_collection'] = $p ? (string)$p['rollback_dac_collection'] : '0.00';
+            $row['total_collection'] = AllocationEngine::paiseToDecimal(
+                AllocationEngine::toPaise($row['dac_collection'])
+                + AllocationEngine::toPaise($row['ecs_collection'])
+                + AllocationEngine::toPaise($row['special_collection'])
+            );
         }
         unset($row);
 
@@ -608,8 +638,8 @@ final class DashboardController
                SUM(CASE WHEN case_status IN ('UNASSIGNED', 'READY_TO_ASSIGN') THEN 1 ELSE 0 END) AS unassigned_pool_cases,
                SUM(CASE WHEN case_status = 'RESTRICTED' THEN 1 ELSE 0 END) AS restricted_cases,
                SUM(CASE WHEN case_status = 'ALREADY_PAID' THEN 1 ELSE 0 END) AS settled_cases,
-               SUM(CASE WHEN case_status IN ('ROLLBACK_ASSIGNED', 'ROLLBACK_CLOSED') THEN 1 ELSE 0 END) AS rollback_cases,
-               SUM(CASE WHEN current_owner_id IS NOT NULL AND case_status NOT IN ('ACTIVE','RELEASE_REQUESTED') THEN 1 ELSE 0 END) AS owner_status_mismatches
+               SUM(CASE WHEN EXISTS (SELECT 1 FROM paid_case_reassignments pcr WHERE pcr.case_id = cases.id) THEN 1 ELSE 0 END) AS reassigned_paid_cases,
+               SUM(CASE WHEN current_owner_id IS NOT NULL AND case_status NOT IN ('ACTIVE','RELEASE_REQUESTED','ALREADY_PAID') THEN 1 ELSE 0 END) AS owner_status_mismatches
              FROM cases
              WHERE {$where}"
         );
@@ -617,13 +647,13 @@ final class DashboardController
         $r = $stmt->fetch();
 
         $total = (int)$r['total_cases'];
-        $sumBuckets = (int)$r['assigned_cases'] + (int)$r['unassigned_pool_cases'] + (int)$r['restricted_cases'] + (int)$r['settled_cases'] + (int)$r['rollback_cases'];
+        $sumBuckets = (int)$r['assigned_cases'] + (int)$r['unassigned_pool_cases'] + (int)$r['restricted_cases'] + (int)$r['settled_cases'];
         $discrepancies = [];
         if ($total !== $sumBuckets) {
             $discrepancies[] = "Portfolio total ({$total}) differs from status partition ({$sumBuckets}).";
         }
         if ((int)$r['owner_status_mismatches'] > 0) {
-            $discrepancies[] = "{$r['owner_status_mismatches']} case(s) have active owner outside ACTIVE/RELEASE_REQUESTED.";
+            $discrepancies[] = "{$r['owner_status_mismatches']} case(s) have active owner outside ACTIVE/RELEASE_REQUESTED/ALREADY_PAID.";
         }
 
         // Open ownership intervals check
@@ -647,7 +677,7 @@ final class DashboardController
             'unassigned_cases' => (int)$r['unassigned_pool_cases'],
             'restricted_cases' => (int)$r['restricted_cases'],
             'settled_cases' => (int)$r['settled_cases'],
-            'rollback_cases' => (int)$r['rollback_cases'],
+            'reassigned_paid_cases' => (int)$r['reassigned_paid_cases'],
             'discrepancies' => $discrepancies,
             'pos_unique_verified' => true,
             'dac_ecs_special_isolated' => true,
@@ -685,10 +715,10 @@ final class DashboardController
         $pdo->prepare(
             'INSERT INTO dashboard_reconciliation_logs
              (organization_id, client_id, executed_by, portfolio_total_cases, portfolio_total_pos,
-              assigned_cases, unassigned_cases, ready_to_assign_cases, restricted_cases, settled_cases, rollback_cases,
+              assigned_cases, unassigned_cases, ready_to_assign_cases, restricted_cases, settled_cases, reassigned_paid_cases,
               dac_paid_total, ecs_paid_total, special_paid_total, is_reconciled, discrepancies_json, request_id)
              VALUES
-             (:org_id, :cid, :uid, :tc, :tp, :ac, :uc, 0, :rc, :sc, :rbc, :dac, :ecs, :spl, :ok, :disc, :rid)'
+             (:org_id, :cid, :uid, :tc, :tp, :ac, :uc, 0, :rc, :sc, :rpc, :dac, :ecs, :spl, :ok, :disc, :rid)'
         )->execute([
             ':org_id' => $ctx['organization_id'],
             ':cid' => $clientId,
@@ -699,7 +729,7 @@ final class DashboardController
             ':uc' => $rec['unassigned_cases'],
             ':rc' => $rec['restricted_cases'],
             ':sc' => $rec['settled_cases'],
-            ':rbc' => $rec['rollback_cases'],
+            ':rpc' => $rec['reassigned_paid_cases'],
             ':dac' => $pTotals['dac_paid'],
             ':ecs' => $pTotals['ecs_paid'],
             ':spl' => $pTotals['special_paid'],
@@ -745,16 +775,10 @@ final class DashboardController
             "SELECT
                COALESCE(SUM(CASE WHEN payment_type = 'DAC' AND decision_status = 'PAID' THEN amount ELSE 0.00 END), 0.00) AS dac_paid,
                SUM(CASE WHEN payment_type = 'DAC' AND decision_status = 'PAID' THEN 1 ELSE 0 END) AS dac_count,
-               COALESCE(SUM(CASE WHEN payment_type = 'DAC' AND decision_status = 'PAID' AND is_rollback_payment = 1 THEN amount ELSE 0.00 END), 0.00) AS dac_rb_paid,
-               SUM(CASE WHEN payment_type = 'DAC' AND decision_status = 'PAID' AND is_rollback_payment = 1 THEN 1 ELSE 0 END) AS dac_rb_count,
                COALESCE(SUM(CASE WHEN payment_type = 'ECS' AND decision_status = 'PAID' THEN amount ELSE 0.00 END), 0.00) AS ecs_paid,
                SUM(CASE WHEN payment_type = 'ECS' AND decision_status = 'PAID' THEN 1 ELSE 0 END) AS ecs_count,
-               COALESCE(SUM(CASE WHEN payment_type = 'ECS' AND decision_status = 'PAID' AND is_rollback_payment = 1 THEN amount ELSE 0.00 END), 0.00) AS ecs_rb_paid,
-               SUM(CASE WHEN payment_type = 'ECS' AND decision_status = 'PAID' AND is_rollback_payment = 1 THEN 1 ELSE 0 END) AS ecs_rb_count,
                COALESCE(SUM(CASE WHEN payment_type = 'SPECIAL' AND decision_status = 'PAID' THEN amount ELSE 0.00 END), 0.00) AS special_paid,
                SUM(CASE WHEN payment_type = 'SPECIAL' AND decision_status = 'PAID' THEN 1 ELSE 0 END) AS special_count,
-               COALESCE(SUM(CASE WHEN payment_type = 'SPECIAL' AND decision_status = 'PAID' AND is_rollback_payment = 1 THEN amount ELSE 0.00 END), 0.00) AS special_rb_paid,
-               SUM(CASE WHEN payment_type = 'SPECIAL' AND decision_status = 'PAID' AND is_rollback_payment = 1 THEN 1 ELSE 0 END) AS special_rb_count,
                SUM(CASE WHEN decision_status IN ('UNPAID','PENDING_REVIEW','REVERSED') THEN 1 ELSE 0 END) AS unpaid_cnt,
                COALESCE(SUM(CASE WHEN decision_status IN ('UNPAID','PENDING_REVIEW','REVERSED') THEN amount ELSE 0.00 END), 0.00) AS unpaid_tot
              FROM payment_transactions
@@ -765,7 +789,7 @@ final class DashboardController
 
         $upStmt = $pdo->prepare(
             "SELECT pt.id, pt.transaction_code, pt.agreement_id, c.customer_name, pt.payment_type, pt.amount,
-                    pt.decision_status, pt.decision_reason, pt.raw_timestamp_string, pt.is_rollback_payment
+                    pt.decision_status, pt.decision_reason, pt.raw_timestamp_string
              FROM payment_transactions pt
              INNER JOIN cases c ON c.id = pt.case_id
              WHERE pt.organization_id = :org_id AND pt.attributed_owner_id = :uid
@@ -786,10 +810,18 @@ final class DashboardController
         );
         $trStmt->execute([':org_id' => $orgId, ':uid' => $userId]);
 
-        $rbStmt = $pdo->prepare(
-            "SELECT COUNT(*) FROM rollback_cases WHERE organization_id = :org_id AND current_rollback_executive_id = :uid AND rollback_status <> 'ROLLBACK_CLOSED'"
+        $reasStmt = $pdo->prepare(
+            "SELECT COUNT(DISTINCT c.id) AS cnt, COALESCE(SUM(DISTINCT_POS.principal_outstanding), 0.00) AS pos
+             FROM (
+               SELECT DISTINCT c.id, c.principal_outstanding
+               FROM paid_case_reassignments pcr
+               INNER JOIN cases c ON c.id = pcr.case_id
+               WHERE pcr.organization_id = :org_id AND c.current_owner_id = :uid
+             ) AS DISTINCT_POS
+             INNER JOIN cases c ON c.id = DISTINCT_POS.id"
         );
-        $rbStmt->execute([':org_id' => $orgId, ':uid' => $userId]);
+        $reasStmt->execute([':org_id' => $orgId, ':uid' => $userId]);
+        $reasRow = $reasStmt->fetch() ?: ['cnt' => 0, 'pos' => '0.00'];
 
         $bStmt = $pdo->prepare(
             "SELECT bucket, COUNT(*) AS case_count, COALESCE(SUM(principal_outstanding), 0.00) AS total_pos
@@ -809,28 +841,44 @@ final class DashboardController
         );
         $cityStmt->execute([':org_id' => $orgId, ':uid' => $userId]);
 
+        $teamEmi = EmiAnalyticsService::computeEmployeeMetrics($pdo, $orgId, $userId, $ctx['authorized_client_ids']);
+
+        $dacColl = (string)($pRow['dac_paid'] ?? '0.00');
+        $ecsColl = (string)($pRow['ecs_paid'] ?? '0.00');
+        $splColl = (string)($pRow['special_paid'] ?? '0.00');
+        $totColl = AllocationEngine::paiseToDecimal(
+            AllocationEngine::toPaise($dacColl)
+            + AllocationEngine::toPaise($ecsColl)
+            + AllocationEngine::toPaise($splColl)
+        );
+
         Http::success([
             'active_cases' => (int)($cRow['active_cases'] ?? 0),
             'active_pos' => (string)($cRow['active_pos'] ?? '0.00'),
             'zero_feedback_cases' => (int)($cRow['zero_feedback_cases'] ?? 0),
-            'dac_collection' => (string)($pRow['dac_paid'] ?? '0.00'),
+            'reassigned_paid_cases' => (int)($reasRow['cnt'] ?? 0),
+            'reassigned_paid_pos' => (string)($reasRow['pos'] ?? '0.00'),
+            'dac_collection' => $dacColl,
             'dac_count' => (int)($pRow['dac_count'] ?? 0),
-            'dac_rollback_collection' => (string)($pRow['dac_rb_paid'] ?? '0.00'),
-            'dac_rollback_count' => (int)($pRow['dac_rb_count'] ?? 0),
-            'ecs_collection' => (string)($pRow['ecs_paid'] ?? '0.00'),
+            'ecs_collection' => $ecsColl,
             'ecs_count' => (int)($pRow['ecs_count'] ?? 0),
-            'ecs_rollback_collection' => (string)($pRow['ecs_rb_paid'] ?? '0.00'),
-            'ecs_rollback_count' => (int)($pRow['ecs_rb_count'] ?? 0),
-            'special_collection' => (string)($pRow['special_paid'] ?? '0.00'),
+            'special_collection' => $splColl,
             'special_count' => (int)($pRow['special_count'] ?? 0),
-            'special_rollback_collection' => (string)($pRow['special_rb_paid'] ?? '0.00'),
-            'special_rollback_count' => (int)($pRow['special_rb_count'] ?? 0),
+            'total_collection' => $totColl,
+            'total_emis_sum' => $teamEmi['total_emis_sum'],
+            'team_paid_cases' => $teamEmi['team_paid_cases'],
+            'team_paid_pos' => $teamEmi['team_paid_pos'],
+            'team_paid_pct' => $teamEmi['team_paid_pct'],
+            'team_rollback_cases' => $teamEmi['team_rollback_cases'],
+            'team_rollback_pos' => $teamEmi['team_rollback_pos'],
+            'team_rollback_pct' => $teamEmi['team_rollback_pct'],
+            'full_emis_total' => $teamEmi['full_emis_total'],
+            'shortfall_total' => $teamEmi['shortfall_total'],
             'unpaid_payments_count' => (int)($pRow['unpaid_cnt'] ?? 0),
             'unpaid_payments_total' => (string)($pRow['unpaid_tot'] ?? '0.00'),
             'unpaid_records' => $unpaidRecords,
             'pending_release_requests' => (int)$relStmt->fetchColumn(),
             'incoming_transfer_requests' => (int)$trStmt->fetchColumn(),
-            'rollback_cases' => (int)$rbStmt->fetchColumn(),
             'bucket_breakdown' => $bStmt->fetchAll(),
             'city_breakdown' => $cityStmt->fetchAll(),
         ]);

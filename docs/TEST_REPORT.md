@@ -18,20 +18,25 @@
 | **2. Payments** | `PAY-04` | Partial payment preserves `ACTIVE` + `PARTIAL_PAID` (never auto-settles case; counted in `partial_payment_cases`) | **PASS** |
 | **2. Payments** | `PAY-05` | `C2` optional `Decision` column sets `PAID`/`UNPAID`/`PENDING_REVIEW` & rejects invalid values (`INVALID_DECISION`) | **PASS** |
 | **2. Payments** | `PAY-06` | `R2` no-owner `PAID` payment marks `ALREADY_PAID_NO_OWNER` and auto-settles case with zero executive credit | **PASS** |
-| **2. Payments** | `PAY-07` | `R3–R5` rollback payment credits rollback executive interval (`ATTRIBUTED_ROLLBACK`), updates DAC rollback total & records status history | **PASS** |
+| **2. Payments** | `PAY-07` | Post-reassignment DAC payment attributes via new `REASSIGN_PAID_CASE` interval while preserving prior owner's historical DAC credit & settlement status | **PASS** |
 | **3. Allocation** | `ALL-01` | All 12 algorithmic methods (`EQUAL`, `ROUND_ROBIN`, `ABC_RATIO`, `LOWER_MIDDLE_UPPER`, `POS_BALANCED`, `WEIGHTED`, `RANDOM_SHUFFLE`, `BUCKET_WISE`, `CITY_WISE`, `CAPACITY_BASED`, `CUSTOM`, `HYBRID`) preview (`201`) with valid `preview_token` & exact case accounting | **PASS** |
 | **3. Allocation** | `ALL-02` | Tampered `preview_token` rejected (`409`); valid commit (`200`) writes exact preview-to-commit ownership | **PASS** |
 | **3. Allocation** | `ALL-03` | `RANDOM_SHUFFLE` with identical `seed_hex` produces byte-identical assignment order | **PASS** |
-| **4. Releases & Rollback** | `REL-01` | Employee release request (`201`) -> Employee self-approval blocked (`403`) -> Management approve (`200`) -> `READY_TO_ASSIGN` & `current_owner_id = null` | **PASS** |
-| **4. Releases & Rollback** | `ROL-01` | Rollback lifecycle (`assign` -> `update-status` -> `close`) completes while leaving `case_ownership_history` untouched | **PASS** |
-| **5. Security & RBAC** | `SEC-01` | Employee blocked (`403`) from another employee's case and all restricted Management endpoints (`/users`, `/audit`, `/dashboard/management`, `/dashboard/reconcile`, `/intelligence`, `/reports/catalog`, `/allocations/preview`, `/rollback/assign`) | **PASS** |
+| **4. Releases** | `REL-01` | Employee release request (`201`) -> Employee self-approval blocked (`403`) -> Management approve (`200`) -> `READY_TO_ASSIGN` & `current_owner_id = null` | **PASS** |
+| **4. Reassign Paid Cases** | `REAS-01` | Management preview (`200`) & commit (`201`) closes open interval, opens `REASSIGN_PAID_CASE`, preserves historical DAC credit & settlement status, writes 10-field history + CSV export | **PASS** |
+| **4. Reassign Paid Cases** | `REAS-02` | Explicit Management settled-case reopening requires reason (`422` without) -> unlocks case (`UNSETTLED`, `is_locked = false`) & records `SETTLED_CASE_REOPENED` | **PASS** |
+| **5. Security & RBAC** | `SEC-01` | Employee blocked (`403`) from another employee's case and all restricted Management endpoints (`/users`, `/audit`, `/dashboard/management`, `/dashboard/reconcile`, `/intelligence`, `/reports/catalog`, `/allocations/preview`, `/reassign-paid-cases/*`, `/cases/1/reopen-settled`, `/targets`, `/clients/1/bucket-rules`) | **PASS** |
 | **5. Security & RBAC** | `SEC-02` | Unauthenticated requests fail closed (`401`) | **PASS** |
 | **6. Reporting & Reconciliation** | `REP-01` | Management Dashboard POS equals unique Case Register POS; `is_reconciled`, `pos_unique_verified`, `dac_ecs_special_isolated` all `true`; executive selector hidden unless `ASSIGNED`; `/dashboard/reconcile` passes (`200`) | **PASS** |
-| **6. Reporting & Reconciliation** | `REP-02` | All 22 Collection Reports return `200`; CSV export contains separated `DAC Paid`, `ECS Paid`, and `SPECIAL Paid` columns | **PASS** |
+| **6. Reporting & Reconciliation** | `REP-02` | All 28 Collection Reports (incl. Reassign Paid Cases, City EMI Performance, EMI Shortfall & Target DRR reports) return `200`, legacy `rollback_city_bucket` returns `404`, CSV export contains separated `DAC Paid`, `ECS Paid`, and `SPECIAL Paid` columns | **PASS** |
 | **6. Reporting & Reconciliation** | `REP-03` | `C3 + M2` mutually exclusive case totals (`Paid + Unpaid + Unclassified === Total`) & `M1` category sort modes | **PASS** |
-| **6. Reporting & Reconciliation** | `REP-04` | `N2` Employee dashboard breakdowns (unpaid records, city, bucket, rollback DAC) & `/notifications` endpoint | **PASS** |
+| **6. Reporting & Reconciliation** | `REP-04` | `N2` Employee dashboard breakdowns (unpaid records, city, bucket, `reassigned_paid_cases`/`pos`, Team EMI/Rollback KPIs) & `/notifications` endpoint (legacy `dac_rollback_collection` removed) | **PASS** |
+| **7. EMI & Multi-Target DRR** | `EMI-01` | `Approx Foreclosure = POS + BCC + Penal` & Master Import auto-calculation when omitted (`B0` normalization) | **PASS** |
+| **7. EMI & Multi-Target DRR** | `EMI-02` | POS-capped `full_emis_paid`, Main Paid vs Team Paid POS-clear distinction, 1–5 EMI shortfall math & Rollback excluding Settlement | **PASS** |
+| **7. EMI & Multi-Target DRR** | `EMI-03` | City Priority Matrix sorted strictly DESC by unique loan count & Client Bucket Rules `GET/PUT` with audit trail | **PASS** |
+| **7. EMI & Multi-Target DRR** | `EMI-04` | Multi-Target CRUD (`POST/PATCH/DELETE /targets`) & City-level Needed POS / DRR computation | **PASS** |
 
-**Overall Automated Summary:** **21 passed, 0 failed out of 21 assertions.**
+**Overall Automated Summary:** **26 passed, 0 failed out of 26 assertions.**
 
 ---
 
@@ -52,5 +57,5 @@
 ## 3. Environment Note (Hostinger PHP 8.2 / MySQL)
 
 This AI Studio sandbox executes Node.js + Vite/Express (`server.ts`) and does not include a live PHP 8.2 runtime or MySQL daemon. Therefore:
-- All **21 live integration tests** executed against the TypeScript/Express API mirror that shares exact schemas, decimal-paise financial logic, ownership rules, and response envelopes with `public/api/src/`.
-- The **PHP 8.2 backend (`public/api/`)** and **MySQL migrations (`database/migrations/001..008`)** were verified via thorough code inspection and schema alignment (the sandbox container has no PHP CLI or MySQL daemon installed); run `php public_html/api/install.php` and `php public_html/api/cron.php` once deployed to Hostinger to confirm PHP PDO & MySQL trigger execution on target hosting.
+- All **26 live integration tests** executed against the TypeScript/Express API mirror that shares exact schemas, decimal-paise financial logic, ownership rules, and response envelopes with `public/api/src/`.
+- The **PHP 8.2 backend (`public/api/`)** and **MySQL migrations (`database/migrations/001..010`)** were verified via thorough code inspection and schema alignment (the sandbox container has no PHP CLI or MySQL daemon installed); run `php public_html/api/install.php` and `php public_html/api/cron.php` once deployed to Hostinger to confirm PHP PDO & MySQL trigger execution on target hosting.

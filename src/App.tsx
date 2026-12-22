@@ -17,8 +17,8 @@ import { ManagementOverviewPage } from './pages/ManagementOverviewPage';
 import { MyCasesPage } from './pages/MyCasesPage';
 import { PaymentsPage } from './pages/PaymentsPage';
 import { ReleasesPage } from './pages/ReleasesPage';
+import { ReassignPaidCasesPage } from './pages/ReassignPaidCasesPage';
 import { ReportsPage } from './pages/ReportsPage';
-import { RollbackPage } from './pages/RollbackPage';
 import { TransfersPage } from './pages/TransfersPage';
 
 function AppRoutes() {
@@ -62,7 +62,10 @@ function AppRoutes() {
         <Route path="/transfers" element={<TransfersPage />} />
         <Route path="/payments" element={<PaymentsPage />} />
         <Route path="/reports" element={<ReportsPage />} />
-        <Route path="/rollback" element={<RollbackPage />} />
+        <Route
+          path="/reassign-paid-cases"
+          element={isManagement ? <ReassignPaidCasesPage /> : <Navigate to="/employee" replace />}
+        />
         <Route path="/imports" element={<ImportsPage />} />
         <Route path="/clients" element={<ClientsPage />} />
         <Route path="/employees" element={<EmployeesPage />} />

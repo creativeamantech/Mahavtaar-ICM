@@ -14,11 +14,11 @@ import {
   IndianRupee,
   Layers,
   RefreshCw,
-  RotateCcw,
   ShieldCheck,
   Sparkles,
   Table2,
   UploadCloud,
+  UserCheck,
   Users,
   Wallet,
   X,
@@ -28,6 +28,9 @@ import { Drawer } from '../components/ui/Drawer';
 import { KpiCard } from '../components/ui/KpiCard';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { useToast } from '../components/ui/Toast';
+import { BankingPerformanceSection } from '../components/banking/BankingPerformanceSection';
+import { ClientBucketRulesDrawer } from '../components/banking/ClientBucketRulesDrawer';
+import { MonthlyTargetsDrawer } from '../components/banking/MonthlyTargetsDrawer';
 import { useAuth } from '../context/AuthContext';
 import { ApiRequestError, apiRequest, generateIdempotencyKey } from '../lib/api';
 import { formatCount, formatINR, formatINRCompact, formatISTDateTime } from '../lib/format';
@@ -42,6 +45,17 @@ import type {
 } from '../types/domain';
 
 type DrillLevel = 'AUTO' | 'ASSIGNMENT' | 'BUCKET' | 'CITY' | 'EXECUTIVE' | 'PAYMENT_STATE' | 'AGREEMENTS';
+
+function getCurrentIstMonth(): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+  }).formatToParts(new Date());
+  const year = parts.find((p) => p.type === 'year')?.value ?? '2026';
+  const month = parts.find((p) => p.type === 'month')?.value ?? '01';
+  return `${year}-${month}`;
+}
 
 function toPaise(val: string): bigint {
   const clean = (val || '0').trim();
@@ -78,6 +92,7 @@ export function ManagementOverviewPage() {
   const dateTo = searchParams.get('date_to') ?? '';
   const drillLevel = (searchParams.get('drill_level') ?? 'AUTO').toUpperCase() as DrillLevel;
   const sortBy = (searchParams.get('sort_by') ?? 'pos_desc') as DashboardSortBy;
+  const targetMonth = searchParams.get('target_month') ?? getCurrentIstMonth();
 
   const [dashboard, setDashboard] = useState<ManagementDashboardResponse | null>(null);
   const [insights, setInsights] = useState<IntelligenceInsight[]>([]);
@@ -85,6 +100,10 @@ export function ManagementOverviewPage() {
   const [loading, setLoading] = useState(true);
   const [insightsLoading, setInsightsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Banking Rules & Monthly Targets Drawers
+  const [targetsDrawerOpen, setTargetsDrawerOpen] = useState(false);
+  const [bucketRulesDrawerOpen, setBucketRulesDrawerOpen] = useState(false);
 
   // Reconciliation check
   const [reconciling, setReconciling] = useState(false);
@@ -180,6 +199,7 @@ export function ManagementOverviewPage() {
       if (dateTo) q.set('date_to', dateTo);
       if (drillLevel !== 'AUTO') q.set('drill_level', drillLevel);
       if (sortBy) q.set('sort_by', sortBy);
+      if (targetMonth) q.set('target_month', targetMonth);
 
       const res = await apiRequest<ManagementDashboardResponse>(
         `/dashboard/management${q.toString() ? `?${q.toString()}` : ''}`
@@ -201,6 +221,7 @@ export function ManagementOverviewPage() {
     dateTo,
     drillLevel,
     sortBy,
+    targetMonth,
   ]);
 
   const loadInsightsAndClients = useCallback(async () => {
@@ -418,7 +439,7 @@ export function ManagementOverviewPage() {
                 className="focus-ring cursor-pointer rounded-[6px]"
                 title="View portfolio and financial reconciliation checks"
               >
-                <StatusBadge status={activeReconciliation.is_reconciled ? 'ACTIVE' : 'ESCALATED'} />
+                <StatusBadge status={activeReconciliation.is_reconciled ? 'ACTIVE' : 'RESTRICTED'} />
               </button>
             )}
           </div>
@@ -459,7 +480,7 @@ export function ManagementOverviewPage() {
             onClick={() => navigate('/reports')}
             iconLeft={<FileBarChart2 className="w-3.5 h-3.5" />}
           >
-            22 Collection Reports
+            28 Collection Reports
           </Button>
         </div>
       </div>
@@ -619,12 +640,13 @@ export function ManagementOverviewPage() {
             onClick={() => navigate('/releases')}
           />
           <KpiCard
-            label="Rollback Cases"
-            value={formatCount(kpis?.rollback_cases ?? 0)}
-            secondaryValue={kpis ? formatINRCompact(kpis.rollback_pos) : '₹0'}
-            icon={<RotateCcw className="w-4 h-4" />}
+            label="Reassigned Paid Cases"
+            value={formatCount(kpis?.reassigned_paid_cases ?? 0)}
+            secondaryValue={kpis ? formatINRCompact(kpis.reassigned_paid_pos) : '₹0'}
+            definitionTooltip="Previously Paid cases reassigned to an executive for additional collection without altering historical credit."
+            icon={<UserCheck className="w-4 h-4" />}
             loading={loading}
-            onClick={() => navigate('/rollback')}
+            onClick={() => navigate('/reassign-paid-cases')}
           />
           <KpiCard
             label="Total DAC Collection"
@@ -632,7 +654,7 @@ export function ManagementOverviewPage() {
             exactValueTooltip={formatINR(kpis?.total_dac_collection ?? '0.00')}
             secondaryValue={
               kpis
-                ? `${formatCount(kpis.dac_paid_count)} Paid · of which rollback: ${formatINRCompact(kpis.dac_rollback_collection)} (${formatCount(kpis.dac_rollback_count)})`
+                ? `${formatCount(kpis.dac_paid_count)} Paid · post-reassign: ${formatINRCompact(kpis.post_reassign_dac_collection)} (${formatCount(kpis.post_reassign_dac_count)})`
                 : '0 Paid'
             }
             definitionTooltip="Verified Paid DAC collections. Never combined with ECS or SPECIAL."
@@ -645,11 +667,7 @@ export function ManagementOverviewPage() {
             label="Total ECS"
             value={formatINRCompact(kpis?.total_ecs_collection ?? '0.00')}
             exactValueTooltip={formatINR(kpis?.total_ecs_collection ?? '0.00')}
-            secondaryValue={
-              kpis
-                ? `${formatCount(kpis.ecs_paid_count)} Paid · of which rollback: ${formatINRCompact(kpis.ecs_rollback_collection)} (${formatCount(kpis.ecs_rollback_count)})`
-                : '0 Paid'
-            }
+            secondaryValue={kpis ? `${formatCount(kpis.ecs_paid_count)} Paid` : '0 Paid'}
             definitionTooltip="Verified Paid ECS collections tracked separately from DAC."
             accentColorVar="var(--pay-ecs)"
             icon={<IndianRupee className="w-4 h-4" />}
@@ -660,11 +678,7 @@ export function ManagementOverviewPage() {
             label="Total Special"
             value={formatINRCompact(kpis?.total_special_collection ?? '0.00')}
             exactValueTooltip={formatINR(kpis?.total_special_collection ?? '0.00')}
-            secondaryValue={
-              kpis
-                ? `${formatCount(kpis.special_paid_count)} Paid · of which rollback: ${formatINRCompact(kpis.special_rollback_collection)} (${formatCount(kpis.special_rollback_count)})`
-                : '0 Paid'
-            }
+            secondaryValue={kpis ? `${formatCount(kpis.special_paid_count)} Paid` : '0 Paid'}
             definitionTooltip="Verified Paid SPECIAL collections tracked separately from DAC and ECS."
             accentColorVar="var(--pay-special)"
             icon={<Sparkles className="w-4 h-4" />}
@@ -860,6 +874,27 @@ export function ManagementOverviewPage() {
         )}
       </section>
 
+      {/* Banking EMI Resolution, Main vs Team Performance, City Priority Matrix & Multi-Target DRR */}
+      <BankingPerformanceSection
+        loading={loading}
+        summary={dashboard?.banking_summary}
+        activeTargets={dashboard?.active_targets}
+        cityPerformance={dashboard?.city_performance}
+        teamPerformance={dashboard?.team_performance}
+        bucketPerformance={dashboard?.bucket_performance}
+        shortfallCases={dashboard?.shortfall_cases}
+        targetMonth={targetMonth}
+        onTargetMonthChange={(m) => updateFilterParams({ target_month: m || null })}
+        onOpenTargets={() => setTargetsDrawerOpen(true)}
+        onOpenBucketRules={() => setBucketRulesDrawerOpen(true)}
+        onSelectCity={(selectedCity) =>
+          updateFilterParams({ city: city === selectedCity ? null : selectedCity })
+        }
+        onSelectBucket={(selectedBucket) =>
+          updateFilterParams({ bucket: bucket === selectedBucket ? null : selectedBucket })
+        }
+      />
+
       {/* Main Analytics Grid: Left (Hierarchy + 4 Charts) | Right (Section 17 Intelligence Feed) */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* Left 8 columns: Drill-Down Hierarchy Tree-Table + Charts */}
@@ -970,6 +1005,7 @@ export function ManagementOverviewPage() {
                       <th className="py-2.5 px-3 text-right" style={{ color: 'var(--pay-special)' }}>
                         Special
                       </th>
+                      <th className="py-2.5 px-3 text-right">Total Paid</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border-default)]">
@@ -1024,6 +1060,12 @@ export function ManagementOverviewPage() {
                         >
                           {formatINR(ag.special_collection)}
                         </td>
+                        <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
+                          <div className="font-semibold text-[var(--text-primary)]">{formatINR(ag.total_collection)}</div>
+                          {ag.total_emis && (
+                            <div className="text-[10px] text-[var(--text-muted)]">{ag.total_emis} EMI</div>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -1047,6 +1089,7 @@ export function ManagementOverviewPage() {
                       <th className="py-2.5 px-3 text-right" style={{ color: 'var(--pay-special)' }}>
                         Special
                       </th>
+                      <th className="py-2.5 px-3 text-right">Total Paid</th>
                       <th className="py-2.5 px-3 text-right">Drill</th>
                     </tr>
                   </thead>
@@ -1154,11 +1197,6 @@ export function ManagementOverviewPage() {
                             style={{ color: 'var(--pay-dac)' }}
                           >
                             <div>{formatINRCompact(row.dac_collection)}</div>
-                            {toPaise(row.rollback_dac_collection) > 0n && (
-                              <div className="text-[10px] text-[var(--status-rollback-fg)]">
-                                rb: {formatINRCompact(row.rollback_dac_collection)}
-                              </div>
-                            )}
                           </td>
                           <td
                             className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap"
@@ -1171,6 +1209,9 @@ export function ManagementOverviewPage() {
                             style={{ color: 'var(--pay-special)' }}
                           >
                             {formatINRCompact(row.special_collection)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums font-semibold whitespace-nowrap text-[var(--text-primary)]">
+                            {formatINRCompact(row.total_collection)}
                           </td>
                           <td className="py-2.5 px-3 text-right whitespace-nowrap">
                             <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--brand-primary)]">
@@ -1816,7 +1857,7 @@ export function ManagementOverviewPage() {
                   Audited in real time over unique cases and payment transactions.
                 </div>
               </div>
-              <StatusBadge status={reconcileResult.is_reconciled ? 'ACTIVE' : 'ESCALATED'} />
+              <StatusBadge status={reconcileResult.is_reconciled ? 'ACTIVE' : 'RESTRICTED'} />
             </div>
 
             <div className="grid grid-cols-2 gap-3 text-[13px]">
@@ -1860,8 +1901,8 @@ export function ManagementOverviewPage() {
                 <span className="tabular-nums">{formatCount(reconcileResult.settled_cases)}</span>
               </div>
               <div className="px-3.5 py-2.5 flex justify-between">
-                <span className="text-[var(--text-muted)]">Rollback Workflow Cases</span>
-                <span className="tabular-nums">{formatCount(reconcileResult.rollback_cases)}</span>
+                <span className="text-[var(--text-muted)]">Reassigned Paid Cases</span>
+                <span className="tabular-nums">{formatCount(reconcileResult.reassigned_paid_cases)}</span>
               </div>
               <div className="px-3.5 py-2.5 flex justify-between">
                 <span className="text-[var(--text-muted)]">Restricted Cases</span>
@@ -1887,6 +1928,23 @@ export function ManagementOverviewPage() {
           </div>
         ) : null}
       </Drawer>
+
+      <MonthlyTargetsDrawer
+        open={targetsDrawerOpen}
+        onClose={() => setTargetsDrawerOpen(false)}
+        clients={clients}
+        buckets={dashboard?.facets.buckets ?? []}
+        selectedMonth={targetMonth}
+        onChanged={loadDashboard}
+      />
+
+      <ClientBucketRulesDrawer
+        open={bucketRulesDrawerOpen}
+        onClose={() => setBucketRulesDrawerOpen(false)}
+        clientId={effectiveClientId ? Number(effectiveClientId) : clients[0]?.id ?? null}
+        clients={clients}
+        onSaved={loadDashboard}
+      />
     </div>
   );
 }

@@ -4,7 +4,9 @@ declare(strict_types=1);
 namespace Mahavtaar\Controllers;
 
 use Mahavtaar\Middleware\AuthMiddleware;
+use Mahavtaar\Services\AllocationEngine;
 use Mahavtaar\Services\AuditService;
+use Mahavtaar\Services\EmiAnalyticsService;
 use Mahavtaar\Support\Http;
 use PDO;
 
@@ -49,9 +51,10 @@ final class ImportsController
         $out = fopen('php://output', 'wb');
         fputcsv($out, [
             'agreement_id', 'customer_name', 'mobile_number', 'city', 'bucket',
-            'emi_amount', 'principal_outstanding', 'approximate_foreclosure_amount',
+            'emi_amount', 'principal_outstanding', 'bcc_pending', 'penal_pending', 'approximate_foreclosure_amount',
         ]);
-        fputcsv($out, ['187329802', 'Ravi Kumar', '9826011001', 'Indore', 'B2', '12500.00', '348500.00', '362440.00']);
+        fputcsv($out, ['187329802', 'Ravi Kumar', '9826011001', 'Indore', 'B2', '12500.00', '348500.00', '6400.00', '7540.00', '362440.00']);
+        fputcsv($out, ['199001122', 'Ananya Verma', '9826099112', 'Bhopal', 'B1', '9200.00', '215000.00', '4500.00', '5000.00', '']);
         fclose($out);
         exit;
     }
@@ -188,9 +191,12 @@ final class ImportsController
             $name = $get('customer_name');
             $mobile = preg_replace('/\D+/', '', $get('mobile_number')) ?? '';
             $city = $get('city');
-            $bucket = $get('bucket');
+            $bucketRaw = $get('bucket');
+            $bucket = $bucketRaw !== '' ? EmiAnalyticsService::normalizeBucketCode($bucketRaw) : '';
             $emi = str_replace(',', '', $get('emi_amount'));
             $pos = str_replace(',', '', $get('principal_outstanding'));
+            $bcc = str_replace(',', '', $get('bcc_pending'));
+            $penal = str_replace(',', '', $get('penal_pending'));
             $fc = str_replace(',', '', $get('approximate_foreclosure_amount'));
 
             if ($aid === '') {
@@ -208,17 +214,24 @@ final class ImportsController
             }
             $seenIds[$aid] = true;
 
-            if ($name === '' || strlen($mobile) !== 10 || $city === '' || $bucket === '' || !preg_match('/^\d+(\.\d{1,2})?$/', $emi) || !preg_match('/^\d+(\.\d{1,2})?$/', $pos)) {
+            $bccValid = ($bcc === '' || preg_match('/^\d+(\.\d{1,2})?$/', $bcc) === 1);
+            $penalValid = ($penal === '' || preg_match('/^\d+(\.\d{1,2})?$/', $penal) === 1);
+            $fcValid = ($fc === '' || preg_match('/^\d+(\.\d{1,2})?$/', $fc) === 1);
+            if ($name === '' || strlen($mobile) !== 10 || $city === '' || $bucket === '' || !preg_match('/^\d+(\.\d{1,2})?$/', $emi) || !preg_match('/^\d+(\.\d{1,2})?$/', $pos) || !$bccValid || !$penalValid || !$fcValid) {
                 $errCount++;
                 $insErr->execute([':bid' => $batchId, ':rnum' => $row['row_number'], ':aid' => $aid, ':fld' => 'row', ':ecode' => 'INVALID_ROW_DATA', ':emsg' => 'Required fields missing or invalid mobile/decimal amount.', ':raw' => $row['raw_json']]);
                 $updRow->execute([':aid' => $aid, ':rhash' => null, ':act' => 'ERROR', ':diff' => null, ':id' => $row['id']]);
                 continue;
             }
 
-            $fcNorm = ($fc !== '' && preg_match('/^\d+(\.\d{1,2})?$/', $fc)) ? number_format((float)$fc, 2, '.', '') : '0.00';
-            $emiNorm = number_format((float)$emi, 2, '.', '');
-            $posNorm = number_format((float)$pos, 2, '.', '');
-            $rowHash = hash('sha256', implode('|', [$aid, $name, $mobile, $city, $bucket, $emiNorm, $posNorm, $fcNorm]));
+            $emiNorm = AllocationEngine::paiseToDecimal(AllocationEngine::toPaise($emi));
+            $posNorm = AllocationEngine::paiseToDecimal(AllocationEngine::toPaise($pos));
+            $bccNorm = $bcc !== '' ? AllocationEngine::paiseToDecimal(AllocationEngine::toPaise($bcc)) : '0.00';
+            $penalNorm = $penal !== '' ? AllocationEngine::paiseToDecimal(AllocationEngine::toPaise($penal)) : '0.00';
+            $fcNorm = $fc !== ''
+                ? AllocationEngine::paiseToDecimal(AllocationEngine::toPaise($fc))
+                : EmiAnalyticsService::computeApproxForeclosure($posNorm, $bccNorm, $penalNorm);
+            $rowHash = hash('sha256', implode('|', [$aid, $name, $mobile, $city, $bucket, $emiNorm, $posNorm, $bccNorm, $penalNorm, $fcNorm]));
 
             $lookupCase->execute([':org_id' => $ctx['organization_id'], ':cid' => $batch['client_id'], ':aid' => $aid]);
             $existing = $lookupCase->fetch();
@@ -235,10 +248,12 @@ final class ImportsController
                     'bucket' => $bucket,
                     'emi_amount' => $emiNorm,
                     'principal_outstanding' => $posNorm,
+                    'bcc_pending' => $bccNorm,
+                    'penal_pending' => $penalNorm,
                     'approximate_foreclosure_amount' => $fcNorm,
                 ];
                 foreach ($compare as $field => $newVal) {
-                    $oldVal = (string)$existing[$field];
+                    $oldVal = (string)($existing[$field] ?? '0.00');
                     if ($oldVal !== $newVal) {
                         $diffs[$field] = ['old' => $oldVal, 'new' => $newVal];
                     }
@@ -332,11 +347,11 @@ final class ImportsController
             $rows->execute([':bid' => $batchId]);
 
             $insCase = $pdo->prepare(
-                'INSERT INTO cases (organization_id, client_id, agreement_id, customer_name, mobile_number, city, bucket, emi_amount, principal_outstanding, approximate_foreclosure_amount, case_status, settlement_status, import_batch_id)
-                 VALUES (:org_id, :cid, :aid, :name, :mob, :city, :bkt, :emi, :pos, :fc, "UNASSIGNED", "UNSETTLED", :bid)'
+                'INSERT INTO cases (organization_id, client_id, agreement_id, customer_name, mobile_number, city, bucket, emi_amount, principal_outstanding, bcc_pending, penal_pending, approximate_foreclosure_amount, case_status, settlement_status, import_batch_id)
+                 VALUES (:org_id, :cid, :aid, :name, :mob, :city, :bkt, :emi, :pos, :bcc, :penal, :fc, "UNASSIGNED", "UNSETTLED", :bid)'
             );
             $updCase = $pdo->prepare(
-                'UPDATE cases SET customer_name = :name, mobile_number = :mob, city = :city, bucket = :bkt, emi_amount = :emi, principal_outstanding = :pos, approximate_foreclosure_amount = :fc, import_batch_id = :bid, row_version = row_version + 1
+                'UPDATE cases SET customer_name = :name, mobile_number = :mob, city = :city, bucket = :bkt, emi_amount = :emi, principal_outstanding = :pos, bcc_pending = :bcc, penal_pending = :penal, approximate_foreclosure_amount = :fc, import_batch_id = :bid, row_version = row_version + 1
                  WHERE organization_id = :org_id AND client_id = :cid AND agreement_id = :aid'
             );
             $insAttr = $pdo->prepare(
@@ -354,11 +369,17 @@ final class ImportsController
                 $name = $get('customer_name');
                 $mob = preg_replace('/\D+/', '', $get('mobile_number')) ?? '';
                 $city = $get('city');
-                $bkt = $get('bucket');
-                $emi = number_format((float)str_replace(',', '', $get('emi_amount')), 2, '.', '');
-                $pos = number_format((float)str_replace(',', '', $get('principal_outstanding')), 2, '.', '');
+                $bkt = EmiAnalyticsService::normalizeBucketCode($get('bucket'));
+                $emi = AllocationEngine::paiseToDecimal(AllocationEngine::toPaise(str_replace(',', '', $get('emi_amount'))));
+                $pos = AllocationEngine::paiseToDecimal(AllocationEngine::toPaise(str_replace(',', '', $get('principal_outstanding'))));
+                $bccRaw = str_replace(',', '', $get('bcc_pending'));
+                $penalRaw = str_replace(',', '', $get('penal_pending'));
+                $bcc = $bccRaw !== '' ? AllocationEngine::paiseToDecimal(AllocationEngine::toPaise($bccRaw)) : '0.00';
+                $penal = $penalRaw !== '' ? AllocationEngine::paiseToDecimal(AllocationEngine::toPaise($penalRaw)) : '0.00';
                 $fcRaw = str_replace(',', '', $get('approximate_foreclosure_amount'));
-                $fc = $fcRaw !== '' ? number_format((float)$fcRaw, 2, '.', '') : '0.00';
+                $fc = $fcRaw !== ''
+                    ? AllocationEngine::paiseToDecimal(AllocationEngine::toPaise($fcRaw))
+                    : EmiAnalyticsService::computeApproxForeclosure($pos, $bcc, $penal);
 
                 if ($r['action_type'] === 'INSERT') {
                     $insCase->execute([
@@ -371,6 +392,8 @@ final class ImportsController
                         ':bkt' => $bkt,
                         ':emi' => $emi,
                         ':pos' => $pos,
+                        ':bcc' => $bcc,
+                        ':penal' => $penal,
                         ':fc' => $fc,
                         ':bid' => $batchId,
                     ]);
@@ -382,7 +405,7 @@ final class ImportsController
                     // Note: preserves current_owner_id and case_status!
                     $updCase->execute([
                         ':name' => $name, ':mob' => $mob, ':city' => $city, ':bkt' => $bkt,
-                        ':emi' => $emi, ':pos' => $pos, ':fc' => $fc, ':bid' => $batchId,
+                        ':emi' => $emi, ':pos' => $pos, ':bcc' => $bcc, ':penal' => $penal, ':fc' => $fc, ':bid' => $batchId,
                         ':org_id' => $ctx['organization_id'], ':cid' => $batch['client_id'], ':aid' => $aid,
                     ]);
                     $diffs = json_decode((string)$r['diff_json'], true) ?: [];

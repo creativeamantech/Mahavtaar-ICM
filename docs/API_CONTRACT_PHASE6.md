@@ -1,101 +1,74 @@
-# API Contract — Phase 6: Rollback Management
+# API Contract — Phase 6: Reassign Paid Cases & Explicit Settled Reopening
 
 All endpoints live under `/api/v1` and obey the standard envelope (`ok`, `data`, `meta`, `error.code`, `error.message`, `error.request_id`).
 
-> **Core Invariants:**
-> 1. Only `ALREADY_PAID` + `CONFIRMED_SETTLED` cases without an active non-closed rollback may be assigned into Rollback Management (`ALREADY_PAID -> ROLLBACK_ASSIGNED -> ROLLBACK_CLOSED`).
-> 2. Rollback assignment and reassignment **never** overwrite `original_owner_id`, `case_ownership_history`, `payment_attributions`, or `payment_transactions` (`DAC` / `ECS` / `SPECIAL`).
-> 3. Rollback cases remain excluded from ordinary executive workload (`cases.current_owner_id = NULL`, `cases.is_locked = 1`), `My Cases`, `active_cases_count`, `active_pos`, Allocation Engine, Ready-to-Assign Pool, Releases, and Transfers.
-> 4. Financial reversals are **never** implied by rollback assignment; if required, Management records a separate linked reversal (`POST /rollback/{id}/reverse-payment`) creating `payment_reversals`, `payment_decisions` (`PAID -> REVERSED`), and a `REVERSAL_LINKED` rollback timeline event.
+> **Core Invariants (Management-Only Module):**
+> 1. Only **Management** (`role === 'MANAGEMENT'`) may view eligible Paid cases, preview/commit reassignment, inspect reassignment history, or explicitly reopen a confirmed settled case (`403 FORBIDDEN_ROLE` for `EMPLOYEE`).
+> 2. Reassignment **never** transfers historical DAC collection credit to the new executive and **never** modifies old payment transactions or closed ownership intervals.
+> 3. Every reassignment closes the active open ownership interval (if any) at `ts` and creates a new immutable `REASSIGN_PAID_CASE` interval in `case_ownership_history`.
+> 4. Reassignment **never** automatically changes `settlement_status` or automatically reopens confirmed settled cases. If reopening is required, Management must perform an explicit `POST /cases/{id}/reopen-settled` action with a mandatory reason and audit record.
+> 5. Future payments are attributed strictly by the actual `payment_ts` against `[assigned_at, released_at)` ownership intervals. Only `PAID` `DAC` counts in employee DAC collection; `ECS` and `SPECIAL` remain isolated.
 
 ---
 
-## 1. List Rollback Cases
-`GET /api/v1/rollback?status=ACTIVE|ROLLBACK_ASSIGNED|IN_PROGRESS|ESCALATED|ROLLBACK_CLOSED|ALL&client_id=&executive_id=&city=&bucket=&q=&page=1&per_page=25`
-
-- **Auth**: `MANAGEMENT` (all org rollback cases; supports `executive_id` and `client_id` filters) or `EMPLOYEE` (strictly own `current_rollback_executive_id = auth.user_id`).
-
----
-
-## 2. List Eligible Settled Cases (`ALREADY_PAID`)
-`GET /api/v1/rollback/eligible-cases?client_id=&q=`
+## 1. List Eligible Previously Paid Cases
+`GET /api/v1/reassign-paid-cases/eligible?client_id=&owner_id=&city=&bucket=&q=&page=1&per_page=25`
 
 - **Auth**: `MANAGEMENT` only (`403` for `EMPLOYEE`).
-- **Response (`200`)**: Returns settled cases (`ALREADY_PAID` + `CONFIRMED_SETTLED`) with no active open rollback, including separated `paid_dac`, `paid_ecs`, `paid_special`, `confirmed_paid_total`, and `original_owner_name`.
+- **Eligibility**: Cases where `case_status = 'ALREADY_PAID'` or `settlement_status = 'CONFIRMED_SETTLED'`, excluding `RESTRICTED` or `RELEASE_REQUESTED`.
+- **Response (`200`)**: Paginated list with `agreement_id`, `customer_name`, `city`, `bucket`, `principal_outstanding`, `case_status`, `settlement_status`, `current_owner_name`, `previous_executive_name`, `confirmed_paid_total`, separated `paid_dac`, `paid_ecs`, `paid_special`, `reassignment_count`, `last_reassigned_at`, and `meta.total_pos`.
 
 ---
 
-## 3. Inspect Rollback Detail & Original Credit Panel
-`GET /api/v1/rollback/{id}`
-
-- **Auth**: `MANAGEMENT` or assigned `current_rollback_executive_id` (`403` for any other Employee).
-- **Response (`200`)**:
-  - `rollback_case`: hydrated rollback record
-  - `original_credit`: `original_owner_id`, `original_owner_name`, `original_owner_code`, `original_payment_amount`, `original_payment_type`, separated `dac_paid_total`, `ecs_paid_total`, `special_paid_total`, `reversed_total`, immutable `ownership_history`, `payments`, and `settlement`
-  - `assignments`: `rollback_assignments` interval history
-  - `history`: `rollback_history` audit timeline
-  - `reversals`: linked `payment_reversals` rows
-
----
-
-## 4. Assign Eligible Settled Case(s) for Rollback
-`POST /api/v1/rollback/assign` (CSRF + `Idempotency-Key` supported)
+## 2. Preview Paid Case Reassignment
+`POST /api/v1/reassign-paid-cases/preview` (CSRF)
 
 - **Auth**: `MANAGEMENT` only (`403` for `EMPLOYEE`).
 - **Request**:
 ```json
 {
-  "case_ids": [12],
-  "rollback_executive_id": 2,
-  "remarks": "Post-settlement client audit flagged short interest; verify NDC."
+  "case_ids": [12, 15],
+  "target_executive_id": 2,
+  "reason": "Residual differential fee collection assigned to field executive."
 }
 ```
-- **Validation & State Rules**:
-  - All `case_ids` must be `ALREADY_PAID` + `CONFIRMED_SETTLED` (`409 INVALID_CASE_STATE` otherwise) with no active rollback (`409 ROLLBACK_ALREADY_ACTIVE`).
-  - `rollback_executive_id` must be an `ACTIVE` `EMPLOYEE` authorized for every selected case's `client_id` (`403 FORBIDDEN_CLIENT_SCOPE` otherwise).
-  - Transitions `cases.case_status` to `ROLLBACK_ASSIGNED` while keeping `cases.current_owner_id = NULL`, `cases.is_locked = true`, and all original credit records untouched.
-- **Response (`201`)**: `{ "assigned_count": 1, "rollback_ids": [2] }`
+- **Validation**:
+  - `case_ids` must be non-empty eligible Paid cases within authorized client scope (`409 INVALID_CASE_STATE` otherwise).
+  - `target_executive_id` must be an `ACTIVE` `EMPLOYEE` authorized for every selected case's `client_id` (`403 FORBIDDEN_CLIENT_SCOPE` otherwise).
+  - `reason` minimum 5 characters (`422 VALIDATION_ERROR` otherwise).
+- **Response (`200`)**: Target executive details, impact summary (`case_count`, `total_pos`, `already_assigned_count`, `currently_unassigned_count`, `confirmed_settled_count`, separated historical DAC/ECS/SPECIAL totals), per-case items, and financial guarantees.
 
 ---
 
-## 5. Reassign Rollback Executive
-`POST /api/v1/rollback/{id}/reassign` (CSRF)
+## 3. Commit Paid Case Reassignment
+`POST /api/v1/reassign-paid-cases/commit` (CSRF + `Idempotency-Key` supported)
 
-- **Auth**: `MANAGEMENT` only.
-- **Request**: `{ "rollback_executive_id": 3, "remarks": "Territory coverage handoff." }`
-- Closes active `rollback_assignments` row, inserts new active `rollback_assignments` interval, appends `ROLLBACK_REASSIGNED` in `rollback_history`, and leaves `original_owner_id` & `original_credit` untouched.
-
----
-
-## 6. Update Rollback Progress / Escalate
-`POST /api/v1/rollback/{id}/update-status` (CSRF)
-
-- **Auth**: `MANAGEMENT` or currently assigned `rollback_executive_id` (`403` for other employees).
-- **Request**: `{ "rollback_status": "IN_PROGRESS" | "ESCALATED" | "ROLLBACK_ASSIGNED", "remarks": "Customer contacted; verifying receipt copy." }`
-- **Rejects**: `409 INVALID_STATE_TRANSITION` if already `ROLLBACK_CLOSED`; `422` if `ROLLBACK_CLOSED` is sent here (must use `/close`).
+- **Auth**: `MANAGEMENT` only (`403` for `EMPLOYEE`).
+- **Request**: Same payload as `/preview`.
+- **Atomic Side Effects**:
+  - Closes any open interval (`released_at IS NULL`) in `case_ownership_history` at `ts`.
+  - Inserts new open interval (`assignment_type = 'REASSIGN_PAID_CASE'`) in `case_ownership_history`.
+  - Updates `cases.current_owner_id = target_executive_id` without changing `settlement_status`, `case_status`, `is_locked`, or prior payments.
+  - Inserts 10-field immutable history record into `paid_case_reassignments` (`reassignment_code`, `agreement_id`, `previous_executive_id`, `new_executive_id`, `reassigned_by`, `reassigned_date_ist`, `reassigned_time_ist`, `reason`, `previous_ownership_history_id`, `new_ownership_history_id`).
+  - Appends `PAID_CASE_REASSIGNED` in `audit_logs` and notifies target executive (`PAID_CASE_REASSIGNED`).
+- **Response (`201`)**: `{ "reassigned_count": 1, "target_executive_id": 2, "target_executive_name": "...", "reassignments": [...] }`
 
 ---
 
-## 7. Close Rollback Workflow
-`POST /api/v1/rollback/{id}/close` (CSRF + `Idempotency-Key` supported)
-
-- **Auth**: `MANAGEMENT` only.
-- **Request**:
-```json
-{
-  "closure_outcome": "RECOVERED",
-  "closure_notes": "Customer deposited shortfall and updated NDC was issued."
-}
-```
-- Allowed `closure_outcome`: `RECOVERED | VALIDATED_NO_RECOVERY | REVERSAL_TRIGGERED | CLOSED_OTHER`.
-- Transitions `rollback_cases.rollback_status` and `cases.case_status` to `ROLLBACK_CLOSED`, closes open `rollback_assignments` interval, appends `ROLLBACK_CLOSED` in `rollback_history`, and logs audit event.
+## 4. Reassignment History & Export
+- `GET /api/v1/reassign-paid-cases/history?client_id=&previous_executive_id=&new_executive_id=&date_from=&date_to=&q=&page=1&per_page=25` (`MANAGEMENT` only)
+  - Returns all 10 required fields (`Reassignment ID`, `Agreement ID`, `Previous Executive`, `New Executive`, `Reassigned By`, `Reassignment Date (IST)`, `Reassignment Time (IST)`, `Reason`, `Previous Ownership Reference`, `New Ownership Reference`) plus `post_reassignment_dac` collected under the new ownership interval.
+- `GET /api/v1/reassign-paid-cases/history/export` (`MANAGEMENT` only)
+  - Streams UTF-8 CSV containing all 10 required history fields + `Post-Reassignment DAC` and logs `REASSIGNMENT_HISTORY_EXPORTED`.
 
 ---
 
-## 8. Record Separate Linked Financial Reversal
-`POST /api/v1/rollback/{id}/reverse-payment` (CSRF + `Idempotency-Key` supported)
+## 5. Explicit Management Settled Case Reopening
+`POST /api/v1/cases/{id}/reopen-settled` (CSRF + `Idempotency-Key` supported)
 
-- **Auth**: `MANAGEMENT` only.
-- **Request**: `{ "payment_transaction_id": 45, "reversal_reference": "REV-BNK-991", "reason": "Confirmed bank chargeback on settled receipt." }`
-- Validates target transaction belongs to `rollback_case.case_id` and is currently `PAID` (`409` otherwise).
-- Inserts `payment_reversals`, appends `payment_decisions` (`PAID -> REVERSED`), updates transaction to `REVERSED`, appends `REVERSAL_LINKED` to `rollback_history`, and preserves historical `case_ownership_history` intervals untouched.
+- **Auth**: `MANAGEMENT` only (`403 FORBIDDEN_ROLE` for `EMPLOYEE`).
+- **Request**: `{ "reason": "Additional bounce recovery cycle approved by Management" }` (min 5 chars; `422` otherwise).
+- **Behavior**:
+  - Allowed only on `ALREADY_PAID` or `CONFIRMED_SETTLED` cases (`409 INVALID_CASE_STATE` otherwise).
+  - Deactivates active `case_settlements` row, sets `settlement_status = 'UNSETTLED'`, `is_locked = false`, updates `case_status` (`ACTIVE` if owned, `READY_TO_ASSIGN` if previously owned, else `UNASSIGNED`).
+  - Appends `SETTLED_CASE_REOPENED` to `case_status_history` and `audit_logs`.

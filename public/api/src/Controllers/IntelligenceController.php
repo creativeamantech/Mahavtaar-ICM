@@ -158,7 +158,7 @@ final class IntelligenceController
                     'title' => "{$topExec['full_name']} holds highest active POS",
                     'headline_metric' => "{$topExec['employee_code']} · {$topExec['active_cases']} cases",
                     'summary' => "Active workload of {$topExec['active_cases']} cases totaling ₹" . number_format((float)$topExec['active_pos'], 2) . ".",
-                    'methodology_note' => 'Active workload excludes READY_TO_ASSIGN, ALREADY_PAID, and Rollback queues.',
+                    'methodology_note' => 'Active workload excludes READY_TO_ASSIGN, ALREADY_PAID, and RESTRICTED queues.',
                     'supporting_count' => (int)$topExec['active_cases'],
                     'supporting_pos' => (string)$topExec['active_pos'],
                     'supporting_cases' => $tCases->fetchAll(),

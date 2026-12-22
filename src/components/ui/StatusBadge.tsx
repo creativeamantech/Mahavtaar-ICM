@@ -27,10 +27,6 @@ export type DomainStatus =
   | 'RELEASE_REQUESTED'
   | 'READY_TO_ASSIGN'
   | 'ALREADY_PAID'
-  | 'ROLLBACK_ASSIGNED'
-  | 'IN_PROGRESS'
-  | 'ESCALATED'
-  | 'ROLLBACK_CLOSED'
   | 'RESTRICTED'
   | 'DAC'
   | 'ECS'
@@ -46,7 +42,6 @@ export type DomainStatus =
   | 'CANCELLED'
   | 'REVERSED'
   | 'ATTRIBUTED'
-  | 'ATTRIBUTED_ROLLBACK'
   | 'ALREADY_PAID_NO_OWNER'
   | 'EXCEPTION_NO_OWNER'
   | 'EXCEPTION_AMBIGUOUS'
@@ -147,34 +142,6 @@ const STATUS_REGISTRY: Record<DomainStatus, StatusMeta> = {
     bg: 'var(--status-teal-bg)',
     icon: <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
   },
-  ROLLBACK_ASSIGNED: {
-    label: 'Rollback Assigned',
-    tooltip: 'Settled case assigned under dedicated rollback workflow',
-    fg: 'var(--status-rollback-fg)',
-    bg: 'var(--status-rollback-bg)',
-    icon: <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
-  },
-  IN_PROGRESS: {
-    label: 'In Progress',
-    tooltip: 'Rollback investigation / customer outreach in progress',
-    fg: 'var(--status-info-fg)',
-    bg: 'var(--status-info-bg)',
-    icon: <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
-  },
-  ESCALATED: {
-    label: 'Escalated',
-    tooltip: 'Post-settlement rollback escalated for Management action or reversal',
-    fg: 'var(--status-danger-fg)',
-    bg: 'var(--status-danger-bg)',
-    icon: <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
-  },
-  ROLLBACK_CLOSED: {
-    label: 'Rollback Closed',
-    tooltip: 'Rollback workflow closed by management',
-    fg: 'var(--status-neutral-fg)',
-    bg: 'var(--status-neutral-bg)',
-    icon: <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
-  },
   RESTRICTED: {
     label: 'Restricted',
     tooltip: 'Under management review; excluded from normal allocation',
@@ -269,8 +236,8 @@ const STATUS_REGISTRY: Record<DomainStatus, StatusMeta> = {
   REVERSED: {
     label: 'Reversed',
     tooltip: 'Confirmed Paid transaction later reversed via linked reversal event; excluded from realized collection',
-    fg: 'var(--status-rollback-fg)',
-    bg: 'var(--status-rollback-bg)',
+    fg: 'var(--status-danger-fg)',
+    bg: 'var(--status-danger-bg)',
     icon: <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
   },
   ATTRIBUTED: {
@@ -279,13 +246,6 @@ const STATUS_REGISTRY: Record<DomainStatus, StatusMeta> = {
     fg: 'var(--status-ok-fg)',
     bg: 'var(--status-ok-bg)',
     icon: <UserCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
-  },
-  ATTRIBUTED_ROLLBACK: {
-    label: 'Rollback Credit',
-    tooltip: 'Attributed to rollback executive interval [assigned_at, released_at); original credit preserved',
-    fg: 'var(--status-rollback-fg)',
-    bg: 'var(--status-rollback-bg)',
-    icon: <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
   },
   ALREADY_PAID_NO_OWNER: {
     label: 'Already Paid - No Owner',

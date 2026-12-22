@@ -6,8 +6,8 @@ Mahavtaar Intelligent Case Manager enforces strictly **two roles**:
 
 | Role | What they can access & do | What is blocked |
 |---|---|---|
-| **Management** | Full CRM: Overview & 17-KPI Hierarchy, Intelligence Feed, Case Register, Master Imports, Smart Allocation Engine (all 12 methods + Bulk), Releases Queue & Ready-to-Assign Pool, Transfers & Direct Reassign, Payments Import / Decisions / Exceptions / Settlement, Rollback Cases, All 22 Collection Reports, Clients, Employees, Immutable Audit Log. | Cannot bypass approval checks where someone else's consent is required; cannot self-approve own release request. |
-| **Employee** | Executive Home dashboard, **My Cases** mobile/desktop queue (own `ACTIVE` cases only), **360° Case Drawer** (record customer feedback, notes, call/WhatsApp, request Release or Transfer), **My Releases**, **Transfers** (accept/reject incoming; track outgoing), **My Collections** (read-only separated DAC / ECS / SPECIAL attribution), and **My Rollback Cases** (if assigned rollback duty). | Cannot view other employees' cases, Master Imports, Allocation Engine, Reversals, Settlement Confirmation, Reports Hub, Clients/Employees admin, or Audit Log. |
+| **Management** | Full CRM: Overview, Main vs Team EMI Resolution & City-Priority DRR Matrix, Intelligence Feed, Case Register, Master Imports (`POS/BCC/Penal`), Smart Allocation Engine (all 12 methods + Bulk), Releases Queue & Ready-to-Assign Pool, Transfers & Direct Reassign, Payments Import / Decisions / Exceptions / Settlement, **Reassign Paid Cases** (plus explicit settled case reopening), All 28 Collection Reports, Clients (incl. Bucket Rules), Employees, Immutable Audit Log. | Cannot bypass approval checks where someone else's consent is required; cannot self-approve own release request. |
+| **Employee** | Executive Home dashboard, **My Cases** mobile/desktop queue (own active & assigned Paid cases), **360° Case Drawer** (record customer feedback, notes, call/WhatsApp, request Release or Transfer), **My Releases**, **Transfers** (accept/reject incoming; track outgoing), and **My Collections** (read-only separated DAC / ECS / SPECIAL attribution). | Cannot initiate Paid case reassignment or settled case reopening (`403`); cannot view other employees' cases, Master Imports, Allocation Engine, Reversals, Settlement Confirmation, Reports Hub, Clients/Employees admin, or Audit Log. |
 
 ---
 
@@ -30,9 +30,9 @@ Mahavtaar Intelligent Case Manager enforces strictly **two roles**:
    - Pending items appear in **Pending Decisions** -> Mark **PAID** or **UNPAID** (changing a decision later requires a mandatory reason).
    - Resolve any **Attribution Exceptions** (missing owner or missing timestamp) explicitly.
    - Partial payments stay `PARTIAL_PAID`; only when full settlement/foreclosure is verified, open **Settlement Candidates** and click **Confirm Settlement** (`ALREADY_PAID` + locked).
-6. **Post-Settlement Rollback (`Rollback Cases`)**
-   - If a settled `ALREADY_PAID` case needs post-settlement verification or reversal follow-up, assign a **Rollback Executive** in **Rollback Cases**.
-   - *Guarantee:* Original executive's collection credit and active workload stay 100% untouched.
+6. **Reassign Paid Cases (`Reassign Paid Cases`)**
+   - When additional collection is needed on a previously Paid (`ALREADY_PAID` / `CONFIRMED_SETTLED`) case, Management selects 1+ eligible Paid cases, picks the target executive (same or another), enters a mandatory reason, inspects the reassignment preview, and commits.
+   - *Guarantee:* Existing open ownership interval closes cleanly, a new `REASSIGN_PAID_CASE` interval opens, original payment transactions and historical DAC credit remain 100% unchanged, and `settlement_status` stays intact unless Management explicitly clicks **Reopen Settled Case** with a mandatory audit reason.
 
 ---
 
@@ -51,7 +51,7 @@ Run these 10 user checks against a fresh staging or Demo environment to sign off
 
 | Step | Action | Expected Verified Outcome |
 |---|---|---|
-| **UAT-01** | Open App -> Login as **Management** (`Enter Demo Workspace` or Prod Login) | Management sidebar loads (`Overview`, `Intelligence`, `Reports`, `Cases`, `Allocation`, `Imports`, `Releases`, `Transfers`, `Payments`, `Rollback`, `Clients`, `Employees`, `Audit Log`). |
+| **UAT-01** | Open App -> Login as **Management** (`Enter Demo Workspace` or Prod Login) | Management sidebar loads (`Overview`, `Intelligence`, `Reports`, `Cases`, `Allocation`, `Imports`, `Releases`, `Transfers`, `Payments`, `Reassign Paid Cases`, `Clients`, `Employees`, `Audit Log`). |
 | **UAT-02** | Open **Clients** & **Employees** | Create/edit works; deactivating an employee with active cases prompts Safe Deactivation handling instead of orphan cases. |
 | **UAT-03** | Open **Master Imports** & upload a 5-row CSV | New agreements become `UNASSIGNED`; existing agreements log attribute history without breaking active ownership. |
 | **UAT-04** | Open **Smart Allocation** -> pick `POS_BALANCED` -> **Generate Preview** | Preview shows per-exec count/POS bars, capacity check, and exact `batch_id`; committing updates every previewed case 1:1. |
@@ -60,4 +60,4 @@ Run these 10 user checks against a fresh staging or Demo environment to sign off
 | **UAT-07** | As **Management**, approve the Release Request | Case moves to `READY_TO_ASSIGN`, `current_owner_id` becomes `null`, and previous ownership interval closes with `released_at`. |
 | **UAT-08** | Open **Payments** -> Upload payment CSV with dual-owner timestamp | Payment attributes to the exact owner who held the case at `payment_ts`; DAC, ECS, and SPECIAL cards stay strictly separate. |
 | **UAT-09** | Mark Pending Payment `PAID`, then attempt to change without reason | First decision succeeds (`200`); revision without reason is blocked (`422`); revision with reason succeeds and audits both states. |
-| **UAT-10** | Open **Management Overview** -> click **Run Reconcile Check** -> open **Reports** -> Export CSV | Reconcile confirms `Reconciled: Verified`; all 22 reports load; CSV export separates DAC, ECS, and SPECIAL columns and logs `REPORT_EXPORTED`. |
+| **UAT-10** | Open **Management Overview** -> click **Run Reconcile Check** -> open **Reports** -> Export CSV | Reconcile confirms `Reconciled: Verified`; all 28 reports load; CSV export separates DAC, ECS, and SPECIAL columns and logs `REPORT_EXPORTED`. |

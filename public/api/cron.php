@@ -61,7 +61,6 @@ try {
                 SUM(CASE WHEN case_status IN ('ACTIVE','RELEASE_REQUESTED') THEN 1 ELSE 0 END) AS assigned_cases,
                 SUM(CASE WHEN case_status IN ('UNASSIGNED','READY_TO_ASSIGN') THEN 1 ELSE 0 END) AS unassigned_cases,
                 SUM(CASE WHEN case_status = 'ALREADY_PAID' THEN 1 ELSE 0 END) AS settled_cases,
-                SUM(CASE WHEN case_status IN ('ROLLBACK_ASSIGNED','ROLLBACK_CLOSED') THEN 1 ELSE 0 END) AS rollback_cases,
                 SUM(CASE WHEN case_status = 'RESTRICTED' THEN 1 ELSE 0 END) AS restricted_cases
              FROM cases WHERE organization_id = :org_id"
         );
@@ -75,7 +74,7 @@ try {
         if ($ownerDrift > 0) {
             $discrepancies[] = "Found {$ownerDrift} case(s) whose current_owner_id drifts from open ownership interval.";
         }
-        $sumBuckets = (int)$agg['assigned_cases'] + (int)$agg['unassigned_cases'] + (int)$agg['settled_cases'] + (int)$agg['rollback_cases'] + (int)$agg['restricted_cases'];
+        $sumBuckets = (int)$agg['assigned_cases'] + (int)$agg['unassigned_cases'] + (int)$agg['settled_cases'] + (int)$agg['restricted_cases'];
         if ($sumBuckets !== (int)$agg['total_cases']) {
             $discrepancies[] = "Case lifecycle sum ({$sumBuckets}) does not equal total cases ({$agg['total_cases']}).";
         }

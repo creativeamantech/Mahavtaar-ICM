@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS dashboard_reconciliation_logs (
   ready_to_assign_cases INT UNSIGNED NOT NULL DEFAULT 0,
   restricted_cases INT UNSIGNED NOT NULL DEFAULT 0,
   settled_cases INT UNSIGNED NOT NULL DEFAULT 0,
-  rollback_cases INT UNSIGNED NOT NULL DEFAULT 0,
+  reassigned_paid_cases INT UNSIGNED NOT NULL DEFAULT 0,
   dac_paid_total DECIMAL(15,2) NOT NULL DEFAULT 0.00,
   ecs_paid_total DECIMAL(15,2) NOT NULL DEFAULT 0.00,
   special_paid_total DECIMAL(15,2) NOT NULL DEFAULT 0.00,

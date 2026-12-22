@@ -479,7 +479,7 @@ export function MyCasesPage() {
             <option value="">All Statuses</option>
             <option value="ACTIVE">Active</option>
             <option value="RELEASE_REQUESTED">Release Requested</option>
-            <option value="ROLLBACK_ASSIGNED">Rollback Assigned</option>
+            <option value="ALREADY_PAID">Already Paid (Reassigned)</option>
           </select>
           {hasFilters && (
             <Button variant="ghost" size="sm" onClick={resetFilters} aria-label="Reset filters" iconLeft={<Filter className="w-3.5 h-3.5" />} />

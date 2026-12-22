@@ -6,26 +6,20 @@
 SET NAMES utf8mb4;
 SET time_zone = '+00:00';
 
--- 1. Support optional Paid/Unpaid decision column & rollback attribution at payment CSV upload (C2 / R3)
+-- 1. Support optional Paid/Unpaid decision column at payment CSV upload (C2)
 ALTER TABLE payment_import_rows
-  ADD COLUMN IF NOT EXISTS raw_decision VARCHAR(24) NULL AFTER amount,
-  ADD COLUMN IF NOT EXISTS is_rollback_payment TINYINT(1) NOT NULL DEFAULT 0 AFTER ownership_history_id,
-  ADD COLUMN IF NOT EXISTS rollback_case_id BIGINT UNSIGNED NULL AFTER is_rollback_payment;
+  ADD COLUMN IF NOT EXISTS raw_decision VARCHAR(24) NULL AFTER amount;
 
--- 2. Tag rollback payments & extend attribution statuses for R2/R3/R4
+-- 2. Extend attribution statuses for R2 Already Paid - No Owner
 ALTER TABLE payment_transactions
-  ADD COLUMN IF NOT EXISTS is_rollback_payment TINYINT(1) NOT NULL DEFAULT 0 AFTER ownership_history_id,
-  ADD COLUMN IF NOT EXISTS rollback_case_id BIGINT UNSIGNED NULL AFTER is_rollback_payment,
   MODIFY COLUMN attribution_status ENUM(
     'ATTRIBUTED',
-    'ATTRIBUTED_ROLLBACK',
     'ALREADY_PAID_NO_OWNER',
     'EXCEPTION_NO_OWNER',
     'EXCEPTION_AMBIGUOUS',
     'EXCEPTION_NO_TIMESTAMP',
     'MANUAL_RESOLVED'
-  ) NOT NULL DEFAULT 'EXCEPTION_NO_TIMESTAMP',
-  ADD INDEX IF NOT EXISTS idx_pay_tx_rollback (organization_id, is_rollback_payment, rollback_case_id);
+  ) NOT NULL DEFAULT 'EXCEPTION_NO_TIMESTAMP';
 
 ALTER TABLE payment_import_rows
   MODIFY COLUMN attribution_status VARCHAR(40) NULL;
@@ -33,7 +27,6 @@ ALTER TABLE payment_import_rows
 ALTER TABLE payment_attributions
   MODIFY COLUMN attribution_status ENUM(
     'ATTRIBUTED',
-    'ATTRIBUTED_ROLLBACK',
     'ALREADY_PAID_NO_OWNER',
     'EXCEPTION_NO_OWNER',
     'EXCEPTION_AMBIGUOUS',

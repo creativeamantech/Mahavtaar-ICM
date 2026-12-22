@@ -29,7 +29,7 @@ export interface DataTableColumn<T> {
 export interface DataTableProps<T> {
   columns: DataTableColumn<T>[];
   rows: T[];
-  rowKey: (row: T) => string | number;
+  rowKey: (row: T, index: number) => string | number;
   loading?: boolean;
   error?: string | null;
   onRetry?: () => void;
@@ -100,7 +100,7 @@ export function DataTable<T>({
   );
 
   const totalPages = Math.max(1, Math.ceil(total / perPage));
-  const rowKeysOnPage = useMemo(() => rows.map(rowKey), [rows, rowKey]);
+  const rowKeysOnPage = useMemo(() => rows.map((row, idx) => rowKey(row, idx)), [rows, rowKey]);
   const allOnPageSelected =
     rowKeysOnPage.length > 0 && rowKeysOnPage.every((id) => selectedIds.includes(id));
 
@@ -276,9 +276,9 @@ export function DataTable<T>({
               ))
             : rows.length === 0
               ? null
-              : rows.map((row) => (
+              : rows.map((row, idx) => (
                   <div
-                    key={rowKey(row)}
+                    key={rowKey(row, idx)}
                     onClick={() => onRowClick?.(row)}
                     className={`bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-3.5 ${
                       onRowClick ? 'cursor-pointer hover:border-[var(--brand-primary)]' : ''
@@ -365,7 +365,7 @@ export function DataTable<T>({
 
               {!loading &&
                 rows.map((row, idx) => {
-                  const id = rowKey(row);
+                  const id = rowKey(row, idx);
                   const isSelected = selectedIds.includes(id);
                   return (
                     <tr

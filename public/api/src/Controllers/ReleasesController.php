@@ -47,10 +47,10 @@ final class ReleasesController
             $payStmt->execute([':org_id' => $orgId]);
             $payRow = $payStmt->fetch();
 
-            $rbStmt = $pdo->prepare(
-                "SELECT COUNT(*) FROM rollback_cases WHERE organization_id = :org_id AND rollback_status <> 'ROLLBACK_CLOSED' AND is_active = 1"
+            $reasStmt = $pdo->prepare(
+                "SELECT COUNT(DISTINCT case_id) FROM paid_case_reassignments WHERE organization_id = :org_id"
             );
-            $rbStmt->execute([':org_id' => $orgId]);
+            $reasStmt->execute([':org_id' => $orgId]);
 
             Http::success([
                 'pending_releases' => (int)$relStmt->fetchColumn(),
@@ -58,7 +58,7 @@ final class ReleasesController
                 'pending_transfers' => (int)$trStmt->fetchColumn(),
                 'pending_payments' => (int)($payRow['pending_payments'] ?? 0),
                 'unattributed_payments' => (int)($payRow['unattributed_payments'] ?? 0),
-                'active_rollbacks' => (int)$rbStmt->fetchColumn(),
+                'reassigned_paid_cases' => (int)$reasStmt->fetchColumn(),
             ]);
         } else {
             $relStmt = $pdo->prepare(
@@ -71,10 +71,13 @@ final class ReleasesController
             );
             $trStmt->execute([':org_id' => $orgId, ':uid' => $userId]);
 
-            $rbStmt = $pdo->prepare(
-                "SELECT COUNT(*) FROM rollback_cases WHERE organization_id = :org_id AND current_rollback_executive_id = :uid AND rollback_status <> 'ROLLBACK_CLOSED' AND is_active = 1"
+            $reasStmt = $pdo->prepare(
+                "SELECT COUNT(DISTINCT r.case_id)
+                 FROM paid_case_reassignments r
+                 INNER JOIN cases c ON c.id = r.case_id
+                 WHERE r.organization_id = :org_id AND c.current_owner_id = :uid"
             );
-            $rbStmt->execute([':org_id' => $orgId, ':uid' => $userId]);
+            $reasStmt->execute([':org_id' => $orgId, ':uid' => $userId]);
 
             Http::success([
                 'pending_releases' => (int)$relStmt->fetchColumn(),
@@ -82,7 +85,7 @@ final class ReleasesController
                 'pending_transfers' => (int)$trStmt->fetchColumn(),
                 'pending_payments' => 0,
                 'unattributed_payments' => 0,
-                'active_rollbacks' => (int)$rbStmt->fetchColumn(),
+                'reassigned_paid_cases' => (int)$reasStmt->fetchColumn(),
             ]);
         }
     }

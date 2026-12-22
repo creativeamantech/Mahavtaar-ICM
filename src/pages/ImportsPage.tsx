@@ -41,7 +41,9 @@ const TARGET_FIELDS: Array<{
   { key: 'bucket', label: 'Bucket (DPD)', required: true, aliases: ['bucket', 'dpd_bucket', 'dpd'] },
   { key: 'emi_amount', label: 'EMI Amount', required: true, aliases: ['emi_amount', 'emi', 'emi amount'] },
   { key: 'principal_outstanding', label: 'Principal Outstanding (POS)', required: true, aliases: ['principal_outstanding', 'pos', 'principal outstanding'] },
-  { key: 'approximate_foreclosure_amount', label: 'Approx. Foreclosure Amount', required: false, aliases: ['approximate_foreclosure_amount', 'foreclosure', 'approx foreclosure', 'foreclosure_amount'] },
+  { key: 'bcc_pending', label: 'BCC Pending (Bouncing Charges)', required: false, aliases: ['bcc_pending', 'bcc', 'bouncing charges', 'bounce charges', 'bcc pending'] },
+  { key: 'penal_pending', label: 'Penal Pending (Penalty Charges)', required: false, aliases: ['penal_pending', 'penal', 'penalty', 'penal charges', 'penalty charges', 'penal pending'] },
+  { key: 'approximate_foreclosure_amount', label: 'Approx. Foreclosure (Auto POS+BCC+Penal if blank)', required: false, aliases: ['approximate_foreclosure_amount', 'foreclosure', 'approx foreclosure', 'foreclosure_amount'] },
 ];
 
 function guessColumnMapping(headers: string[]): Record<string, string> {
@@ -483,7 +485,7 @@ export function ImportsPage() {
                   Select a CSV or TSV file exported from Excel
                 </div>
                 <div className="text-[12px] text-[var(--text-muted)]">
-                  Required: Agreement ID, Customer Name, Mobile (10 digits), City, Bucket, EMI, POS
+                  Required: Agreement ID, Customer Name, Mobile (10 digits), City, Bucket, EMI, POS · Optional: BCC Pending, Penal Pending (Approx. Foreclosure auto-computes POS + BCC + Penal if blank)
                 </div>
                 <label className="mt-2">
                   <input
@@ -512,7 +514,7 @@ export function ImportsPage() {
                   rows={5}
                   value={rawText}
                   onChange={(e) => parseText(fileName || 'pasted_master.csv', e.target.value)}
-                  placeholder="agreement_id,customer_name,mobile_number,city,bucket,emi_amount,principal_outstanding,approximate_foreclosure_amount"
+                  placeholder="agreement_id,customer_name,mobile_number,city,bucket,emi_amount,principal_outstanding,bcc_pending,penal_pending,approximate_foreclosure_amount"
                   className="focus-ring w-full px-3 py-2 text-[12px] font-mono rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
                 />
               </div>

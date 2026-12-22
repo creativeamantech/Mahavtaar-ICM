@@ -48,7 +48,6 @@ type ManagementTab =
   | 'PENDING_REVIEW'
   | 'EXCEPTIONS'
   | 'ALREADY_PAID_NO_OWNER'
-  | 'ROLLBACK'
   | 'PAID'
   | 'UNPAID'
   | 'REVERSED'
@@ -188,7 +187,6 @@ export function PaymentsPage() {
     'PENDING_REVIEW',
     'EXCEPTIONS',
     'ALREADY_PAID_NO_OWNER',
-    'ROLLBACK',
     'PAID',
     'UNPAID',
     'REVERSED',
@@ -756,11 +754,6 @@ export function PaymentsPage() {
               <span className="font-mono text-[12px] font-semibold text-[var(--text-primary)]">
                 {r.transaction_code}
               </span>
-              {r.is_rollback_payment && (
-                <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--status-rollback-bg)] text-[var(--status-rollback-fg)]">
-                  Rollback
-                </span>
-              )}
             </div>
             <div className="text-[11px] text-[var(--text-muted)]">{r.source_reference}</div>
           </div>
@@ -1014,12 +1007,8 @@ export function PaymentsPage() {
             label="My DAC Collection (Realized)"
             value={summary ? formatINRCompact(summary.dac.paid_total) : '₹0'}
             exactValueTooltip={summary ? formatINR(summary.dac.paid_total) : undefined}
-            secondaryValue={
-              summary
-                ? `${summary.dac.paid_count} Paid · of which rollback: ${formatINRCompact(summary.dac.rollback_paid_total)} (${summary.dac.rollback_paid_count})`
-                : undefined
-            }
-            definitionTooltip="Confirmed Paid DAC receipts attributed to your ownership or rollback interval at payment timestamp. Excludes ECS, SPECIAL, Unpaid, and Reversed."
+            secondaryValue={summary ? `${summary.dac.paid_count} Paid` : undefined}
+            definitionTooltip="Confirmed Paid DAC receipts attributed to your ownership interval at payment timestamp. Excludes ECS, SPECIAL, Unpaid, and Reversed."
             accentColorVar="var(--pay-dac)"
             loading={summaryLoading}
           />
@@ -1027,11 +1016,7 @@ export function PaymentsPage() {
             label="My ECS (Separate)"
             value={summary ? formatINRCompact(summary.ecs.paid_total) : '₹0'}
             exactValueTooltip={summary ? formatINR(summary.ecs.paid_total) : undefined}
-            secondaryValue={
-              summary
-                ? `${summary.ecs.paid_count} Paid · of which rollback: ${formatINRCompact(summary.ecs.rollback_paid_total)} (${summary.ecs.rollback_paid_count})`
-                : undefined
-            }
+            secondaryValue={summary ? `${summary.ecs.paid_count} Paid` : undefined}
             definitionTooltip="Electronic Clearing Service transactions tracked separately from field DAC."
             accentColorVar="var(--pay-ecs)"
             loading={summaryLoading}
@@ -1040,11 +1025,7 @@ export function PaymentsPage() {
             label="My Special (Separate)"
             value={summary ? formatINRCompact(summary.special.paid_total) : '₹0'}
             exactValueTooltip={summary ? formatINR(summary.special.paid_total) : undefined}
-            secondaryValue={
-              summary
-                ? `${summary.special.paid_count} Paid · of which rollback: ${formatINRCompact(summary.special.rollback_paid_total)} (${summary.special.rollback_paid_count})`
-                : undefined
-            }
+            secondaryValue={summary ? `${summary.special.paid_count} Paid` : undefined}
             definitionTooltip="Special settlement or OTS adjustments tracked separately from field DAC."
             accentColorVar="var(--pay-special)"
             loading={summaryLoading}
@@ -1199,7 +1180,6 @@ export function PaymentsPage() {
       label: 'Already Paid - No Owner',
       count: summary?.already_paid_no_owner_count,
     },
-    { key: 'ROLLBACK', label: 'Rollback Payments', count: summary?.rollback_count },
     { key: 'PAID', label: 'Paid' },
     { key: 'UNPAID', label: 'Unpaid' },
     { key: 'REVERSED', label: 'Reversed' },
@@ -1259,11 +1239,7 @@ export function PaymentsPage() {
           label="DAC Realized (Direct)"
           value={summary ? formatINRCompact(summary.dac.paid_total) : '₹0'}
           exactValueTooltip={summary ? formatINR(summary.dac.paid_total) : undefined}
-          secondaryValue={
-            summary
-              ? `${summary.dac.paid_count} Paid · of which rollback: ${formatINRCompact(summary.dac.rollback_paid_total)} (${summary.dac.rollback_paid_count})`
-              : undefined
-          }
+          secondaryValue={summary ? `${summary.dac.paid_count} Paid` : undefined}
           definitionTooltip="Confirmed Paid direct collections. Strictly separated from ECS & SPECIAL."
           accentColorVar="var(--pay-dac)"
           loading={summaryLoading}
@@ -1272,11 +1248,7 @@ export function PaymentsPage() {
           label="ECS Tracked (Separate)"
           value={summary ? formatINRCompact(summary.ecs.paid_total) : '₹0'}
           exactValueTooltip={summary ? formatINR(summary.ecs.paid_total) : undefined}
-          secondaryValue={
-            summary
-              ? `${summary.ecs.paid_count} Paid · of which rollback: ${formatINRCompact(summary.ecs.rollback_paid_total)} (${summary.ecs.rollback_paid_count})`
-              : undefined
-          }
+          secondaryValue={summary ? `${summary.ecs.paid_count} Paid` : undefined}
           definitionTooltip="Electronic Clearing Service collections. Never added to executive DAC performance."
           accentColorVar="var(--pay-ecs)"
           loading={summaryLoading}
@@ -1285,11 +1257,7 @@ export function PaymentsPage() {
           label="SPECIAL Tracked (Separate)"
           value={summary ? formatINRCompact(summary.special.paid_total) : '₹0'}
           exactValueTooltip={summary ? formatINR(summary.special.paid_total) : undefined}
-          secondaryValue={
-            summary
-              ? `${summary.special.paid_count} Paid · of which rollback: ${formatINRCompact(summary.special.rollback_paid_total)} (${summary.special.rollback_paid_count})`
-              : undefined
-          }
+          secondaryValue={summary ? `${summary.special.paid_count} Paid` : undefined}
           definitionTooltip="Special OTS/settlement collections. Never added to executive DAC performance."
           accentColorVar="var(--pay-special)"
           loading={summaryLoading}
@@ -1501,11 +1469,6 @@ export function PaymentsPage() {
                             </span>
                             <StatusBadge status={tx.payment_type} />
                             <StatusBadge status={tx.decision_status} />
-                            {tx.is_rollback_payment && (
-                              <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--status-rollback-bg)] text-[var(--status-rollback-fg)]">
-                                Rollback
-                              </span>
-                            )}
                           </div>
                           <span
                             className={`text-[14px] font-semibold tabular-nums ${
@@ -1602,11 +1565,6 @@ export function PaymentsPage() {
                     <StatusBadge status={txDetail.transaction.payment_type} />
                     <StatusBadge status={txDetail.transaction.decision_status} />
                     <StatusBadge status={txDetail.transaction.attribution_status} />
-                    {txDetail.transaction.is_rollback_payment && (
-                      <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-[var(--status-rollback-bg)] text-[var(--status-rollback-fg)]">
-                        Rollback Payment
-                      </span>
-                    )}
                   </div>
                 </div>
 
@@ -2060,11 +2018,6 @@ export function PaymentsPage() {
                             <td className="px-3 py-2">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 {sr.attribution_status && <StatusBadge status={sr.attribution_status} />}
-                                {sr.is_rollback_payment && (
-                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--status-rollback-bg)] text-[var(--status-rollback-fg)]">
-                                    Rollback
-                                  </span>
-                                )}
                                 {sr.attributed_owner_name && (
                                   <span className="text-[var(--text-secondary)]">
                                     {sr.attributed_owner_name}

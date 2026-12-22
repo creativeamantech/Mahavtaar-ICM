@@ -13,6 +13,7 @@ import {
   ShieldCheck,
   Unlock,
   UploadCloud,
+  UserCheck,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { ApiRequestError, apiRequest, generateIdempotencyKey } from '../../lib/api';
@@ -111,6 +112,8 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
   const [settleOpen, setSettleOpen] = useState(false);
   const [settleAmount, setSettleAmount] = useState('');
   const [settleNotes, setSettleNotes] = useState('');
+  const [reopenOpen, setReopenOpen] = useState(false);
+  const [reopenReason, setReopenReason] = useState('');
 
   const loadDetail = useCallback(async () => {
     if (!caseId) return;
@@ -388,6 +391,30 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
     onUpdated?.();
   };
 
+  const handleReopenSettled = async () => {
+    if (!detail) return;
+    if (reopenReason.trim().length < 5) {
+      pushToast({ kind: 'error', title: 'Reopening reason must be at least 5 characters' });
+      return;
+    }
+    const res = await apiRequest(`/cases/${detail.case.id}/reopen-settled`, {
+      method: 'POST',
+      body: { reason: reopenReason.trim() },
+      idempotencyKey: generateIdempotencyKey(),
+    });
+    pushToast({
+      kind: 'success',
+      title: 'Settled case explicitly reopened',
+      message: 'Active settlement deactivated and case unlocked with audit trail.',
+      requestId: res.requestId,
+    });
+    setReopenOpen(false);
+    setReopenReason('');
+    notifyQueuesUpdated();
+    await loadDetail();
+    onUpdated?.();
+  };
+
   const c = detail?.case;
   const workflowCount = (detail?.release_requests?.length ?? 0) + (detail?.transfer_requests?.length ?? 0);
   const casePayments = detail?.payments ?? [];
@@ -499,47 +526,65 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
             </div>
           </div>
 
-          {(detail?.rollback_case || (isManagement && c.case_status === 'ALREADY_PAID' && c.settlement_status === 'CONFIRMED_SETTLED')) && (
+          {((detail?.reassignment_history && detail.reassignment_history.length > 0) ||
+            (isManagement && (c.case_status === 'ALREADY_PAID' || c.settlement_status === 'CONFIRMED_SETTLED'))) && (
             <div
               style={{
-                backgroundColor: 'var(--status-rollback-bg)',
-                color: 'var(--status-rollback-fg)',
+                backgroundColor: 'var(--brand-tint)',
+                color: 'var(--text-primary)',
                 borderColor: 'var(--border-default)',
               }}
               className="p-3.5 rounded-[8px] border flex flex-wrap items-center justify-between gap-3 text-[12px]"
             >
               <div className="min-w-0 flex items-start gap-2">
-                <RotateCcw className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <UserCheck className="w-4 h-4 shrink-0 mt-0.5 text-[var(--brand-primary)]" aria-hidden="true" />
                 <div>
-                  {detail?.rollback_case ? (
+                  {detail?.reassignment_history && detail.reassignment_history.length > 0 ? (
                     <>
                       <div className="font-semibold">
-                        Rollback {detail.rollback_case.rollback_code} ({detail.rollback_case.rollback_status})
+                        Reassigned Paid Case · {detail.reassignment_history[0].reassignment_code}
                       </div>
-                      <div className="opacity-90 mt-0.5">
-                        Rollback executive: {detail.rollback_case.rollback_executive_name ?? 'Assigned'} · Original credit ({detail.rollback_case.original_owner_name ?? 'Historical'}) preserved unchanged.
+                      <div className="text-[var(--text-secondary)] mt-0.5">
+                        Assigned to {detail.reassignment_history[0].new_executive_name ?? 'Executive'} ({detail.reassignment_history[0].new_executive_code ?? ''}) on {detail.reassignment_history[0].reassigned_date_ist}. Historical DAC credit remains with prior owner(s).
                       </div>
                     </>
                   ) : (
                     <>
-                      <div className="font-semibold">Eligible for Post-Settlement Rollback</div>
-                      <div className="opacity-90 mt-0.5">
-                        Confirmed settled case can be assigned for Rollback without altering original executive credit.
+                      <div className="font-semibold">Previously Paid Case</div>
+                      <div className="text-[var(--text-secondary)] mt-0.5">
+                        Management can reassign this Paid case for additional follow-up collection without altering historical DAC or settlement status.
                       </div>
                     </>
                   )}
                 </div>
               </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => {
-                  onClose();
-                  navigate(`/rollback?caseId=${c.id}`);
-                }}
-              >
-                Open Rollback Register
-              </Button>
+              {isManagement && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {c.settlement_status === 'CONFIRMED_SETTLED' && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      iconLeft={<Unlock className="w-3.5 h-3.5" aria-hidden="true" />}
+                      onClick={() => {
+                        setReopenReason('');
+                        setReopenOpen(true);
+                      }}
+                    >
+                      Reopen Settled
+                    </Button>
+                  )}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      onClose();
+                      navigate(`/reassign-paid-cases?caseId=${c.id}`);
+                    }}
+                  >
+                    Reassign Paid Case
+                  </Button>
+                </div>
+              )}
             </div>
           )}
 
@@ -597,28 +642,105 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
 
           {/* Loan Financial Values (Exact Decimal INR) */}
           <div className="border border-[var(--border-default)] rounded-[8px] overflow-hidden">
-            <div className="px-4 py-2.5 bg-[var(--bg-subtle)] border-b border-[var(--border-default)] text-[12px] font-semibold text-[var(--text-muted)]">
-              Loan Financial Values (Exact INR)
+            <div className="px-4 py-2.5 bg-[var(--bg-subtle)] border-b border-[var(--border-default)] text-[12px] font-semibold text-[var(--text-muted)] flex flex-wrap justify-between gap-2">
+              <span>Loan Financial Values (Exact INR)</span>
+              <span className="font-normal">Approx. Foreclosure = POS + BCC + Penal</span>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-default)]">
+            <div className="grid grid-cols-1 sm:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-default)]">
               <div className="p-3.5">
-                <div className="text-[12px] text-[var(--text-muted)]">EMI Amount</div>
-                <div className="text-[16px] font-semibold tabular-nums mt-0.5">{formatINR(c.emi_amount)}</div>
+                <div className="text-[11px] text-[var(--text-muted)]">EMI Amount</div>
+                <div className="text-[15px] font-semibold tabular-nums mt-0.5">{formatINR(c.emi_amount)}</div>
               </div>
               <div className="p-3.5">
-                <div className="text-[12px] text-[var(--text-muted)]">Principal Outstanding (POS)</div>
-                <div className="text-[16px] font-semibold tabular-nums mt-0.5 text-[var(--brand-primary)]">
+                <div className="text-[11px] text-[var(--text-muted)]">Principal Outstanding</div>
+                <div className="text-[15px] font-semibold tabular-nums mt-0.5 text-[var(--brand-primary)]">
                   {formatINR(c.principal_outstanding)}
                 </div>
               </div>
               <div className="p-3.5">
-                <div className="text-[12px] text-[var(--text-muted)]">Approx. Foreclosure</div>
-                <div className="text-[16px] font-semibold tabular-nums mt-0.5">
+                <div className="text-[11px] text-[var(--text-muted)]">BCC Pending</div>
+                <div className="text-[15px] font-semibold tabular-nums mt-0.5">{formatINR(c.bcc_pending ?? '0.00')}</div>
+              </div>
+              <div className="p-3.5">
+                <div className="text-[11px] text-[var(--text-muted)]">Penal Pending</div>
+                <div className="text-[15px] font-semibold tabular-nums mt-0.5">{formatINR(c.penal_pending ?? '0.00')}</div>
+              </div>
+              <div className="p-3.5">
+                <div className="text-[11px] text-[var(--text-muted)]">Approx. Foreclosure</div>
+                <div className="text-[15px] font-semibold tabular-nums mt-0.5">
                   {formatINR(c.approximate_foreclosure_amount)}
                 </div>
               </div>
             </div>
           </div>
+
+          {detail?.emi_analytics && (
+            <div className="border border-[var(--border-default)] rounded-[8px] overflow-hidden">
+              <div className="px-4 py-2.5 bg-[var(--bg-subtle)] border-b border-[var(--border-default)] text-[12px] font-semibold text-[var(--text-muted)] flex flex-wrap justify-between gap-2">
+                <span>Total Payment &amp; EMI Resolution (Main vs Team)</span>
+                <span className="font-mono text-[var(--text-primary)] tabular-nums">
+                  Total EMI: {detail.emi_analytics.total_emis} ({detail.emi_analytics.full_emis_paid} / {detail.emi_analytics.required_emis} full)
+                </span>
+              </div>
+              <div className="p-3.5 grid grid-cols-2 sm:grid-cols-4 gap-3 text-[12px] bg-[var(--bg-canvas)]">
+                <div>
+                  <span className="text-[var(--text-muted)] block">DAC Paid</span>
+                  <span className="font-semibold tabular-nums" style={{ color: 'var(--pay-dac)' }}>
+                    {formatINR(detail.emi_analytics.dac_paid)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)] block">ECS Paid</span>
+                  <span className="font-semibold tabular-nums" style={{ color: 'var(--pay-ecs)' }}>
+                    {formatINR(detail.emi_analytics.ecs_paid)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)] block">SPECIAL Paid</span>
+                  <span className="font-semibold tabular-nums" style={{ color: 'var(--pay-special)' }}>
+                    {formatINR(detail.emi_analytics.special_paid)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)] block">Total Paid (DAC+ECS+Spec)</span>
+                  <span className="font-semibold tabular-nums text-[var(--text-primary)]">
+                    {formatINR(detail.emi_analytics.total_paid_amount)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)] block">Remaining POS</span>
+                  <span className="font-semibold tabular-nums text-[var(--text-primary)]">
+                    {formatINR(detail.emi_analytics.remaining_pos)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)] block">Remaining Foreclosure</span>
+                  <span className="font-semibold tabular-nums text-[var(--text-primary)]">
+                    {formatINR(detail.emi_analytics.remaining_foreclosure)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)] block">Main Paid / Rollback</span>
+                  <span className="font-semibold text-[var(--text-primary)]">
+                    {detail.emi_analytics.qualifies_main_paid ? 'Paid YES' : 'Paid NO'} ·{' '}
+                    {detail.emi_analytics.qualifies_main_rollback ? 'RB YES' : 'RB NO'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[var(--text-muted)] block">
+                    Team / {detail.emi_analytics.next_emi_step ? `${detail.emi_analytics.next_emi_step} EMI Short` : 'Shortfall'}
+                  </span>
+                  <span className="font-semibold tabular-nums text-[var(--text-primary)]">
+                    {detail.emi_analytics.qualifies_team_paid ? 'YES' : 'NO'} /{' '}
+                    {detail.emi_analytics.qualifies_team_rollback ? 'RB' : '—'}
+                    {detail.emi_analytics.total_next_shortfall !== '0.00'
+                      ? ` · ${formatINR(detail.emi_analytics.total_next_shortfall)}`
+                      : ''}
+                  </span>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Latest Feedback & Metadata */}
           <div className="text-[13px] border border-[var(--border-default)] rounded-[8px] p-4 flex flex-col gap-2">
@@ -693,6 +815,35 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
               </div>
             </div>
           </div>
+
+          {detail.emi_analytics && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-subtle)]/40 text-[12px]">
+              <div>
+                <div className="text-[11px] text-[var(--text-muted)]">Total Paid (DAC+ECS+SPECIAL)</div>
+                <div className="text-[14px] font-semibold tabular-nums text-[var(--text-primary)] mt-0.5">
+                  {formatINR(detail.emi_analytics.total_paid_amount)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-[var(--text-muted)]">Remaining POS (POS − Total)</div>
+                <div className="text-[14px] font-semibold tabular-nums text-[var(--text-primary)] mt-0.5">
+                  {formatINR(detail.emi_analytics.remaining_pos)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-[var(--text-muted)]">Remaining FC (FC − Total)</div>
+                <div className="text-[14px] font-semibold tabular-nums text-[var(--text-primary)] mt-0.5">
+                  {formatINR(detail.emi_analytics.remaining_foreclosure)}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-[var(--text-muted)]">Total EMI (Total / EMI)</div>
+                <div className="text-[14px] font-semibold tabular-nums text-[var(--brand-primary)] mt-0.5">
+                  {detail.emi_analytics.total_emis} EMI ({detail.emi_analytics.full_emis_paid} full)
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Management Settlement & Workbench Bar */}
           {isManagement && (
@@ -857,6 +1008,41 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {detail.reassignment_history && detail.reassignment_history.length > 0 && (
+            <div className="pt-3 border-t border-[var(--border-default)] flex flex-col gap-2.5">
+              <div className="text-[12px] font-semibold text-[var(--text-muted)]">
+                Paid Case Reassignment History ({detail.reassignment_history.length})
+              </div>
+              {detail.reassignment_history.map((rh) => (
+                <div
+                  key={rh.id}
+                  className="p-3.5 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[12px] flex flex-col gap-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-[var(--brand-primary)]">
+                      {rh.reassignment_code}
+                    </span>
+                    <span className="text-[var(--text-muted)] tabular-nums">
+                      {rh.reassigned_date_ist} · {rh.reassigned_time_ist}
+                    </span>
+                  </div>
+                  <div className="text-[var(--text-primary)] font-medium">
+                    {rh.previous_executive_name
+                      ? `${rh.previous_executive_name} (${rh.previous_executive_code ?? ''})`
+                      : 'Unassigned'}{' '}
+                    → {rh.new_executive_name} ({rh.new_executive_code})
+                  </div>
+                  <div className="text-[var(--text-secondary)]">Reason: {rh.reason}</div>
+                  <div className="text-[11px] font-mono text-[var(--text-muted)] flex flex-wrap gap-3">
+                    <span>Prev Ref: {rh.previous_ownership_history_id ? `OH-${rh.previous_ownership_history_id}` : '—'}</span>
+                    <span>New Ref: OH-{rh.new_ownership_history_id}</span>
+                    <span>By: {rh.reassigned_by_name}</span>
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </div>
@@ -1291,6 +1477,45 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
               className="focus-ring px-3 py-2 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
             />
           </div>
+        </div>
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={reopenOpen && Boolean(c)}
+        onClose={() => {
+          setReopenOpen(false);
+          setReopenReason('');
+        }}
+        onConfirm={handleReopenSettled}
+        title="Explicitly Reopen Confirmed Settled Case"
+        description="Reassignment never reopens confirmed settled cases automatically. Confirming this Management action deactivates the active settlement record, unlocks the case, and records an audit entry."
+        confirmLabel="Confirm Reopen Case"
+        confirmVariant="danger"
+        impactSummary={
+          c
+            ? [
+                { label: 'Agreement ID', value: c.agreement_id },
+                { label: 'Current Status', value: `${c.case_status} (${c.settlement_status})` },
+                {
+                  label: 'New Status',
+                  value: c.current_owner_id ? 'ACTIVE (Unlocked)' : 'READY_TO_ASSIGN (Unlocked)',
+                },
+              ]
+            : undefined
+        }
+      >
+        <div className="flex flex-col gap-1">
+          <label htmlFor="cd-reopen-reason" className="text-[12px] font-medium text-[var(--text-secondary)]">
+            Mandatory Reopening Reason (min 5 characters) *
+          </label>
+          <textarea
+            id="cd-reopen-reason"
+            rows={2}
+            value={reopenReason}
+            onChange={(e) => setReopenReason(e.target.value)}
+            placeholder="Explain why additional collection requires reopening this confirmed settled case…"
+            className="focus-ring px-3 py-2 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+          />
         </div>
       </ConfirmDialog>
     </Drawer>

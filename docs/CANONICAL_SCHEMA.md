@@ -39,20 +39,18 @@ All tables use `InnoDB`, `utf8mb4_unicode_ci`, UTC `DATETIME(6)` timestamps, and
 | | `transfer_requests` | — | Peer-to-peer and direct reassignment batch header. |
 | | `transfer_request_items` | Covers `transfer_request_cases` (M4) | Case line items + `case_row_version` optimistic check per transfer batch. |
 | **Payments & Settlement** | `payment_upload_batches` | — | Payment CSV/TSV batches + duplicate hash guard. |
-| | `payment_import_rows` | — | Parsed payment rows including optional `raw_decision` (`C2`) and rollback attribution (`R3`). |
+| | `payment_import_rows` | — | Parsed payment rows including optional `raw_decision` (`C2`). |
 | | `payment_import_errors` | — | Row-level timestamp/amount/duplicate payment errors. |
-| | `payment_transactions` | — | Ledger transactions separated by `DAC`, `ECS`, `SPECIAL` + `is_rollback_payment` (`R3–R5`). |
-| | `payment_attributions` | — | Timestamp-matched owner records (`ATTRIBUTED`, `ATTRIBUTED_ROLLBACK`, `ALREADY_PAID_NO_OWNER`, `EXCEPTION_*`, `MANUAL_RESOLVED`). |
+| | `payment_transactions` | — | Ledger transactions separated by `DAC`, `ECS`, `SPECIAL` attributed by ownership timestamp. |
+| | `payment_attributions` | — | Timestamp-matched owner records (`ATTRIBUTED`, `ALREADY_PAID_NO_OWNER`, `EXCEPTION_*`, `MANUAL_RESOLVED`). |
 | | `payment_decisions` | — | Audit log of `PAID` / `UNPAID` / `REVERSED` decisions (upload-time or workbench). |
 | | `payment_reversals` | — | Linked reversal events (`PAID -> REVERSED`). |
 | | `case_settlements` | — | Explicit Management settlement confirmations (`ALREADY_PAID` + `is_locked = 1`). |
-| **Rollback** | `rollback_cases` | — | Isolated post-settlement rollback workflow preserving original credit snapshot. |
-| | `rollback_assignments` | — | Rollback executive assignment intervals `[assigned_at, released_at)` (`R3`). |
-| | `rollback_history` | — | Rollback state transitions and remarks audit. |
+| **Reassign Paid Cases** | `paid_case_reassignments` | Replaces Rollback | Immutable Management reassignment history of previously Paid cases (`reassignment_code`, previous/new executive & ownership refs, reason, timestamp). |
 | **Reporting & Ops** | `dashboard_reconciliation_logs` | — | Periodic & manual invariant check results (`cron.php` + `/dashboard/reconcile`). |
 | | `report_bookmarks` | — | Saved collection report filters. |
 | | `export_logs` | — | Audited CSV export history. |
-| | `notifications` | *M4 addition* | Role-scoped workflow alerts (releases, transfers, attributions, rollbacks). |
+| | `notifications` | *M4 addition* | Role-scoped workflow alerts (releases, transfers, attributions, reassignments). |
 | | `idempotency_keys` | — | Replay-safe mutation store keyed by org, route, and `Idempotency-Key`. |
 | | `audit_logs` | — | Append-only immutable audit trail across every domain mutation. |
-| | `schema_migrations` | — | Tracks applied SQL migration filenames (`001`..`008`). |
+| | `schema_migrations` | — | Tracks applied SQL migration filenames (`001`..`009`). |

@@ -19,17 +19,19 @@ use Mahavtaar\Controllers\AllocationsController;
 use Mahavtaar\Controllers\AllocationStrategiesController;
 use Mahavtaar\Controllers\AuthController;
 use Mahavtaar\Controllers\CasesController;
+use Mahavtaar\Controllers\ClientBucketRulesController;
 use Mahavtaar\Controllers\ClientsController;
 use Mahavtaar\Controllers\DashboardController;
 use Mahavtaar\Controllers\HealthController;
 use Mahavtaar\Controllers\ImportsController;
 use Mahavtaar\Controllers\IntelligenceController;
 use Mahavtaar\Controllers\PaymentsController;
+use Mahavtaar\Controllers\ReassignPaidCasesController;
 use Mahavtaar\Controllers\ReleasesController;
 use Mahavtaar\Controllers\ReportsController;
-use Mahavtaar\Controllers\RollbackController;
 use Mahavtaar\Controllers\SavedViewsController;
 use Mahavtaar\Controllers\SearchController;
+use Mahavtaar\Controllers\TargetsController;
 use Mahavtaar\Controllers\TransfersController;
 use Mahavtaar\Controllers\UsersController;
 use Mahavtaar\Support\Http;
@@ -65,10 +67,12 @@ try {
     if ($method === 'POST' && $route === '/auth/logout') AuthController::logout($pdo);
     if ($method === 'PATCH' && $route === '/auth/preferences') AuthController::updatePreferences($pdo);
 
-    // Clients
+    // Clients & Bucket Rules
     if ($method === 'GET' && $route === '/clients') ClientsController::index($pdo);
     if ($method === 'POST' && $route === '/clients') ClientsController::create($pdo);
     if ($method === 'PATCH' && preg_match('#^/clients/(\d+)$#', $route, $m) === 1) ClientsController::update($pdo, (int)$m[1]);
+    if ($method === 'GET' && preg_match('#^/clients/(\d+)/bucket-rules$#', $route, $m) === 1) ClientBucketRulesController::index($pdo, (int)$m[1]);
+    if ($method === 'PUT' && preg_match('#^/clients/(\d+)/bucket-rules$#', $route, $m) === 1) ClientBucketRulesController::update($pdo, (int)$m[1]);
 
     // Users
     if ($method === 'GET' && $route === '/users') UsersController::index($pdo);
@@ -87,6 +91,7 @@ try {
     if ($method === 'POST' && preg_match('#^/cases/(\d+)/lock$#', $route, $m) === 1) CasesController::toggleLock($pdo, (int)$m[1], true);
     if ($method === 'POST' && preg_match('#^/cases/(\d+)/unlock$#', $route, $m) === 1) CasesController::toggleLock($pdo, (int)$m[1], false);
     if ($method === 'POST' && preg_match('#^/cases/(\d+)/settle$#', $route, $m) === 1) PaymentsController::settleCase($pdo, (int)$m[1]);
+    if ($method === 'POST' && preg_match('#^/cases/(\d+)/reopen-settled$#', $route, $m) === 1) ReassignPaidCasesController::reopenSettled($pdo, (int)$m[1]);
 
     // Phase 2: Imports
     if ($method === 'GET' && $route === '/imports') ImportsController::index($pdo);
@@ -160,20 +165,21 @@ try {
     if ($method === 'POST' && preg_match('#^/payments/(\d+)/resolve-attribution$#', $route, $m) === 1) PaymentsController::resolveAttribution($pdo, (int)$m[1]);
     if ($method === 'POST' && preg_match('#^/payments/(\d+)/reverse$#', $route, $m) === 1) PaymentsController::reverse($pdo, (int)$m[1]);
 
-    // Phase 6: Rollback Management
-    if ($method === 'GET' && $route === '/rollback') RollbackController::index($pdo);
-    if ($method === 'GET' && $route === '/rollback/eligible-cases') RollbackController::eligibleCases($pdo);
-    if ($method === 'POST' && $route === '/rollback/assign') RollbackController::assign($pdo);
-    if ($method === 'GET' && preg_match('#^/rollback/(\d+)$#', $route, $m) === 1) RollbackController::show($pdo, (int)$m[1]);
-    if ($method === 'POST' && preg_match('#^/rollback/(\d+)/reassign$#', $route, $m) === 1) RollbackController::reassign($pdo, (int)$m[1]);
-    if ($method === 'POST' && preg_match('#^/rollback/(\d+)/update-status$#', $route, $m) === 1) RollbackController::updateStatus($pdo, (int)$m[1]);
-    if ($method === 'POST' && preg_match('#^/rollback/(\d+)/close$#', $route, $m) === 1) RollbackController::close($pdo, (int)$m[1]);
-    if ($method === 'POST' && preg_match('#^/rollback/(\d+)/reverse-payment$#', $route, $m) === 1) RollbackController::reversePayment($pdo, (int)$m[1]);
+    // Phase 6: Reassign Paid Cases (Management-only, immutable attribution)
+    if ($method === 'GET' && $route === '/reassign-paid-cases/eligible') ReassignPaidCasesController::eligible($pdo);
+    if ($method === 'GET' && $route === '/reassign-paid-cases/history') ReassignPaidCasesController::history($pdo);
+    if ($method === 'GET' && $route === '/reassign-paid-cases/history/export') ReassignPaidCasesController::exportHistory($pdo);
+    if ($method === 'POST' && $route === '/reassign-paid-cases/preview') ReassignPaidCasesController::preview($pdo);
+    if ($method === 'POST' && $route === '/reassign-paid-cases/commit') ReassignPaidCasesController::commit($pdo);
 
-    // Phase 7: Dashboard Hierarchy, Intelligence & 22 Collection Reports
+    // Phase 7: Dashboard Hierarchy, Targets, Intelligence & 28 Collection Reports
     if ($method === 'GET' && $route === '/dashboard/management') DashboardController::management($pdo);
     if ($method === 'POST' && $route === '/dashboard/reconcile') DashboardController::reconcile($pdo);
     if ($method === 'GET' && $route === '/dashboard/employee') DashboardController::employee($pdo);
+    if ($method === 'GET' && $route === '/targets') TargetsController::index($pdo);
+    if ($method === 'POST' && $route === '/targets') TargetsController::create($pdo);
+    if ($method === 'PATCH' && preg_match('#^/targets/(\d+)$#', $route, $m) === 1) TargetsController::update($pdo, (int)$m[1]);
+    if ($method === 'DELETE' && preg_match('#^/targets/(\d+)$#', $route, $m) === 1) TargetsController::remove($pdo, (int)$m[1]);
     if ($method === 'GET' && $route === '/intelligence') IntelligenceController::index($pdo);
     if ($method === 'GET' && $route === '/reports/catalog') ReportsController::catalog($pdo);
     if ($method === 'GET' && preg_match('#^/reports/([a-z0-9_]+)/export$#', $route, $m) === 1) ReportsController::exportCsv($pdo, $m[1]);

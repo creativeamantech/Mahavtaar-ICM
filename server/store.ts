@@ -10,8 +10,6 @@ export type CaseStatus =
   | 'RELEASE_REQUESTED'
   | 'READY_TO_ASSIGN'
   | 'ALREADY_PAID'
-  | 'ROLLBACK_ASSIGNED'
-  | 'ROLLBACK_CLOSED'
   | 'RESTRICTED';
 
 export type SettlementStatus =
@@ -29,7 +27,7 @@ export type AssignmentType =
   | 'SHUFFLE_REDISTRIBUTION'
   | 'TRANSFER_ACCEPTED'
   | 'MANAGEMENT_REASSIGN'
-  | 'ROLLBACK_ASSIGN';
+  | 'REASSIGN_PAID_CASE';
 
 export interface OrganizationRecord {
   id: number;
@@ -89,6 +87,8 @@ export interface CaseRecord {
   bucket: string;
   emi_amount: string;
   principal_outstanding: string;
+  bcc_pending: string;
+  penal_pending: string;
   approximate_foreclosure_amount: string;
   current_owner_id: number | null;
   case_status: CaseStatus;
@@ -468,7 +468,6 @@ export type PaymentType = 'DAC' | 'ECS' | 'SPECIAL';
 export type PaymentDecisionStatus = 'PENDING_REVIEW' | 'PAID' | 'UNPAID' | 'REVERSED';
 export type AttributionStatus =
   | 'ATTRIBUTED'
-  | 'ATTRIBUTED_ROLLBACK'
   | 'ALREADY_PAID_NO_OWNER'
   | 'EXCEPTION_NO_OWNER'
   | 'EXCEPTION_AMBIGUOUS'
@@ -525,8 +524,6 @@ export interface PaymentImportRowRecord {
   attribution_status: AttributionStatus | null;
   attributed_owner_id: number | null;
   ownership_history_id: number | null;
-  is_rollback_payment: boolean;
-  rollback_case_id: number | null;
   payment_idempotency_key: string | null;
   action_type: 'IMPORT' | 'DUPLICATE' | 'ERROR';
   raw_json: Record<string, string>;
@@ -567,8 +564,6 @@ export interface PaymentTransactionRecord {
   attribution_status: AttributionStatus;
   attributed_owner_id: number | null;
   ownership_history_id: number | null;
-  is_rollback_payment: boolean;
-  rollback_case_id: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -626,79 +621,35 @@ export interface CaseSettlementRecord {
   is_active: boolean;
 }
 
-// Phase 6: Rollback Management
-export type RollbackStatus =
-  | 'ROLLBACK_ASSIGNED'
-  | 'IN_PROGRESS'
-  | 'ESCALATED'
-  | 'ROLLBACK_CLOSED';
-
-export type RollbackClosureOutcome =
-  | 'RECOVERED'
-  | 'VALIDATED_NO_RECOVERY'
-  | 'REVERSAL_TRIGGERED'
-  | 'CLOSED_OTHER';
-
-export interface RollbackCaseRecord {
+// Phase 6 Replacement: Reassign Paid Cases (Management-Only, Immutable Attribution)
+export interface PaidCaseReassignmentRecord {
   id: number;
+  reassignment_code: string;
   organization_id: number;
   client_id: number;
   case_id: number;
-  cycle_no: number;
-  rollback_code: string;
-  original_owner_id: number | null;
-  original_ownership_history_id: number | null;
-  original_payment_transaction_id: number | null;
-  original_payment_amount: string;
-  original_payment_type: PaymentType;
-  original_credit_snapshot_json: Record<string, unknown>;
-  rollback_status: RollbackStatus;
-  current_rollback_executive_id: number | null;
-  rollback_assigned_at: string;
-  rollback_closed_at: string | null;
-  rollback_remarks: string;
-  closure_outcome: RollbackClosureOutcome | null;
-  closure_notes: string | null;
-  assigned_by: number;
-  closed_by: number | null;
-  is_active: boolean;
+  agreement_id: string;
+  previous_executive_id: number | null;
+  new_executive_id: number;
+  reassigned_by: number;
+  reassigned_at: string;
+  reassigned_date_ist: string;
+  reassigned_time_ist: string;
+  reason: string;
+  previous_ownership_history_id: number | null;
+  new_ownership_history_id: number;
+  settlement_status_snapshot: SettlementStatus;
+  case_status_snapshot: CaseStatus;
   created_at: string;
-  updated_at: string;
 }
 
-export interface RollbackAssignmentRecord {
-  id: number;
-  organization_id: number;
-  client_id: number;
-  rollback_case_id: number;
-  case_id: number;
-  rollback_executive_id: number;
-  assigned_by: number;
-  assigned_at: string;
-  released_at: string | null;
-  remarks: string;
-  is_active: boolean;
-}
-
-export interface RollbackHistoryRecord {
-  id: number;
-  organization_id: number;
-  client_id: number;
-  rollback_case_id: number;
-  case_id: number;
-  event_type:
-    | 'ROLLBACK_ASSIGNED'
-    | 'ROLLBACK_REASSIGNED'
-    | 'STATUS_UPDATED'
-    | 'REMARK_ADDED'
-    | 'REVERSAL_LINKED'
-    | 'ROLLBACK_CLOSED';
-  from_status: string | null;
-  to_status: string;
-  actor_id: number;
-  remarks: string;
-  metadata_json: Record<string, unknown> | null;
-  created_at: string;
+export function formatIstDateTimeParts(utcIso: string): { dateIst: string; timeIst: string } {
+  const ms = Date.parse(utcIso);
+  const safeMs = Number.isFinite(ms) ? ms : Date.now();
+  const ist = new Date(safeMs + 330 * 60 * 1000);
+  const dateIst = ist.toISOString().slice(0, 10);
+  const timeIst = `${ist.toISOString().slice(11, 19)} IST`;
+  return { dateIst, timeIst };
 }
 
 export interface CaseStatusHistoryRecord {
@@ -726,6 +677,47 @@ export interface NotificationRecord {
   is_read: boolean;
   read_at: string | null;
   created_at: string;
+}
+
+export interface ClientBucketRuleRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  bucket_code: string;
+  display_label: string;
+  required_emis: number;
+  main_min_emis: number;
+  team_min_emis: number;
+  rollback_min_emis: number;
+  main_allows_pos_clear: boolean;
+  team_allows_pos_clear: boolean;
+  main_rollback_allows_pos_clear: boolean;
+  team_rollback_allows_pos_clear: boolean;
+  settlement_counts_for_main: boolean;
+  settlement_counts_for_team: boolean;
+  rollback_excludes_settlement: boolean;
+  foreclosure_counts_for_main: boolean;
+  foreclosure_counts_for_team: boolean;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MonthlyTargetRecord {
+  id: number;
+  organization_id: number;
+  client_id: number | null;
+  bucket_code: string | null;
+  target_name: string;
+  target_month: string;
+  target_percentage: string;
+  start_date: string;
+  end_date: string;
+  target_scope: 'MAIN' | 'TEAM' | 'BOTH';
+  is_active: boolean;
+  created_by: number;
+  created_at: string;
+  updated_at: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -769,6 +761,37 @@ export function sumDecimalStrings(values: string[]): string {
   return `${neg ? '-' : ''}${w.toString()}.${f}`;
 }
 
+export function computeApproxForeclosure(pos: string, bcc: string, penal: string): string {
+  return sumDecimalStrings([pos, bcc, penal]);
+}
+
+export function normalizeBucketCode(raw: string): string {
+  const s = String(raw ?? '').trim().toUpperCase().replace(/\s+/g, '_');
+  if (!s) return 'B1';
+  if (s === '0' || s === 'X' || s === 'B0' || s === 'BX' || s === 'BUCKET_0' || s === 'BUCKET_X') return 'B0';
+  if (s === '1' || s === 'B1' || s === 'BUCKET_1') return 'B1';
+  if (s === '2' || s === 'B2' || s === 'BUCKET_2') return 'B2';
+  if (s === '3' || s === 'B3' || s === 'BUCKET_3') return 'B3';
+  if (s === '4' || s === 'B4' || s === 'BUCKET_4') return 'B4';
+  if (s === '5' || s === 'B5' || s === 'BUCKET_5') return 'B5';
+  if (s === '6' || s === 'B6' || s === 'B6+' || s.startsWith('B6') || s === 'NPA' || s === 'WO') return 'B6+';
+  if (s.includes('RECOVERY') || s === 'REC') return 'RECOVERY';
+  if (s.includes('CROSS') || s === 'XSELL' || s === 'XS') return 'CROSS_SELL';
+  return s;
+}
+
+export const IDFC_DEFAULT_BUCKETS: Array<{ bucket_code: string; display_label: string; required_emis: number }> = [
+  { bucket_code: 'B0', display_label: 'Bucket X / 0', required_emis: 1 },
+  { bucket_code: 'B1', display_label: 'Bucket 1', required_emis: 2 },
+  { bucket_code: 'B2', display_label: 'Bucket 2', required_emis: 3 },
+  { bucket_code: 'B3', display_label: 'Bucket 3', required_emis: 4 },
+  { bucket_code: 'B4', display_label: 'Bucket 4', required_emis: 5 },
+  { bucket_code: 'B5', display_label: 'Bucket 5', required_emis: 6 },
+  { bucket_code: 'B6+', display_label: 'Bucket 6+ (>5)', required_emis: 6 },
+  { bucket_code: 'RECOVERY', display_label: 'Recovery Pool', required_emis: 1 },
+  { bucket_code: 'CROSS_SELL', display_label: 'Cross-Sell Pool', required_emis: 1 },
+];
+
 // ---------------------------------------------------------------------------
 // Store State & Deterministic Demo Seed (Fixed Seed)
 // ---------------------------------------------------------------------------
@@ -804,11 +827,11 @@ export const store = {
   nextPaymentDecisionId: 1,
   nextPaymentReversalId: 1,
   nextSettlementId: 1,
-  nextRollbackCaseId: 1,
-  nextRollbackAssignmentId: 1,
-  nextRollbackHistoryId: 1,
+  nextPaidCaseReassignmentId: 1,
   nextCaseStatusHistoryId: 1,
   nextNotificationId: 1,
+  nextBucketRuleId: 1,
+  nextTargetId: 1,
   nextSessionId: 1,
   nextAuditId: 1,
 
@@ -1026,15 +1049,55 @@ export const store = {
   paymentDecisions: [] as PaymentDecisionRecord[],
   paymentReversals: [] as PaymentReversalRecord[],
   caseSettlements: [] as CaseSettlementRecord[],
-  rollbackCases: [] as RollbackCaseRecord[],
-  rollbackAssignments: [] as RollbackAssignmentRecord[],
-  rollbackHistory: [] as RollbackHistoryRecord[],
+  paidCaseReassignments: [] as PaidCaseReassignmentRecord[],
   caseStatusHistory: [] as CaseStatusHistoryRecord[],
   notifications: [] as NotificationRecord[],
+  clientBucketRules: [] as ClientBucketRuleRecord[],
+  monthlyTargets: [] as MonthlyTargetRecord[],
   sessions: new Map<string, SessionRecord>(),
   auditLogs: [] as AuditRecord[],
   idempotencyStore: new Map<string, IdempotencyRecord>(),
 };
+
+export function seedDefaultBucketRulesForClient(orgId: number, clientId: number): ClientBucketRuleRecord[] {
+  const created: ClientBucketRuleRecord[] = [];
+  const ts = nowIso();
+  for (const def of IDFC_DEFAULT_BUCKETS) {
+    const existing = store.clientBucketRules.find(
+      (r) => r.organization_id === orgId && r.client_id === clientId && r.bucket_code === def.bucket_code
+    );
+    if (existing) {
+      created.push(existing);
+      continue;
+    }
+    const row: ClientBucketRuleRecord = {
+      id: store.nextBucketRuleId++,
+      organization_id: orgId,
+      client_id: clientId,
+      bucket_code: def.bucket_code,
+      display_label: def.display_label,
+      required_emis: def.required_emis,
+      main_min_emis: 1,
+      team_min_emis: 1,
+      rollback_min_emis: 2,
+      main_allows_pos_clear: true,
+      team_allows_pos_clear: false,
+      main_rollback_allows_pos_clear: true,
+      team_rollback_allows_pos_clear: false,
+      settlement_counts_for_main: true,
+      settlement_counts_for_team: true,
+      rollback_excludes_settlement: true,
+      foreclosure_counts_for_main: true,
+      foreclosure_counts_for_team: true,
+      is_active: true,
+      created_at: ts,
+      updated_at: ts,
+    };
+    store.clientBucketRules.push(row);
+    created.push(row);
+  }
+  return created;
+}
 
 // ---------------------------------------------------------------------------
 // Seed 180 Deterministic Demo Cases + Historical Ownership & Feedback
@@ -1046,8 +1109,16 @@ function seedDemoCases() {
     return rng / 4294967296;
   };
 
-  const cities = ['Indore', 'Bhopal', 'Surat', 'Anand', 'Raipur', 'Nagpur'];
-  const buckets = ['B1', 'B2', 'B3', 'B4', 'B5'];
+  // Weighted city selection so Priority #1..#6 decreasing agreement counts stay deterministic
+  const weightedCities = [
+    'Bhopal', 'Bhopal', 'Bhopal', 'Bhopal', 'Bhopal',
+    'Indore', 'Indore', 'Indore', 'Indore',
+    'Surat', 'Surat', 'Surat',
+    'Nagpur', 'Nagpur',
+    'Anand', 'Anand',
+    'Raipur',
+  ];
+  const weightedBuckets = ['B0', 'B1', 'B1', 'B2', 'B2', 'B3', 'B3', 'B4', 'B5', 'B6+', 'RECOVERY', 'CROSS_SELL'];
   const firstNames = [
     'Ravi', 'Sunita', 'Mohan', 'Kavita', 'Imran', 'Pooja', 'Deepak', 'Lata',
     'Harish', 'Meena', 'Arjun', 'Fatima', 'Sandeep', 'Nisha', 'Rohan', 'Geeta',
@@ -1106,11 +1177,13 @@ function seedDemoCases() {
     const agreementId = String(180100000 + i * 731 + Math.floor(rnd() * 90));
     const customerName = `${firstNames[i % firstNames.length]} ${lastNames[(i * 3) % lastNames.length]}`;
     const mobile = `98${String(26000000 + i * 419 + Math.floor(rnd() * 80)).padStart(8, '0')}`;
-    const city = cities[Math.floor(rnd() * cities.length)];
-    const bucket = buckets[Math.floor(rnd() * buckets.length)];
+    const city = weightedCities[Math.floor(rnd() * weightedCities.length)];
+    const bucket = weightedBuckets[Math.floor(rnd() * weightedBuckets.length)];
     const emiNum = Math.round((4500 + rnd() * 22000) / 100) * 100;
     const posNum = Math.round((45000 + rnd() * 850000) / 100) * 100;
-    const fcNum = Math.round(posNum * 1.045);
+    const bccNum = Math.round((emiNum * 0.12) / 10) * 10;
+    const penalNum = Math.round((posNum * 0.025) / 10) * 10;
+    const fcNum = posNum + bccNum + penalNum;
 
     const roll = rnd();
     const eligiblePool = activeEmployeesByClient[clientId];
@@ -1147,6 +1220,8 @@ function seedDemoCases() {
       bucket,
       emi_amount: emiNum.toFixed(2),
       principal_outstanding: posNum.toFixed(2),
+      bcc_pending: bccNum.toFixed(2),
+      penal_pending: penalNum.toFixed(2),
       approximate_foreclosure_amount: fcNum.toFixed(2),
       current_owner_id: ownerId,
       case_status: status,
@@ -1552,16 +1627,12 @@ function resolveIntervalInStore(
   attribution_status: AttributionStatus;
   attributed_owner_id: number | null;
   ownership_history_id: number | null;
-  is_rollback_payment: boolean;
-  rollback_case_id: number | null;
 } {
   if (!paymentTsIso) {
     return {
       attribution_status: 'EXCEPTION_NO_TIMESTAMP',
       attributed_owner_id: null,
       ownership_history_id: null,
-      is_rollback_payment: false,
-      rollback_case_id: null,
     };
   }
   const pMs = Date.parse(paymentTsIso);
@@ -1570,38 +1641,10 @@ function resolveIntervalInStore(
       attribution_status: 'EXCEPTION_NO_TIMESTAMP',
       attributed_owner_id: null,
       ownership_history_id: null,
-      is_rollback_payment: false,
-      rollback_case_id: null,
     };
   }
 
-  // R3 & R4: Check rollback assignment intervals [assigned_at, released_at) first
-  const rbMatches = store.rollbackAssignments.filter((ra) => {
-    if (ra.case_id !== caseId) return false;
-    const startMs = Date.parse(ra.assigned_at);
-    const endMs = ra.released_at ? Date.parse(ra.released_at) : Number.POSITIVE_INFINITY;
-    return pMs >= startMs && pMs < endMs;
-  });
-  if (rbMatches.length === 1) {
-    return {
-      attribution_status: 'ATTRIBUTED_ROLLBACK',
-      attributed_owner_id: rbMatches[0].rollback_executive_id,
-      ownership_history_id: null,
-      is_rollback_payment: true,
-      rollback_case_id: rbMatches[0].rollback_case_id,
-    };
-  }
-  if (rbMatches.length > 1) {
-    return {
-      attribution_status: 'EXCEPTION_AMBIGUOUS',
-      attributed_owner_id: null,
-      ownership_history_id: null,
-      is_rollback_payment: true,
-      rollback_case_id: rbMatches[0].rollback_case_id,
-    };
-  }
-
-  // R1: Regular ownership half-open interval [assigned_at, released_at)
+  // R1: Ownership half-open interval [assigned_at, released_at)
   const matches = store.ownershipHistory.filter((oh) => {
     if (oh.case_id !== caseId) return false;
     const startMs = Date.parse(oh.assigned_at);
@@ -1613,8 +1656,6 @@ function resolveIntervalInStore(
       attribution_status: 'ATTRIBUTED',
       attributed_owner_id: matches[0].owner_id,
       ownership_history_id: matches[0].id,
-      is_rollback_payment: false,
-      rollback_case_id: null,
     };
   }
   if (matches.length > 1) {
@@ -1622,8 +1663,6 @@ function resolveIntervalInStore(
       attribution_status: 'EXCEPTION_AMBIGUOUS',
       attributed_owner_id: null,
       ownership_history_id: null,
-      is_rollback_payment: false,
-      rollback_case_id: null,
     };
   }
 
@@ -1633,8 +1672,6 @@ function resolveIntervalInStore(
       attribution_status: 'ALREADY_PAID_NO_OWNER',
       attributed_owner_id: null,
       ownership_history_id: null,
-      is_rollback_payment: false,
-      rollback_case_id: null,
     };
   }
 
@@ -1642,8 +1679,6 @@ function resolveIntervalInStore(
     attribution_status: 'EXCEPTION_NO_OWNER',
     attributed_owner_id: null,
     ownership_history_id: null,
-    is_rollback_payment: false,
-    rollback_case_id: null,
   };
 }
 
@@ -1704,8 +1739,6 @@ function seedDemoPhase5() {
       attribution_status: attr.attribution_status,
       attributed_owner_id: attr.attributed_owner_id,
       ownership_history_id: attr.ownership_history_id,
-      is_rollback_payment: attr.is_rollback_payment,
-      rollback_case_id: attr.rollback_case_id,
       created_at: '2026-12-18T09:05:00.000Z',
       updated_at: '2026-12-18T11:30:00.000Z',
     };
@@ -2057,7 +2090,7 @@ function seedDemoPhase5() {
 
   const batchTotal = sumDecimalStrings(store.paymentTransactions.map((t) => t.amount));
   const attributedCount = store.paymentTransactions.filter(
-    (t) => t.attribution_status === 'ATTRIBUTED' || t.attribution_status === 'ATTRIBUTED_ROLLBACK'
+    (t) => t.attribution_status === 'ATTRIBUTED'
   ).length;
   const exceptionCount = store.paymentTransactions.filter((t) =>
     t.attribution_status.startsWith('EXCEPTION_')
@@ -2094,11 +2127,11 @@ function seedDemoPhase5() {
   });
 }
 
-function seedDemoPhase6() {
-  // Ensure we have a distinct settled case (original owner Amit Joshi #4, client 1 or 2)
-  // that enters Rollback Management assigned to Rahul Verma (#2), while keeping the
-  // Phase 5 settled case (ALREADY_PAID) eligible for fresh Rollback Assignment testing.
-  const rbTargetCase = store.cases.find(
+function seedDemoReassignPaidCases() {
+  // Seed 1 previously Paid/Settled case (original owner Amit Joshi #4, client 1 or 2)
+  // reassigned to Rahul Verma (#2) via Reassign Paid Cases while preserving Amit's
+  // historical DAC transaction and CONFIRMED_SETTLED status untouched.
+  const targetCase = store.cases.find(
     (c) =>
       c.organization_id === 1 &&
       c.case_status === 'ACTIVE' &&
@@ -2106,27 +2139,26 @@ function seedDemoPhase6() {
       (c.client_id === 1 || c.client_id === 2) &&
       !store.paymentTransactions.some((pt) => pt.case_id === c.id)
   );
-  if (!rbTargetCase) return;
+  if (!targetCase) return;
 
-  const fcAmt = rbTargetCase.approximate_foreclosure_amount;
-  const txId = store.nextPaymentTxId++;
-  const txCode = `PAY-DEMO-${String(txId).padStart(4, '0')}`;
-  const attr = resolveIntervalInStore(rbTargetCase.id, '2026-12-13T08:15:00.000Z');
-  const origOwnerId = attr.attributed_owner_id ?? 4;
-  const origOhId = attr.ownership_history_id ?? null;
+  const fcAmt = targetCase.approximate_foreclosure_amount;
+  const origTxId = store.nextPaymentTxId++;
+  const origAttr = resolveIntervalInStore(targetCase.id, '2026-12-13T08:15:00.000Z', 'PAID');
+  const origOwnerId = origAttr.attributed_owner_id ?? 4;
+  const prevOhId = origAttr.ownership_history_id ?? null;
 
-  const payTx: PaymentTransactionRecord = {
-    id: txId,
+  store.paymentTransactions.push({
+    id: origTxId,
     organization_id: 1,
-    client_id: rbTargetCase.client_id,
-    case_id: rbTargetCase.id,
-    agreement_id: rbTargetCase.agreement_id,
+    client_id: targetCase.client_id,
+    case_id: targetCase.id,
+    agreement_id: targetCase.agreement_id,
     upload_batch_id: store.paymentBatches[0]?.id ?? null,
-    transaction_code: txCode,
-    source_reference: 'UTR-RB-ORIG-8812',
+    transaction_code: `PAY-DEMO-${String(origTxId).padStart(4, '0')}`,
+    source_reference: 'UTR-ORIG-SETTLED-8812',
     payment_idempotency_key: crypto
       .createHash('sha256')
-      .update(`${rbTargetCase.client_id}|${rbTargetCase.agreement_id}|2026-12-13T08:15:00.000Z|${fcAmt}|DAC|UTR-RB-ORIG-8812`)
+      .update(`${targetCase.client_id}|${targetCase.agreement_id}|2026-12-13T08:15:00.000Z|${fcAmt}|DAC|UTR-ORIG-SETTLED-8812`)
       .digest('hex'),
     amount: fcAmt,
     payment_type: 'DAC',
@@ -2137,25 +2169,22 @@ function seedDemoPhase6() {
     decision_status: 'PAID',
     decision_by: 1,
     decision_at: '2026-12-14T07:00:00.000Z',
-    decision_reason: 'Original full foreclosure receipt attributed to Amit Joshi',
-    attribution_status: attr.attribution_status,
+    decision_reason: 'Original foreclosure DAC receipt attributed to Amit Joshi',
+    attribution_status: origAttr.attribution_status,
     attributed_owner_id: origOwnerId,
-    ownership_history_id: origOhId,
-    is_rollback_payment: false,
-    rollback_case_id: null,
+    ownership_history_id: prevOhId,
     created_at: '2026-12-13T09:00:00.000Z',
     updated_at: '2026-12-14T07:00:00.000Z',
-  };
-  store.paymentTransactions.push(payTx);
+  });
   store.paymentAttributions.push({
     id: store.nextPaymentAttributionId++,
     organization_id: 1,
-    payment_transaction_id: txId,
-    case_id: rbTargetCase.id,
+    payment_transaction_id: origTxId,
+    case_id: targetCase.id,
     previous_owner_id: null,
     attributed_owner_id: origOwnerId,
-    ownership_history_id: origOhId,
-    attribution_status: attr.attribution_status,
+    ownership_history_id: prevOhId,
+    attribution_status: origAttr.attribution_status,
     resolution_reason: null,
     is_active: true,
     attributed_by: 1,
@@ -2164,17 +2193,17 @@ function seedDemoPhase6() {
   store.paymentDecisions.push({
     id: store.nextPaymentDecisionId++,
     organization_id: 1,
-    payment_transaction_id: txId,
+    payment_transaction_id: origTxId,
     previous_decision: 'PENDING_REVIEW',
     new_decision: 'PAID',
-    reason: 'Original full foreclosure receipt verified in nodal account',
+    reason: 'Original foreclosure receipt verified in nodal account',
     decided_by: 1,
     decided_at: '2026-12-14T07:00:00.000Z',
   });
 
-  // Close open ownership interval on settlement
+  // Close Amit Joshi's interval on settlement confirmation
   const openOh = store.ownershipHistory.find(
-    (oh) => oh.case_id === rbTargetCase.id && oh.released_at === null
+    (oh) => oh.case_id === targetCase.id && oh.released_at === null
   );
   if (openOh) {
     openOh.released_at = '2026-12-14T07:05:00.000Z';
@@ -2182,150 +2211,118 @@ function seedDemoPhase6() {
   store.caseSettlements.push({
     id: store.nextSettlementId++,
     organization_id: 1,
-    client_id: rbTargetCase.client_id,
-    case_id: rbTargetCase.id,
+    client_id: targetCase.client_id,
+    case_id: targetCase.id,
     confirmed_paid_total: fcAmt,
     foreclosure_amount: fcAmt,
     settlement_amount: fcAmt,
-    settlement_notes: 'Confirmed settled prior to post-settlement rollback audit.',
+    settlement_notes: 'Confirmed settled prior to follow-up additional fee collection reassignment.',
     confirmed_by: 1,
     confirmed_at: '2026-12-14T07:05:00.000Z',
     is_active: true,
   });
 
-  // Assign rollback to Rahul Verma (#2) while preserving original_owner_id = 4 (Amit Joshi) untouched
-  rbTargetCase.case_status = 'ROLLBACK_ASSIGNED';
-  rbTargetCase.settlement_status = 'CONFIRMED_SETTLED';
-  rbTargetCase.current_owner_id = null;
-  rbTargetCase.is_locked = true;
-  rbTargetCase.updated_at = '2026-12-18T10:30:00.000Z';
-
+  targetCase.case_status = 'ALREADY_PAID';
+  targetCase.settlement_status = 'CONFIRMED_SETTLED';
+  targetCase.is_locked = true;
   store.caseStatusHistory.push({
     id: store.nextCaseStatusHistoryId++,
     organization_id: 1,
-    case_id: rbTargetCase.id,
-    from_status: 'ALREADY_PAID',
-    to_status: 'ROLLBACK_ASSIGNED',
+    case_id: targetCase.id,
+    from_status: 'ACTIVE',
+    to_status: 'ALREADY_PAID',
     changed_by: 1,
-    source_event: 'ROLLBACK_ASSIGNED',
-    remarks: 'Post-settlement rollback assigned to Rahul Verma while preserving original owner credit.',
-    created_at: '2026-12-18T10:30:00.000Z',
+    source_event: 'CASE_SETTLED',
+    remarks: 'Confirmed settled prior to follow-up additional fee collection reassignment.',
+    created_at: '2026-12-14T07:05:00.000Z',
   });
 
-  const origOwner = store.users.find((u) => u.id === origOwnerId);
-  const rbId = store.nextRollbackCaseId++;
-  store.rollbackCases.push({
-    id: rbId,
+  // Management reassigns the Paid case to Rahul Verma (#2) without changing settlement_status or historical credit
+  const reasTs = '2026-12-18T10:30:00.000Z';
+  const newOhId = store.nextOwnershipId++;
+  store.ownershipHistory.push({
+    id: newOhId,
     organization_id: 1,
-    client_id: rbTargetCase.client_id,
-    case_id: rbTargetCase.id,
-    cycle_no: 1,
-    rollback_code: 'RB-DEMO-0001',
-    original_owner_id: origOwnerId,
-    original_ownership_history_id: origOhId,
-    original_payment_transaction_id: txId,
-    original_payment_amount: fcAmt,
-    original_payment_type: 'DAC',
-    original_credit_snapshot_json: {
-      original_owner_id: origOwnerId,
-      original_owner_name: origOwner?.full_name ?? 'Amit Joshi',
-      dac_paid_total: fcAmt,
-      ecs_paid_total: '0.00',
-      special_paid_total: '0.00',
-    },
-    rollback_status: 'ROLLBACK_ASSIGNED',
-    current_rollback_executive_id: 2,
-    rollback_assigned_at: '2026-12-18T10:30:00.000Z',
-    rollback_closed_at: null,
-    rollback_remarks: 'Post-settlement client audit flagged short interest component; verify customer NDC & fee waiver.',
-    closure_outcome: null,
-    closure_notes: null,
-    assigned_by: 1,
-    closed_by: null,
-    is_active: true,
-    created_at: '2026-12-18T10:30:00.000Z',
-    updated_at: '2026-12-18T10:30:00.000Z',
-  });
-
-  store.rollbackAssignments.push({
-    id: store.nextRollbackAssignmentId++,
-    organization_id: 1,
-    client_id: rbTargetCase.client_id,
-    rollback_case_id: rbId,
-    case_id: rbTargetCase.id,
-    rollback_executive_id: 2,
-    assigned_by: 1,
-    assigned_at: '2026-12-18T10:30:00.000Z',
+    client_id: targetCase.client_id,
+    case_id: targetCase.id,
+    owner_id: 2,
+    assigned_at: reasTs,
     released_at: null,
-    remarks: 'Post-settlement client audit flagged short interest component; verify customer NDC & fee waiver.',
-    is_active: true,
+    assignment_type: 'REASSIGN_PAID_CASE',
+    assigned_by: 1,
+    assignment_batch_id: null,
+    transfer_reference: null,
+    release_reference: null,
   });
+  targetCase.current_owner_id = 2;
+  targetCase.updated_at = reasTs;
 
-  store.rollbackHistory.push({
-    id: store.nextRollbackHistoryId++,
+  const { dateIst, timeIst } = formatIstDateTimeParts(reasTs);
+  const reasId = store.nextPaidCaseReassignmentId++;
+  store.paidCaseReassignments.push({
+    id: reasId,
+    reassignment_code: 'REAS-DEMO-0001',
     organization_id: 1,
-    client_id: rbTargetCase.client_id,
-    rollback_case_id: rbId,
-    case_id: rbTargetCase.id,
-    event_type: 'ROLLBACK_ASSIGNED',
-    from_status: 'ALREADY_PAID',
-    to_status: 'ROLLBACK_ASSIGNED',
-    actor_id: 1,
-    remarks: 'Post-settlement client audit flagged short interest component; verify customer NDC & fee waiver.',
-    metadata_json: {
-      rollback_executive_id: 2,
-      original_owner_id: origOwnerId,
-      original_credit_preserved: true,
-    },
-    created_at: '2026-12-18T10:30:00.000Z',
+    client_id: targetCase.client_id,
+    case_id: targetCase.id,
+    agreement_id: targetCase.agreement_id,
+    previous_executive_id: origOwnerId,
+    new_executive_id: 2,
+    reassigned_by: 1,
+    reassigned_at: reasTs,
+    reassigned_date_ist: dateIst,
+    reassigned_time_ist: timeIst,
+    reason: 'Additional recovery required for residual foreclosure fee charges.',
+    previous_ownership_history_id: prevOhId,
+    new_ownership_history_id: newOhId,
+    settlement_status_snapshot: 'CONFIRMED_SETTLED',
+    case_status_snapshot: 'ALREADY_PAID',
+    created_at: reasTs,
   });
 
-  // R3-R5 Demo: New Paid DAC payment received during Rahul Verma's (#2) rollback assignment
-  // -> Credits Rahul Verma (#2) without altering Amit Joshi's (#4) original credit or regular ownership history.
-  const rbPayTs = '2026-12-19T08:15:00.000Z';
-  const rbAttr = resolveIntervalInStore(rbTargetCase.id, rbPayTs, 'PAID');
-  const rbPayId = store.nextPaymentTxId++;
+  // New DAC payment received AFTER reassignment -> attributed via new ownership interval to Rahul Verma (#2)
+  const newPayTs = '2026-12-19T08:15:00.000Z';
+  const newAttr = resolveIntervalInStore(targetCase.id, newPayTs, 'PAID');
+  const newPayId = store.nextPaymentTxId++;
   store.paymentTransactions.push({
-    id: rbPayId,
+    id: newPayId,
     organization_id: 1,
-    client_id: rbTargetCase.client_id,
-    case_id: rbTargetCase.id,
-    agreement_id: rbTargetCase.agreement_id,
+    client_id: targetCase.client_id,
+    case_id: targetCase.id,
+    agreement_id: targetCase.agreement_id,
     upload_batch_id: store.paymentBatches[0]?.id ?? null,
-    transaction_code: `PAY-DEMO-${String(rbPayId).padStart(4, '0')}`,
-    source_reference: 'UTR-RB-NEW-9941',
+    transaction_code: `PAY-DEMO-${String(newPayId).padStart(4, '0')}`,
+    source_reference: 'UTR-REAS-NEW-9941',
     payment_idempotency_key: crypto
       .createHash('sha256')
-      .update(`${rbTargetCase.client_id}|${rbTargetCase.agreement_id}|${rbPayTs}|5400.00|DAC|UTR-RB-NEW-9941`)
+      .update(`${targetCase.client_id}|${targetCase.agreement_id}|${newPayTs}|5400.00|DAC|UTR-REAS-NEW-9941`)
       .digest('hex'),
     amount: '5400.00',
     payment_type: 'DAC',
     raw_payment_date: '2026-12-19',
     raw_payment_time: '13:45:00',
     raw_timestamp_string: '2026-12-19 13:45:00 IST',
-    payment_ts: rbPayTs,
+    payment_ts: newPayTs,
     decision_status: 'PAID',
     decision_by: 1,
     decision_at: '2026-12-19T09:00:00.000Z',
-    decision_reason: 'Rollback differential interest recovery collected via DAC (R3-R5)',
-    attribution_status: rbAttr.attribution_status,
-    attributed_owner_id: rbAttr.attributed_owner_id,
-    ownership_history_id: null,
-    is_rollback_payment: true,
-    rollback_case_id: rbId,
+    decision_reason: 'Additional differential charges collected via DAC after reassignment',
+    attribution_status: newAttr.attribution_status,
+    attributed_owner_id: newAttr.attributed_owner_id,
+    ownership_history_id: newAttr.ownership_history_id,
     created_at: '2026-12-19T09:00:00.000Z',
     updated_at: '2026-12-19T09:00:00.000Z',
   });
   store.paymentAttributions.push({
     id: store.nextPaymentAttributionId++,
     organization_id: 1,
-    payment_transaction_id: rbPayId,
-    case_id: rbTargetCase.id,
+    payment_transaction_id: newPayId,
+    case_id: targetCase.id,
     previous_owner_id: null,
-    attributed_owner_id: rbAttr.attributed_owner_id,
-    ownership_history_id: null,
-    attribution_status: rbAttr.attribution_status,
-    resolution_reason: 'Attributed to rollback executive interval [rollback_assigned_at, released_at)',
+    attributed_owner_id: newAttr.attributed_owner_id,
+    ownership_history_id: newAttr.ownership_history_id,
+    attribution_status: newAttr.attribution_status,
+    resolution_reason: 'Attributed via ownership interval at payment timestamp',
     is_active: true,
     attributed_by: 1,
     attributed_at: '2026-12-19T09:00:00.000Z',
@@ -2333,10 +2330,10 @@ function seedDemoPhase6() {
   store.paymentDecisions.push({
     id: store.nextPaymentDecisionId++,
     organization_id: 1,
-    payment_transaction_id: rbPayId,
+    payment_transaction_id: newPayId,
     previous_decision: 'PENDING_REVIEW',
     new_decision: 'PAID',
-    reason: 'Confirmed PAID on rollback upload (Decision column)',
+    reason: 'Confirmed PAID on post-reassignment statement',
     decided_by: 1,
     decided_at: '2026-12-19T09:00:00.000Z',
   });
@@ -2363,12 +2360,12 @@ function seedDemoPhase6() {
       id: store.nextNotificationId++,
       organization_id: 1,
       user_id: 2,
-      type: 'ROLLBACK_ASSIGNED',
-      title: 'Rollback Case & Credit Updated',
-      message: `Rollback ${rbTargetCase.agreement_id} (${rbPayId ? '₹5,400.00 DAC' : 'assigned'}) credited to your rollback interval.`,
-      entity_type: 'rollback_case',
-      entity_id: String(rbId),
-      route: '/rollback',
+      type: 'PAID_CASE_REASSIGNED',
+      title: 'Paid Case Reassigned for Follow-up',
+      message: `Previously Paid case ${targetCase.agreement_id} has been assigned to you for additional collection; ₹5,400.00 DAC attributed to your interval.`,
+      entity_type: 'case',
+      entity_id: String(targetCase.id),
+      route: '/my-cases',
       is_read: false,
       read_at: null,
       created_at: '2026-12-19T09:00:00.000Z',
@@ -2379,5 +2376,188 @@ function seedDemoPhase6() {
 seedDemoCases();
 seedDemoPhase4();
 seedDemoPhase5();
-seedDemoPhase6();
+seedDemoReassignPaidCases();
+
+function seedDemoBankingEmiRulesAndTargets() {
+  // 1. Seed IDFC defaults for all demo clients (1, 2, 3)
+  for (const cl of store.clients) {
+    seedDefaultBucketRulesForClient(cl.organization_id, cl.id);
+  }
+
+  // 2. Seed 3 December 2026 monthly collection targets (Mid-Month, Milestone 25, Month-End)
+  const ts = nowIso();
+  store.monthlyTargets.push(
+    {
+      id: store.nextTargetId++,
+      organization_id: 1,
+      client_id: null,
+      bucket_code: null,
+      target_name: 'Mid-Month (10-15 Dec)',
+      target_month: '2026-12',
+      target_percentage: '12.00',
+      start_date: '2026-12-01',
+      end_date: '2026-12-15',
+      target_scope: 'BOTH',
+      is_active: true,
+      created_by: 1,
+      created_at: ts,
+      updated_at: ts,
+    },
+    {
+      id: store.nextTargetId++,
+      organization_id: 1,
+      client_id: null,
+      bucket_code: null,
+      target_name: '26 Dec Checkpoint',
+      target_month: '2026-12',
+      target_percentage: '25.00',
+      start_date: '2026-12-01',
+      end_date: '2026-12-26',
+      target_scope: 'BOTH',
+      is_active: true,
+      created_by: 1,
+      created_at: ts,
+      updated_at: ts,
+    },
+    {
+      id: store.nextTargetId++,
+      organization_id: 1,
+      client_id: null,
+      bucket_code: null,
+      target_name: 'Dec Month-End Target',
+      target_month: '2026-12',
+      target_percentage: '45.00',
+      start_date: '2026-12-01',
+      end_date: '2026-12-31',
+      target_scope: 'BOTH',
+      is_active: true,
+      created_by: 1,
+      created_at: ts,
+      updated_at: ts,
+    }
+  );
+
+  // 3. Seed realistic EMI Shortfall, POS-Clear Main vs Team, POS-Capped 1-EMI, and 2-EMI Rollback scenarios
+  const activeNoTxCases = store.cases.filter(
+    (c) =>
+      c.organization_id === 1 &&
+      c.case_status === 'ACTIVE' &&
+      c.current_owner_id !== null &&
+      !c.is_locked &&
+      !store.paymentTransactions.some((pt) => pt.case_id === c.id)
+  );
+
+  const addDemoPaidDac = (caseRec: CaseRecord, ref: string, amount: string, payTs: string) => {
+    const oh = store.ownershipHistory.find(
+      (o) => o.case_id === caseRec.id && o.assigned_at <= payTs && (o.released_at === null || payTs < o.released_at)
+    );
+    if (!oh) return;
+    const txId = store.nextPaymentTxId++;
+    store.paymentTransactions.push({
+      id: txId,
+      organization_id: 1,
+      client_id: caseRec.client_id,
+      case_id: caseRec.id,
+      agreement_id: caseRec.agreement_id,
+      upload_batch_id: store.paymentBatches[0]?.id ?? null,
+      transaction_code: `PAY-EMI-${String(txId).padStart(4, '0')}`,
+      source_reference: ref,
+      payment_idempotency_key: crypto
+        .createHash('sha256')
+        .update(`${caseRec.client_id}|${caseRec.agreement_id}|${payTs}|${amount}|DAC|${ref}`)
+        .digest('hex'),
+      amount,
+      payment_type: 'DAC',
+      raw_payment_date: payTs.slice(0, 10),
+      raw_payment_time: '12:30:00',
+      raw_timestamp_string: `${payTs.slice(0, 10)} 12:30:00 IST`,
+      payment_ts: payTs,
+      decision_status: 'PAID',
+      decision_by: 1,
+      decision_at: payTs,
+      decision_reason: 'Banking EMI demo verification seed',
+      attribution_status: 'ATTRIBUTED',
+      attributed_owner_id: oh.owner_id,
+      ownership_history_id: oh.id,
+      created_at: payTs,
+      updated_at: payTs,
+    });
+    store.paymentAttributions.push({
+      id: store.nextPaymentAttributionId++,
+      organization_id: 1,
+      payment_transaction_id: txId,
+      case_id: caseRec.id,
+      previous_owner_id: null,
+      attributed_owner_id: oh.owner_id,
+      ownership_history_id: oh.id,
+      attribution_status: 'ATTRIBUTED',
+      resolution_reason: 'Attributed via ownership interval at payment timestamp',
+      is_active: true,
+      attributed_by: 1,
+      attributed_at: payTs,
+    });
+    store.paymentDecisions.push({
+      id: store.nextPaymentDecisionId++,
+      organization_id: 1,
+      payment_transaction_id: txId,
+      previous_decision: 'PENDING_REVIEW',
+      new_decision: 'PAID',
+      reason: 'Banking EMI demo verification seed',
+      decided_by: 1,
+      decided_at: payTs,
+    });
+  };
+
+  // Scenario A: 1 EMI Short (EMI = 1000, DAC = 800 -> 1 EMI Short = 200)
+  if (activeNoTxCases[0]) {
+    const c = activeNoTxCases[0];
+    c.emi_amount = '1000.00';
+    c.principal_outstanding = '15000.00';
+    c.bcc_pending = '250.00';
+    c.penal_pending = '400.00';
+    c.approximate_foreclosure_amount = computeApproxForeclosure(c.principal_outstanding, c.bcc_pending, c.penal_pending);
+    c.settlement_status = 'PARTIAL_PAID';
+    addDemoPaidDac(c, 'UTR-SHORT-1EMI-800', '800.00', '2026-12-17T07:00:00.000Z');
+  }
+
+  // Scenario B: POS Clear < 1 EMI (POS = 3000, EMI = 5000, DAC = 3000 -> Main Paid & Main RB YES, Team Paid & Team RB NO)
+  if (activeNoTxCases[1]) {
+    const c = activeNoTxCases[1];
+    c.emi_amount = '5000.00';
+    c.principal_outstanding = '3000.00';
+    c.bcc_pending = '300.00';
+    c.penal_pending = '150.00';
+    c.approximate_foreclosure_amount = computeApproxForeclosure(c.principal_outstanding, c.bcc_pending, c.penal_pending);
+    c.settlement_status = 'PARTIAL_PAID';
+    addDemoPaidDac(c, 'UTR-POSCLR-MAIN-ONLY', '3000.00', '2026-12-17T08:00:00.000Z');
+  }
+
+  // Scenario C: POS-Capped EMI (POS = 3000, EMI = 2000, DAC = 4000 -> Only 1 full EMI, Main RB YES, Team Paid YES, Team RB NO)
+  if (activeNoTxCases[2]) {
+    const c = activeNoTxCases[2];
+    c.emi_amount = '2000.00';
+    c.principal_outstanding = '3000.00';
+    c.bcc_pending = '600.00';
+    c.penal_pending = '500.00';
+    c.approximate_foreclosure_amount = computeApproxForeclosure(c.principal_outstanding, c.bcc_pending, c.penal_pending);
+    c.settlement_status = 'PARTIAL_PAID';
+    addDemoPaidDac(c, 'UTR-POSCAP-1EMI-4000', '4000.00', '2026-12-18T06:00:00.000Z');
+  }
+
+  // Scenario D: 2+ EMIs cleared Rollback case (POS = 48000, EMI = 6000, DAC = 13500 -> 2 full EMIs + 3 EMI Short = 4500)
+  if (activeNoTxCases[3]) {
+    const c = activeNoTxCases[3];
+    c.bucket = 'B2';
+    c.emi_amount = '6000.00';
+    c.principal_outstanding = '48000.00';
+    c.bcc_pending = '720.00';
+    c.penal_pending = '1200.00';
+    c.approximate_foreclosure_amount = computeApproxForeclosure(c.principal_outstanding, c.bcc_pending, c.penal_pending);
+    c.settlement_status = 'PARTIAL_PAID';
+    addDemoPaidDac(c, 'UTR-RB-2EMI-13500', '13500.00', '2026-12-18T09:00:00.000Z');
+  }
+}
+
+seedDemoBankingEmiRulesAndTargets();
+
 

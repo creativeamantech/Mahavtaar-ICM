@@ -399,23 +399,33 @@ async function main() {
     assert.equal(createdTx?.attributed_owner_id, null);
   });
 
-  await test('Payments', 'PAY-07', 'R3-R5 rollback payment attribution, DAC rollback total & status history', async () => {
-    const rbQueue = await api('/payments?queue=ROLLBACK&per_page=50', { headers: mgmtHeaders });
-    assert.equal(rbQueue.status, 200);
-    assert.ok(rbQueue.json.data.length >= 1, 'Expected at least 1 rollback-attributed transaction');
-    const rbTx = rbQueue.json.data[0];
-    assert.equal(rbTx.is_rollback_payment, true);
-    assert.equal(rbTx.attribution_status, 'ATTRIBUTED_ROLLBACK');
+  await test('Payments', 'PAY-07', 'Post-reassignment DAC payment attributes via new interval while preserving historical credit', async () => {
+    const histRes = await api('/reassign-paid-cases/history?per_page=50', { headers: mgmtHeaders });
+    assert.equal(histRes.status, 200);
+    const demoReas = histRes.json.data.find((r) => r.reassignment_code === 'REAS-DEMO-0001');
+    assert.ok(demoReas, 'Expected seeded REAS-DEMO-0001 reassignment record');
+    assert.ok(demoReas.previous_executive_id && demoReas.new_executive_id, 'Expected previous and new executives');
+    assert.notEqual(demoReas.previous_executive_id, demoReas.new_executive_id);
 
-    const sumRes = await api('/collections/summary', { headers: mgmtHeaders });
-    assert.equal(sumRes.status, 200);
-    const s = sumRes.json.data;
-    assert.ok(Number(s.dac.rollback_paid_total) > 0, 'Expected positive DAC rollback_paid_total');
-    assert.ok(Number(s.dac.paid_total) >= Number(s.dac.rollback_paid_total));
+    const paidQueue = await api('/payments?queue=PAID&per_page=100', { headers: mgmtHeaders });
+    assert.equal(paidQueue.status, 200);
+    const postReasTx = paidQueue.json.data.find((t) => t.source_reference === 'UTR-REAS-NEW-9941');
+    assert.ok(postReasTx, 'Expected seeded post-reassignment DAC payment UTR-REAS-NEW-9941');
+    assert.equal(postReasTx.attributed_owner_id, demoReas.new_executive_id, 'New DAC must attribute to reassigned owner');
+    assert.equal(postReasTx.attribution_status, 'ATTRIBUTED');
 
-    const rbCaseDet = await api(`/cases/${rbTx.case_id}`, { headers: mgmtHeaders });
-    assert.equal(rbCaseDet.status, 200);
-    assert.ok(Array.isArray(rbCaseDet.json.data.case_status_history) && rbCaseDet.json.data.case_status_history.length >= 1);
+    const reasCaseDet = await api(`/cases/${demoReas.case_id}`, { headers: mgmtHeaders });
+    assert.equal(reasCaseDet.status, 200);
+    assert.equal(reasCaseDet.json.data.case.settlement_status, 'CONFIRMED_SETTLED');
+    assert.ok(Array.isArray(reasCaseDet.json.data.case_status_history) && reasCaseDet.json.data.case_status_history.length >= 1);
+    const priorPaidTxs = reasCaseDet.json.data.payments.filter(
+      (p) => p.decision_status === 'PAID' && p.source_reference !== 'UTR-REAS-NEW-9941'
+    );
+    assert.ok(priorPaidTxs.length >= 1, 'Expected original PAID payment before reassignment');
+    assert.ok(
+      priorPaidTxs.every((p) => p.attributed_owner_id === demoReas.previous_executive_id),
+      'Historical DAC attribution must stay with previous executive'
+    );
   });
 
   // -------------------------------------------------------------------------
@@ -588,55 +598,127 @@ async function main() {
     assert.equal(afterCase.json.data.case.current_owner_id, null);
   });
 
-  await test('Releases', 'ROL-01', 'Rollback lifecycle stays isolated from regular ownership history', async () => {
-    const eligRes = await api('/rollback/eligible-cases', { headers: mgmtHeaders });
+  await test('Reassign Paid Cases', 'REAS-01', 'Preview & commit Paid case reassignment closes open interval, keeps historical credit & stores 10-field history', async () => {
+    const eligRes = await api('/reassign-paid-cases/eligible?per_page=50', { headers: mgmtHeaders });
     assert.equal(eligRes.status, 200);
-    const elig = eligRes.json.data[0];
-    assert.ok(elig, 'Expected at least 1 rollback-eligible ALREADY_PAID case');
+    const elig = eligRes.json.data.find((e) => e.reassignment_count === 0) ?? eligRes.json.data[0];
+    assert.ok(elig, 'Expected at least 1 eligible Paid case for reassignment');
 
-    const eligCaseId = elig.case_id;
-    const beforeCase = await api(`/cases/${eligCaseId}`, { headers: mgmtHeaders });
+    const targetExec =
+      activeEmps.find(
+        (e) =>
+          e.id !== elig.current_owner_id &&
+          e.authorized_clients?.some((cl) => cl.id === elig.client_id)
+      ) ??
+      activeEmps.find((e) => e.authorized_clients?.some((cl) => cl.id === elig.client_id)) ??
+      activeEmps[0];
+    assert.ok(targetExec, 'Need an active authorized target employee');
+
+    const beforeCase = await api(`/cases/${elig.case_id}`, { headers: mgmtHeaders });
     assert.equal(beforeCase.status, 200);
     const beforeOhCount = beforeCase.json.data.ownership_history.length;
+    const beforeSettlement = beforeCase.json.data.case.settlement_status;
+    const beforeTxSnapshot = beforeCase.json.data.payments.map((p) => ({
+      id: p.id,
+      attributed_owner_id: p.attributed_owner_id,
+      amount: p.amount,
+      decision_status: p.decision_status,
+    }));
 
-    const rbAssign = await api('/rollback/assign', {
-      method: 'POST',
-      headers: { ...mgmtHeaders, 'Idempotency-Key': `rol-01-${Date.now()}` },
-      body: JSON.stringify({
-        case_ids: [eligCaseId],
-        rollback_executive_id: activeEmps[0].id,
-        remarks: 'QA Rollback post-settlement audit check',
-      }),
-    });
-    assert.equal(rbAssign.status, 201, `Rollback assign failed: ${rbAssign.text}`);
-    const rbId = rbAssign.json.data.rollback_ids[0];
+    const previewPayload = {
+      case_ids: [elig.case_id],
+      target_executive_id: targetExec.id,
+      reason: 'QA additional residual charges collection verification',
+    };
 
-    const rbStep = await api(`/rollback/${rbId}/update-status`, {
+    const prevRes = await api('/reassign-paid-cases/preview', {
       method: 'POST',
       headers: mgmtHeaders,
-      body: JSON.stringify({
-        rollback_status: 'IN_PROGRESS',
-        remarks: 'Customer contacted for settlement clearance check',
-      }),
+      body: JSON.stringify(previewPayload),
     });
-    assert.equal(rbStep.status, 200, `Rollback update-status failed: ${rbStep.text}`);
+    assert.equal(prevRes.status, 200, `Preview failed: ${prevRes.text}`);
+    assert.equal(prevRes.json.data.summary.case_count, 1);
+    assert.equal(prevRes.json.data.items[0].case_id, elig.case_id);
+    assert.ok(Array.isArray(prevRes.json.data.guarantees) && prevRes.json.data.guarantees.length >= 4);
 
-    const rbClose = await api(`/rollback/${rbId}/close`, {
+    const commitRes = await api('/reassign-paid-cases/commit', {
       method: 'POST',
-      headers: { ...mgmtHeaders, 'Idempotency-Key': `rol-01-close-${Date.now()}` },
-      body: JSON.stringify({
-        closure_outcome: 'VALIDATED_NO_RECOVERY',
-        closure_notes: 'QA Rollback closure verified',
-      }),
+      headers: { ...mgmtHeaders, 'Idempotency-Key': `reas-01-${Date.now()}` },
+      body: JSON.stringify(previewPayload),
     });
-    assert.equal(rbClose.status, 200, `Rollback close failed: ${rbClose.text}`);
+    assert.equal(commitRes.status, 201, `Commit failed: ${commitRes.text}`);
+    assert.equal(commitRes.json.data.reassigned_count, 1);
 
-    const afterCase = await api(`/cases/${eligCaseId}`, { headers: mgmtHeaders });
+    const rec = commitRes.json.data.reassignments[0];
+    assert.ok(rec.reassignment_code, 'Missing Reassignment ID');
+    assert.equal(rec.agreement_id, elig.agreement_id);
+    assert.equal(rec.new_executive_id, targetExec.id);
+    assert.ok(rec.reassigned_by, 'Missing Reassigned By');
+    assert.ok(rec.reassigned_date_ist && rec.reassigned_time_ist, 'Missing IST date/time');
+    assert.equal(rec.reason, previewPayload.reason);
+    assert.ok(rec.new_ownership_history_id, 'Missing New Ownership Reference');
+
+    const afterCase = await api(`/cases/${elig.case_id}`, { headers: mgmtHeaders });
     assert.equal(afterCase.status, 200);
+    assert.equal(afterCase.json.data.case.current_owner_id, targetExec.id);
     assert.equal(
-      afterCase.json.data.ownership_history.length,
-      beforeOhCount,
-      'Rollback must never mutate regular case_ownership_history'
+      afterCase.json.data.case.settlement_status,
+      beforeSettlement,
+      'Reassignment must never auto-change settlement status'
+    );
+    assert.equal(afterCase.json.data.ownership_history.length, beforeOhCount + 1);
+    const openNow = afterCase.json.data.ownership_history.filter((o) => o.released_at === null);
+    assert.equal(openNow.length, 1);
+    assert.equal(openNow[0].owner_id, targetExec.id);
+    assert.equal(openNow[0].assignment_type, 'REASSIGN_PAID_CASE');
+
+    for (const prevTx of beforeTxSnapshot) {
+      const currTx = afterCase.json.data.payments.find((p) => p.id === prevTx.id);
+      assert.equal(currTx?.attributed_owner_id, prevTx.attributed_owner_id, 'Historical attribution must never change');
+      assert.equal(currTx?.amount, prevTx.amount);
+      assert.equal(currTx?.decision_status, prevTx.decision_status);
+    }
+
+    const histCsv = await api('/reassign-paid-cases/history/export', { headers: mgmtHeaders });
+    assert.equal(histCsv.status, 200);
+    assert.ok(
+      histCsv.text.includes('Reassignment ID') &&
+        histCsv.text.includes('Previous Ownership Reference') &&
+        histCsv.text.includes('New Ownership Reference') &&
+        histCsv.text.includes(rec.reassignment_code)
+    );
+  });
+
+  await test('Reassign Paid Cases', 'REAS-02', 'Explicit Management settled-case reopening requires reason & records audit', async () => {
+    const eligRes = await api('/reassign-paid-cases/eligible?per_page=50', { headers: mgmtHeaders });
+    assert.equal(eligRes.status, 200);
+    const settledCase = eligRes.json.data.find((e) => e.settlement_status === 'CONFIRMED_SETTLED');
+    assert.ok(settledCase, 'Expected a CONFIRMED_SETTLED case for reopen test');
+
+    const badReopen = await api(`/cases/${settledCase.case_id}/reopen-settled`, {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ reason: 'no' }),
+    });
+    assert.equal(badReopen.status, 422);
+
+    const okReopen = await api(`/cases/${settledCase.case_id}/reopen-settled`, {
+      method: 'POST',
+      headers: { ...mgmtHeaders, 'Idempotency-Key': `reas-02-${Date.now()}` },
+      body: JSON.stringify({ reason: 'Additional bounce recovery cycle approved by Management' }),
+    });
+    assert.equal(okReopen.status, 200, `Reopen failed: ${okReopen.text}`);
+    assert.ok(
+      ['UNSETTLED', 'PARTIAL_PAID', 'PENDING_CONFIRMATION'].includes(okReopen.json.data.settlement_status),
+      `Unexpected settlement_status after reopen: ${okReopen.json.data.settlement_status}`
+    );
+    assert.equal(okReopen.json.data.is_locked, false);
+
+    const afterDet = await api(`/cases/${settledCase.case_id}`, { headers: mgmtHeaders });
+    assert.equal(afterDet.status, 200);
+    assert.ok(
+      afterDet.json.data.case_status_history.some((h) => h.source_event === 'SETTLED_CASE_REOPENED'),
+      'Expected SETTLED_CASE_REOPENED entry in case_status_history'
     );
   });
 
@@ -658,12 +740,20 @@ async function main() {
       ['GET', '/intelligence'],
       ['GET', '/reports/catalog'],
       ['POST', '/allocations/preview'],
-      ['POST', '/rollback/assign'],
+      ['GET', '/reassign-paid-cases/eligible'],
+      ['GET', '/reassign-paid-cases/history'],
+      ['POST', '/reassign-paid-cases/preview'],
+      ['POST', '/reassign-paid-cases/commit'],
+      ['POST', '/cases/1/reopen-settled'],
+      ['GET', '/targets'],
+      ['POST', '/targets'],
+      ['GET', '/clients/1/bucket-rules'],
+      ['PUT', '/clients/1/bucket-rules'],
     ]) {
       const res = await api(endpoint, {
         method,
         headers: empHeaders,
-        body: method === 'POST' ? '{}' : undefined,
+        body: method === 'POST' || method === 'PUT' ? '{}' : undefined,
       });
       assert.equal(res.status, 403, `Expected 403 for Employee on ${method} ${endpoint}`);
       assert.equal(res.json.error.code, 'FORBIDDEN_ROLE');
@@ -704,14 +794,28 @@ async function main() {
     assert.equal(recPost.json.data.is_reconciled, true);
   });
 
-  await test('Reporting', 'REP-02', 'All 22 Collection Reports return 200 and CSV export separates DAC/ECS/SPECIAL', async () => {
+  await test('Reporting', 'REP-02', 'All 28 Collection Reports return 200, legacy rollback report removed, CSV separates DAC/ECS/SPECIAL', async () => {
     const cat = await api('/reports/catalog', { headers: mgmtHeaders });
     assert.equal(cat.status, 200);
-    assert.equal(cat.json.data.length, 22);
+    assert.equal(cat.json.data.length, 28);
+    for (const key of [
+      'reassigned_paid_cases',
+      'reassignment_history',
+      'new_dac_after_reassignment',
+      'executive_historical_attribution',
+      'city_emi_performance',
+      'emi_shortfall_analysis',
+      'target_drr_tracker',
+    ]) {
+      assert.ok(cat.json.data.some((r) => r.key === key), `Missing required report ${key}`);
+    }
     for (const item of cat.json.data) {
       const rr = await api(`/reports/${item.key}`, { headers: mgmtHeaders });
       assert.equal(rr.status, 200, `Report ${item.key} failed`);
     }
+    const oldRb = await api('/reports/rollback_city_bucket', { headers: mgmtHeaders });
+    assert.equal(oldRb.status, 404, 'Removed rollback_city_bucket report must return 404');
+
     const csv = await api('/reports/city_bucket_collection/export', { headers: mgmtHeaders });
     assert.equal(csv.status, 200);
     assert.ok(csv.text.includes('DAC Paid') && csv.text.includes('ECS Paid') && csv.text.includes('SPECIAL Paid'));
@@ -742,7 +846,7 @@ async function main() {
     }
   });
 
-  await test('Reporting', 'REP-04', 'N2 Employee dashboard breakdown (unpaid, city, bucket, rollback) & notifications', async () => {
+  await test('Reporting', 'REP-04', 'N2 Employee dashboard breakdown (unpaid, city, bucket, reassigned paid) & notifications', async () => {
     const [empDash, empNotif, mgmtNotif] = await Promise.all([
       api('/dashboard/employee', { headers: empHeaders }),
       api('/notifications', { headers: empHeaders }),
@@ -755,8 +859,383 @@ async function main() {
     assert.ok(Array.isArray(ed.unpaid_records), 'Expected unpaid_records array');
     assert.ok(Array.isArray(ed.city_breakdown), 'Expected city_breakdown array');
     assert.ok(Array.isArray(ed.bucket_breakdown), 'Expected bucket_breakdown array');
-    assert.equal(typeof ed.dac_rollback_collection, 'string');
+    assert.equal(ed.dac_rollback_collection, undefined, 'Legacy dac_rollback_collection must be removed');
+    assert.equal(typeof ed.reassigned_paid_cases, 'number');
+    assert.equal(typeof ed.reassigned_paid_pos, 'string');
     assert.ok(typeof ed.unpaid_payments_count === 'number');
+    assert.equal(typeof ed.team_paid_pos, 'string');
+    assert.equal(typeof ed.team_rollback_pos, 'string');
+    assert.equal(typeof ed.full_emis_total, 'number');
+  });
+
+  // -------------------------------------------------------------------------
+  // 7. BANKING EMI RESOLUTION, BUCKET RULES & MULTI-TARGET DRR TESTS
+  // -------------------------------------------------------------------------
+  console.log('7. Banking EMI Resolution, Bucket Rules & Multi-Target DRR Tests');
+
+  await test('EMI & DRR', 'EMI-01', 'Approx Foreclosure = POS + BCC + Penal & Master Import auto-calculates when blank', async () => {
+    const templateRes = await api('/imports/template', { headers: mgmtHeaders });
+    assert.equal(templateRes.status, 200);
+    assert.ok(templateRes.text.includes('bcc_pending') && templateRes.text.includes('penal_pending'));
+
+    const clientsRes = await api('/clients?per_page=10', { headers: mgmtHeaders });
+    const clientId = clientsRes.json.data[0].id;
+    const agrId = `TEST-FC-${Date.now()}`;
+
+    const upload = await api('/imports/master/upload', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        client_id: clientId,
+        file_name: `emi_test_${Date.now()}.csv`,
+        rows: [
+          {
+            agreement_id: agrId,
+            customer_name: 'Ramesh Verma',
+            mobile_number: '9820099111',
+            city: 'Pune',
+            bucket: '0',
+            emi_amount: '2500.00',
+            principal_outstanding: '10000.00',
+            bcc_pending: '1250.50',
+            penal_pending: '749.50',
+            approximate_foreclosure_amount: '',
+          },
+        ],
+      }),
+    });
+    assert.equal(upload.status, 201);
+    const batchId = upload.json.data.batch_id;
+
+    const val = await api(`/imports/${batchId}/validate`, {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        mapping: {
+          agreement_id: 'agreement_id',
+          customer_name: 'customer_name',
+          mobile_number: 'mobile_number',
+          city: 'city',
+          bucket: 'bucket',
+          emi_amount: 'emi_amount',
+          principal_outstanding: 'principal_outstanding',
+          bcc_pending: 'bcc_pending',
+          penal_pending: 'penal_pending',
+          approximate_foreclosure_amount: 'approximate_foreclosure_amount',
+        },
+      }),
+    });
+    assert.equal(val.status, 200);
+    assert.equal(val.json.data.batch.new_cases_count, 1);
+
+    const commit = await api(`/imports/${batchId}/commit`, {
+      method: 'POST',
+      headers: { ...mgmtHeaders, 'Idempotency-Key': `emi01-${Date.now()}` },
+      body: JSON.stringify({ skip_invalid_rows: false }),
+    });
+    assert.equal(commit.status, 200);
+
+    const caseSearch = await api(`/cases?q=${encodeURIComponent(agrId)}`, { headers: mgmtHeaders });
+    assert.equal(caseSearch.status, 200);
+    const created = caseSearch.json.data.find((c) => c.agreement_id === agrId);
+    assert.ok(created, 'Imported case must exist');
+    assert.equal(created.bucket, 'B0');
+    assert.equal(created.bcc_pending, '1250.50');
+    assert.equal(created.penal_pending, '749.50');
+    assert.equal(created.approximate_foreclosure_amount, '12000.00');
+  });
+
+  await test('EMI & DRR', 'EMI-02', 'POS-capped Full EMIs, Main vs Team POS-clear, 1 EMI shortfall & Rollback excluding Settlement', async () => {
+    const [casesList, paidRes] = await Promise.all([
+      api('/cases?per_page=200', { headers: mgmtHeaders }),
+      api('/payments?queue=PAID&per_page=200', { headers: mgmtHeaders }),
+    ]);
+    assert.equal(casesList.status, 200);
+    assert.equal(paidRes.status, 200);
+    const all = casesList.json.data;
+    const paidTxs = paidRes.json.data;
+    const capTx = paidTxs.find((p) => p.source_reference === 'UTR-POSCAP-1EMI-4000');
+    const posClrTx = paidTxs.find((p) => p.source_reference === 'UTR-POSCLR-MAIN-ONLY');
+    const shortTx = paidTxs.find((p) => p.source_reference === 'UTR-SHORT-1EMI-800');
+
+    assert.ok(capTx && posClrTx && shortTx, 'Demo EMI edge-case payments must be seeded');
+
+    const [capDetail, posClrDetail, shortDetail] = await Promise.all([
+      api(`/cases/${capTx.case_id}`, { headers: mgmtHeaders }),
+      api(`/cases/${posClrTx.case_id}`, { headers: mgmtHeaders }),
+      api(`/cases/${shortTx.case_id}`, { headers: mgmtHeaders }),
+    ]);
+
+    assert.equal(capDetail.json.data.emi_analytics.full_emis_paid, 1, 'DAC 4000 capped at POS 3000 / EMI 2000 must be 1 EMI');
+    assert.equal(capDetail.json.data.emi_analytics.qualifies_main_rollback, true, 'POS cleared case qualifies for Main Rollback');
+
+    assert.equal(posClrDetail.json.data.emi_analytics.is_pos_cleared, true);
+    assert.equal(posClrDetail.json.data.emi_analytics.qualifies_main_paid, true, 'POS clear < 1 EMI counts for Main Paid');
+    assert.equal(posClrDetail.json.data.emi_analytics.qualifies_team_paid, false, 'POS clear < 1 EMI excluded from Team Paid');
+    assert.equal(posClrDetail.json.data.emi_analytics.qualifies_team_rollback, false);
+
+    assert.equal(shortDetail.json.data.emi_analytics.emi_1_short, '200.00', 'DAC 800 on 1000 EMI must have 200.00 1-EMI shortfall');
+    assert.equal(shortDetail.json.data.emi_analytics.next_emi_step, 1);
+
+    // Ensure settled cases without 2+ EMIs/foreclosure are excluded from Rollback
+    const settled = all.find((c) => c.settlement_status === 'CONFIRMED_SETTLED');
+    if (settled) {
+      const settledDet = await api(`/cases/${settled.id}`, { headers: mgmtHeaders });
+      const ea = settledDet.json.data.emi_analytics;
+      assert.equal(ea.qualifies_main_paid, true, 'Settled case must count toward Main Paid');
+      assert.equal(ea.qualifies_team_paid, true, 'Settled case must count toward Team Paid');
+      assert.equal(ea.qualifies_main_rollback, false, 'Settled case must be excluded from Main Rollback');
+      assert.equal(ea.qualifies_team_rollback, false, 'Settled case must be excluded from Team Rollback');
+    }
+  });
+
+  await test('EMI & DRR', 'EMI-03', 'City Priority Matrix sorted DESC by loan count + Client Bucket Rules GET/PUT', async () => {
+    const dash = await api('/dashboard/management', { headers: mgmtHeaders });
+    assert.equal(dash.status, 200);
+    const cities = dash.json.data.city_performance;
+    assert.ok(Array.isArray(cities) && cities.length >= 2);
+    for (let i = 1; i < cities.length; i++) {
+      assert.ok(cities[i - 1].case_count >= cities[i].case_count, 'Cities must be sorted DESC by unique loan count');
+      assert.equal(cities[i - 1].priority_rank, i);
+    }
+
+    const clientsRes = await api('/clients?per_page=10', { headers: mgmtHeaders });
+    const cid = clientsRes.json.data[0].id;
+    const rulesGet = await api(`/clients/${cid}/bucket-rules`, { headers: mgmtHeaders });
+    assert.equal(rulesGet.status, 200);
+    assert.ok(rulesGet.json.data.rules.some((r) => r.bucket_code === 'B0' && r.required_emis === 1));
+    assert.ok(rulesGet.json.data.rules.some((r) => r.bucket_code === 'B5' && r.required_emis === 6));
+
+    const rulesUpdate = rulesGet.json.data.rules.map((r) =>
+      r.bucket_code === 'RECOVERY' ? { ...r, display_label: 'Recovery Standard (1 EMI)' } : r
+    );
+    const rulesPut = await api(`/clients/${cid}/bucket-rules`, {
+      method: 'PUT',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ rules: rulesUpdate }),
+    });
+    assert.equal(rulesPut.status, 200);
+  });
+
+  await test('EMI & DRR', 'EMI-04', 'Multi-Target CRUD & City-level Needed POS / DRR calculations', async () => {
+    const now = new Date();
+    const ym = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+    const lastDay = new Date(now.getUTCFullYear(), now.getUTCMonth() + 1, 0).getUTCDate();
+    const createRes = await api('/targets', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        target_name: 'QA Stretch Target 95%',
+        target_month: ym,
+        target_percentage: 95,
+        start_date: `${ym}-01`,
+        end_date: `${ym}-${String(lastDay).padStart(2, '0')}`,
+        target_scope: 'BOTH',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdId = createRes.json.data.id;
+
+    const dash = await api(`/dashboard/management?target_month=${ym}`, { headers: mgmtHeaders });
+    assert.equal(dash.status, 200);
+    const evalItem = dash.json.data.banking_summary.target_evaluations.find((t) => t.target_id === createdId);
+    assert.ok(evalItem, 'Newly created target must appear in banking_summary.target_evaluations');
+    assert.ok(Number(evalItem.target_pos) > 0);
+    assert.ok(evalItem.remaining_days >= 1);
+    assert.ok(dash.json.data.city_performance[0].target_evaluations.some((t) => t.target_id === createdId));
+
+    const patchRes = await api(`/targets/${createdId}`, {
+      method: 'PATCH',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ target_percentage: 90, is_active: true }),
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(patchRes.json.data.target_percentage, '90.00');
+
+    const delRes = await api(`/targets/${createdId}`, {
+      method: 'DELETE',
+      headers: mgmtHeaders,
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.data.deleted, true);
+  });
+
+  await test('EMI & DRR', 'EMI-05', 'Total Paid = DAC + ECS + SPECIAL, Remaining POS/FC subtraction & Total EMI = Total / EMI across case and reports', async () => {
+    const clientsRes = await api('/clients?per_page=10', { headers: mgmtHeaders });
+    const clientId = clientsRes.json.data[0].id;
+    const uniq = Date.now();
+    const agrId = `TEST-TOT-${uniq}`;
+
+    const upCase = await api('/imports/master/upload', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        client_id: clientId,
+        file_name: `emi05_case_${uniq}.csv`,
+        rows: [
+          {
+            agreement_id: agrId,
+            customer_name: 'Vikram Deshmukh',
+            mobile_number: '9820055444',
+            city: 'Pune',
+            bucket: 'B1',
+            emi_amount: '2000.00',
+            principal_outstanding: '5000.00',
+            bcc_pending: '600.00',
+            penal_pending: '400.00',
+            approximate_foreclosure_amount: '',
+          },
+        ],
+      }),
+    });
+    assert.equal(upCase.status, 201);
+    const caseBatchId = upCase.json.data.batch_id;
+
+    const valCase = await api(`/imports/${caseBatchId}/validate`, {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ mapping: {} }),
+    });
+    assert.equal(valCase.status, 200);
+    assert.equal(valCase.json.data.batch.new_cases_count, 1);
+
+    const comCase = await api(`/imports/${caseBatchId}/commit`, {
+      method: 'POST',
+      headers: { ...mgmtHeaders, 'Idempotency-Key': `emi05-case-${uniq}` },
+      body: JSON.stringify({ skip_invalid_rows: false }),
+    });
+    assert.equal(comCase.status, 200);
+
+    const caseSearch = await api(`/cases?q=${encodeURIComponent(agrId)}`, { headers: mgmtHeaders });
+    const created = caseSearch.json.data.find((c) => c.agreement_id === agrId);
+    assert.ok(created, 'EMI-05 case must exist');
+    assert.equal(created.approximate_foreclosure_amount, '6000.00');
+
+    const targetExec =
+      activeEmps.find((e) => e.authorized_clients?.some((cl) => cl.id === clientId)) || activeEmps[0];
+    const allocPrev = await api('/allocations/preview', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        method_code: 'EQUAL',
+        case_ids: [created.id],
+        executive_ids: [targetExec.id],
+        config: { allow_capacity_override: true },
+      }),
+    });
+    assert.equal(allocPrev.status, 201, `Allocation preview failed: ${allocPrev.text}`);
+
+    const allocCommit = await api(`/allocations/${allocPrev.json.data.batch_id}/commit`, {
+      method: 'POST',
+      headers: { ...mgmtHeaders, 'Idempotency-Key': `emi05-alloc-${uniq}` },
+      body: JSON.stringify({
+        preview_token: allocPrev.json.data.preview_token,
+        override_capacity_violations: true,
+      }),
+    });
+    assert.equal(allocCommit.status, 200, `Allocation commit failed: ${allocCommit.text}`);
+
+    const detBefore = await api(`/cases/${created.id}`, { headers: mgmtHeaders });
+    const openIv = detBefore.json.data.ownership_history.find((o) => o.released_at === null);
+    assert.ok(openIv, 'Expected open ownership interval after allocation');
+
+    const istMs = Date.parse(openIv.assigned_at) + 3600_000 + 19800_000;
+    const istD = new Date(istMs);
+    const pDate = istD.toISOString().slice(0, 10);
+    const pTime = istD.toISOString().slice(11, 16);
+
+    const payUp = await api('/payments/import/upload', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        client_id: clientId,
+        file_name: `emi05_pay_${uniq}.csv`,
+        rows: [
+          {
+            agreement_id: agrId,
+            source_reference: `QA-EMI05-DAC-${uniq}`,
+            amount: '1500.00',
+            payment_type: 'DAC',
+            payment_date: pDate,
+            payment_time: pTime,
+            decision: 'PAID',
+          },
+          {
+            agreement_id: agrId,
+            source_reference: `QA-EMI05-ECS-${uniq}`,
+            amount: '1500.00',
+            payment_type: 'ECS',
+            payment_date: pDate,
+            payment_time: pTime,
+            decision: 'PAID',
+          },
+          {
+            agreement_id: agrId,
+            source_reference: `QA-EMI05-SPC-${uniq}`,
+            amount: '2000.00',
+            payment_type: 'SPECIAL',
+            payment_date: pDate,
+            payment_time: pTime,
+            decision: 'PAID',
+          },
+        ],
+      }),
+    });
+    assert.equal(payUp.status, 201);
+    const payBatchId = payUp.json.data.batch_id;
+
+    const payVal = await api(`/payments/import/${payBatchId}/validate`, {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ mapping: {} }),
+    });
+    assert.equal(payVal.status, 200);
+    assert.equal(payVal.json.data.batch.valid_rows, 3);
+
+    const payCom = await api(`/payments/import/${payBatchId}/commit`, {
+      method: 'POST',
+      headers: { ...mgmtHeaders, 'Idempotency-Key': `emi05-pay-${uniq}` },
+      body: JSON.stringify({ skip_invalid_rows: false }),
+    });
+    assert.equal(payCom.status, 200);
+    assert.equal(payCom.json.data.inserted_transactions, 3);
+
+    const detAfter = await api(`/cases/${created.id}`, { headers: mgmtHeaders });
+    const ea = detAfter.json.data.emi_analytics;
+    assert.equal(ea.dac_paid, '1500.00', 'DAC paid must stay strictly isolated');
+    assert.equal(ea.ecs_paid, '1500.00', 'ECS paid must stay strictly isolated');
+    assert.equal(ea.special_paid, '2000.00', 'SPECIAL paid must stay strictly isolated');
+    assert.equal(ea.total_paid_amount, '5000.00', 'Total Paid must equal DAC + ECS + SPECIAL');
+    assert.equal(ea.total_emis, '2.50', 'Total EMI must equal Total Paid / EMI (5000 / 2000 = 2.50)');
+    assert.equal(ea.full_emis_paid, 2, 'POS-capped full EMIs must be floor(min(5000,5000)/2000) = 2');
+    assert.equal(ea.remaining_pos, '0.00', 'Remaining POS = 5000 - 5000 = 0.00');
+    assert.equal(ea.is_pos_cleared, true);
+    assert.equal(ea.remaining_foreclosure, '1000.00', 'Remaining Foreclosure = 6000 - 5000 = 1000.00');
+    assert.equal(ea.is_foreclosed, false);
+    assert.equal(ea.qualifies_main_rollback, true);
+    assert.equal(ea.qualifies_team_rollback, true);
+
+    const [repCityEmi, repShort, repCityBkt] = await Promise.all([
+      api('/reports/city_emi_performance', { headers: mgmtHeaders }),
+      api('/reports/emi_shortfall_analysis', { headers: mgmtHeaders }),
+      api('/reports/city_bucket_collection', { headers: mgmtHeaders }),
+    ]);
+    assert.equal(repCityEmi.status, 200);
+    assert.equal(repShort.status, 200);
+    assert.equal(repCityBkt.status, 200);
+
+    const cityKeys = new Set(repCityEmi.json.data.columns.map((c) => c.key));
+    for (const reqKey of ['dac_collection', 'ecs_collection', 'special_collection', 'total_paid_collection', 'total_remaining_pos', 'total_remaining_foreclosure', 'total_emis_sum']) {
+      assert.ok(cityKeys.has(reqKey), `city_emi_performance missing column ${reqKey}`);
+    }
+    const shortKeys = new Set(repShort.json.data.columns.map((c) => c.key));
+    for (const reqKey of ['dac_paid', 'ecs_paid', 'special_paid', 'total_paid_amount', 'remaining_pos', 'remaining_foreclosure', 'total_emis']) {
+      assert.ok(shortKeys.has(reqKey), `emi_shortfall_analysis missing column ${reqKey}`);
+    }
+    const bktKeys = new Set(repCityBkt.json.data.columns.map((c) => c.key));
+    for (const reqKey of ['dac_paid', 'ecs_paid', 'special_paid', 'total_paid']) {
+      assert.ok(bktKeys.has(reqKey), `city_bucket_collection missing column ${reqKey}`);
+    }
   });
 
   const passed = results.filter((r) => r.status === 'PASS').length;

@@ -5,13 +5,13 @@ import {
   Briefcase,
   Building2,
   Check,
+  IndianRupee,
   LogOut,
   Mail,
   MapPin,
   Monitor,
   Moon,
   Phone,
-  RotateCcw,
   Shield,
   Sun,
   UploadCloud,
@@ -203,10 +203,10 @@ export function EmployeeProfilePage() {
               <Button
                 variant="secondary"
                 size="sm"
-                iconLeft={<RotateCcw className="w-4 h-4" />}
-                onClick={() => navigate('/rollback')}
+                iconLeft={<IndianRupee className="w-4 h-4" />}
+                onClick={() => navigate('/payments')}
               >
-                My Rollback Cases
+                My Collections
               </Button>
               <Button
                 variant="secondary"
