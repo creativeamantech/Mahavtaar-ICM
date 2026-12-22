@@ -622,17 +622,8 @@ function resolveAttributionInMemory(
     };
   }
 
-  // R2: Paid with no owner at timestamp -> Already Paid - No Owner (no executive credit, auto-settled)
-  if (decisionHint === 'PAID') {
-    return {
-      attribution_status: 'ALREADY_PAID_NO_OWNER',
-      attributed_owner_id: null,
-      ownership_history_id: null,
-      is_rollback_payment: false,
-      rollback_case_id: null,
-    };
-  }
-
+  // Missing ownership at payment time is an attribution exception.
+  // Payment verification must not auto-settle or remove the case's current owner.
   return {
     attribution_status: 'EXCEPTION_NO_OWNER',
     attributed_owner_id: null,
@@ -661,73 +652,6 @@ function recordCaseStatusHistoryEntry(
     source_event: sourceEvent,
     remarks,
     created_at: nowIso(),
-  });
-}
-
-function handleAlreadyPaidNoOwnerTransition(
-  caseRec: CaseRecord,
-  tx: PaymentTransactionRecord,
-  actorId: number,
-  ts: string
-) {
-  if (
-    caseRec.case_status === 'ALREADY_PAID' ||
-    caseRec.settlement_status === 'CONFIRMED_SETTLED' ||
-    caseRec.case_status === 'ROLLBACK_ASSIGNED' ||
-    caseRec.case_status === 'ROLLBACK_CLOSED'
-  ) {
-    return;
-  }
-  const prevStatus = caseRec.case_status;
-  const openOh = store.ownershipHistory.find((oh) => oh.case_id === caseRec.id && oh.released_at === null);
-  if (openOh) openOh.released_at = ts;
-
-  caseRec.case_status = 'ALREADY_PAID';
-  caseRec.settlement_status = 'CONFIRMED_SETTLED';
-  caseRec.current_owner_id = null;
-  caseRec.is_locked = true;
-  caseRec.row_version++;
-  caseRec.updated_at = ts;
-
-  if (!store.caseSettlements.some((cs) => cs.case_id === caseRec.id && cs.is_active)) {
-    store.caseSettlements.push({
-      id: store.nextSettlementId++,
-      organization_id: caseRec.organization_id,
-      client_id: caseRec.client_id,
-      case_id: caseRec.id,
-      confirmed_paid_total: tx.amount,
-      foreclosure_amount: caseRec.approximate_foreclosure_amount,
-      settlement_amount: tx.amount,
-      settlement_notes: `Auto-recorded Already Paid - No Owner (${tx.source_reference}) per R2.`,
-      confirmed_by: actorId,
-      confirmed_at: ts,
-      is_active: true,
-    });
-  }
-
-  recordCaseStatusHistoryEntry(
-    caseRec.organization_id,
-    caseRec.id,
-    prevStatus,
-    'ALREADY_PAID',
-    actorId,
-    'PAYMENT_ALREADY_PAID_NO_OWNER',
-    `Already Paid with no owner at ${tx.raw_timestamp_string} (${tx.source_reference}).`
-  );
-
-  store.notifications.push({
-    id: store.nextNotificationId++,
-    organization_id: caseRec.organization_id,
-    user_id: actorId,
-    type: 'ALREADY_PAID_NO_OWNER',
-    title: 'Already Paid - No Owner Recorded',
-    message: `Case ${caseRec.agreement_id} marked Already Paid with no executive credit (${tx.source_reference}).`,
-    entity_type: 'case',
-    entity_id: String(caseRec.id),
-    route: '/payments?tab=ALREADY_PAID_NO_OWNER',
-    is_read: false,
-    read_at: null,
-    created_at: ts,
   });
 }
 
@@ -5085,11 +5009,7 @@ async function startServer() {
         });
         const caseRec = store.cases.find((c) => c.id === r.case_id);
         if (caseRec) {
-          if (txRec.attribution_status === 'ALREADY_PAID_NO_OWNER' && initialDecision === 'PAID') {
-            handleAlreadyPaidNoOwnerTransition(caseRec, txRec, auth.user.id, ts);
-          } else {
-            recomputeCaseSettlementFlag(caseRec);
-          }
+          recomputeCaseSettlementFlag(caseRec);
         }
       }
       inserted++;
@@ -5246,12 +5166,7 @@ async function startServer() {
       });
 
       const caseRec = store.cases.find((c) => c.id === tx.case_id);
-      if (tx.attribution_status === 'EXCEPTION_NO_OWNER' && decision === 'PAID') {
-        tx.attribution_status = 'ALREADY_PAID_NO_OWNER';
-        if (caseRec) handleAlreadyPaidNoOwnerTransition(caseRec, tx, auth.user.id, ts);
-      } else if (caseRec) {
-        recomputeCaseSettlementFlag(caseRec);
-      }
+      if (caseRec) recomputeCaseSettlementFlag(caseRec);
 
       recordAudit(res, {
         organization_id: auth.organization.id,
@@ -5492,12 +5407,7 @@ async function startServer() {
     });
 
     const caseRec = store.cases.find((c) => c.id === tx.case_id);
-    if (tx.attribution_status === 'EXCEPTION_NO_OWNER' && decision === 'PAID') {
-      tx.attribution_status = 'ALREADY_PAID_NO_OWNER';
-      if (caseRec) handleAlreadyPaidNoOwnerTransition(caseRec, tx, auth.user.id, ts);
-    } else if (caseRec) {
-      recomputeCaseSettlementFlag(caseRec);
-    }
+    if (caseRec) recomputeCaseSettlementFlag(caseRec);
 
     recordAudit(res, {
       organization_id: auth.organization.id,
