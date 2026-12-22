@@ -26,7 +26,7 @@ export interface MasterAllocationMetrics {
   ecsPos: string | null;
   total: string;
   newTotal: string;
-  remaining: string;
+  remaining: string | null;
   totalByEmi: string | null;
   teamUnpaid: 1 | null;
   teamPaidCount: 1 | null;
@@ -80,7 +80,7 @@ export function calculateMasterAllocation(input: MasterAllocationInputs): Master
   const dac = toPaise(input.dac);
   const ecs = toPaise(input.ecs);
   const special = toPaise(input.special);
-  const newTotal = toPaise(input.newTotal ?? '0');
+  const newTotal = input.newTotal === undefined ? null : toPaise(input.newTotal);
   const total = dac + ecs + special;
 
   const shortIn1 = foreclosure === 0n || total === 0n ? null : total < emi ? money(emi - total) : '0.00';
@@ -109,8 +109,8 @@ export function calculateMasterAllocation(input: MasterAllocationInputs): Master
     ecsCount: ecsEligible ? 1 : null,
     ecsPos: ecsEligible ? money(pos) : null,
     total: money(total),
-    newTotal: money(newTotal),
-    remaining: money(total - newTotal),
+    newTotal: newTotal === null ? '0.00' : money(newTotal),
+    remaining: newTotal === null ? null : money(total - newTotal),
     totalByEmi: emi === 0n ? null : ratio(total, 10000n, emi),
     teamUnpaid: teamPaidCount === 1 ? null : 1,
     teamPaidCount,
