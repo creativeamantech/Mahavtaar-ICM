@@ -95,8 +95,8 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
           {
             id: 'nav-overview',
             group: 'Navigation',
-            label: 'Management Overview',
-            meta: 'Organization & foundation summary',
+            label: 'Management Dashboard & Intelligence',
+            meta: '17 KPIs, cascading hierarchy drill-down, charts & intelligence feed',
             onSelect: () => navigate('/'),
           },
           {
@@ -133,6 +133,13 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             label: 'Payments & Collections',
             meta: 'Paid/Unpaid decisions, timestamp attribution, reversals & settlement',
             onSelect: () => navigate('/payments'),
+          },
+          {
+            id: 'nav-reports',
+            group: 'Navigation',
+            label: '22 Collection Reports Hub',
+            meta: 'Portfolio, attribution, ageing & governance reports with CSV export',
+            onSelect: () => navigate('/reports'),
           },
           {
             id: 'nav-rollback',
@@ -247,6 +254,13 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             label: 'Open Ready-to-Assign Pool',
             meta: 'Filter released pool cases and distribute via Shuffle',
             onSelect: () => navigate('/releases?tab=ready'),
+          },
+          {
+            id: 'act-open-reports',
+            group: 'Quick Actions',
+            label: 'Open 22 Collection Reports & Export CSV',
+            meta: 'Run filtered portfolio, collection & audit reports',
+            onSelect: () => navigate('/reports'),
           },
           {
             id: 'act-upload-payments',

@@ -46,6 +46,8 @@ export type DomainStatus =
   | 'CANCELLED'
   | 'REVERSED'
   | 'ATTRIBUTED'
+  | 'ATTRIBUTED_ROLLBACK'
+  | 'ALREADY_PAID_NO_OWNER'
   | 'EXCEPTION_NO_OWNER'
   | 'EXCEPTION_AMBIGUOUS'
   | 'EXCEPTION_NO_TIMESTAMP'
@@ -53,7 +55,11 @@ export type DomainStatus =
   | 'UNSETTLED'
   | 'PARTIAL_PAID'
   | 'PENDING_CONFIRMATION'
-  | 'CONFIRMED_SETTLED';
+  | 'CONFIRMED_SETTLED'
+  | 'VERIFIED_FACT'
+  | 'CALCULATED_INDICATOR'
+  | 'SUGGESTED_ACTION'
+  | 'INCOMPLETE_DATA';
 
 interface StatusMeta {
   label: string;
@@ -274,6 +280,20 @@ const STATUS_REGISTRY: Record<DomainStatus, StatusMeta> = {
     bg: 'var(--status-ok-bg)',
     icon: <UserCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
   },
+  ATTRIBUTED_ROLLBACK: {
+    label: 'Rollback Credit',
+    tooltip: 'Attributed to rollback executive interval [assigned_at, released_at); original credit preserved',
+    fg: 'var(--status-rollback-fg)',
+    bg: 'var(--status-rollback-bg)',
+    icon: <RotateCcw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+  },
+  ALREADY_PAID_NO_OWNER: {
+    label: 'Already Paid - No Owner',
+    tooltip: 'Confirmed PAID with no executive owner at payment timestamp; case auto-settled with zero executive credit',
+    fg: 'var(--status-teal-fg)',
+    bg: 'var(--status-teal-bg)',
+    icon: <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+  },
   EXCEPTION_NO_OWNER: {
     label: 'No Owner Match',
     tooltip: 'No ownership interval covered the payment timestamp; requires management resolution',
@@ -329,6 +349,34 @@ const STATUS_REGISTRY: Record<DomainStatus, StatusMeta> = {
     fg: 'var(--status-teal-fg)',
     bg: 'var(--status-teal-bg)',
     icon: <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+  },
+  VERIFIED_FACT: {
+    label: 'Verified Fact',
+    tooltip: 'Directly counted from authoritative database records with zero extrapolation',
+    fg: 'var(--status-ok-fg)',
+    bg: 'var(--status-ok-bg)',
+    icon: <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+  },
+  CALCULATED_INDICATOR: {
+    label: 'Calculated Indicator',
+    tooltip: 'Deterministic mathematical metric computed from verified portfolio records',
+    fg: 'var(--status-info-fg)',
+    bg: 'var(--status-info-bg)',
+    icon: <Layers className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+  },
+  SUGGESTED_ACTION: {
+    label: 'Suggested Action',
+    tooltip: 'Advisory recommendation only; never modifies assignments or statuses automatically',
+    fg: 'var(--status-violet-fg)',
+    bg: 'var(--status-violet-bg)',
+    icon: <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+  },
+  INCOMPLETE_DATA: {
+    label: 'Incomplete Data',
+    tooltip: 'Records awaiting management confirmation, timestamp attribution, or resolution',
+    fg: 'var(--status-warn-fg)',
+    bg: 'var(--status-warn-bg)',
+    icon: <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
   },
 };
 

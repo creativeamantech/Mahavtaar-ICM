@@ -1,164 +1,453 @@
-import { useCallback, useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
-  Building2,
+  BarChart3,
+  Briefcase,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
-  FileClock,
+  ExternalLink,
+  FileBarChart2,
+  Filter,
   IndianRupee,
+  Layers,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
+  Sparkles,
+  Table2,
+  UploadCloud,
   Users,
   Wallet,
+  X,
 } from 'lucide-react';
 import { Button } from '../components/ui/Button';
+import { Drawer } from '../components/ui/Drawer';
 import { KpiCard } from '../components/ui/KpiCard';
 import { StatusBadge } from '../components/ui/StatusBadge';
+import { useToast } from '../components/ui/Toast';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest } from '../lib/api';
+import { ApiRequestError, apiRequest, generateIdempotencyKey } from '../lib/api';
 import { formatCount, formatINR, formatINRCompact, formatISTDateTime } from '../lib/format';
 import type {
-  AuditEntry,
   ClientRecord,
-  CollectionsSummaryResponse,
-  UserRecord,
+  DashboardSortBy,
+  HierarchyAgreementRow,
+  HierarchyBreakdownRow,
+  IntelligenceInsight,
+  ManagementDashboardResponse,
+  ReconciliationSummary,
 } from '../types/domain';
 
-function sumDecimalStrings(values: string[]): string {
-  let totalPaise = 0n;
-  for (const val of values) {
-    const clean = (val || '0').trim();
-    const [whole, frac = ''] = clean.split('.');
-    const padded = (frac + '00').slice(0, 2);
-    totalPaise += BigInt(whole || '0') * 100n + BigInt(padded);
-  }
-  const whole = totalPaise / 100n;
-  const frac = (totalPaise % 100n).toString().padStart(2, '0');
-  return `${whole.toString()}.${frac}`;
+type DrillLevel = 'AUTO' | 'ASSIGNMENT' | 'BUCKET' | 'CITY' | 'EXECUTIVE' | 'PAYMENT_STATE' | 'AGREEMENTS';
+
+function toPaise(val: string): bigint {
+  const clean = (val || '0').trim();
+  const neg = clean.startsWith('-');
+  const unsigned = neg ? clean.slice(1) : clean;
+  const [w, f = ''] = unsigned.split('.');
+  const p = BigInt(w || '0') * 100n + BigInt((f + '00').slice(0, 2));
+  return neg ? -p : p;
+}
+
+function isAgreementRow(
+  row: HierarchyBreakdownRow | HierarchyAgreementRow
+): row is HierarchyAgreementRow {
+  return 'agreement_id' in row;
 }
 
 export function ManagementOverviewPage() {
   const navigate = useNavigate();
-  const { organization } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { organization, selectedClientId } = useAuth();
+  const { pushToast } = useToast();
 
+  // Strict cascading URL-serialized filters
+  const urlClientId = searchParams.get('client_id') ?? '';
+  const effectiveClientId =
+    urlClientId || (selectedClientId !== 'ALL' ? String(selectedClientId) : '');
+  const assignmentState = (searchParams.get('assignment_state') ?? 'ALL').toUpperCase();
+  const bucket = searchParams.get('bucket') ?? '';
+  const city = searchParams.get('city') ?? '';
+  // Executive filter ONLY applies when assignment_state === 'ASSIGNED'
+  const executiveId = assignmentState === 'ASSIGNED' ? searchParams.get('executive_id') ?? '' : '';
+  const paymentState = (searchParams.get('payment_state') ?? 'ALL').toUpperCase();
+  const dateFrom = searchParams.get('date_from') ?? '';
+  const dateTo = searchParams.get('date_to') ?? '';
+  const drillLevel = (searchParams.get('drill_level') ?? 'AUTO').toUpperCase() as DrillLevel;
+  const sortBy = (searchParams.get('sort_by') ?? 'pos_desc') as DashboardSortBy;
+
+  const [dashboard, setDashboard] = useState<ManagementDashboardResponse | null>(null);
+  const [insights, setInsights] = useState<IntelligenceInsight[]>([]);
   const [clients, setClients] = useState<ClientRecord[]>([]);
-  const [users, setUsers] = useState<UserRecord[]>([]);
-  const [audits, setAudits] = useState<AuditEntry[]>([]);
-  const [collections, setCollections] = useState<CollectionsSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [insightsLoading, setInsightsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [lastRefreshed, setLastRefreshed] = useState<string | null>(null);
 
-  const loadData = useCallback(async () => {
+  // Reconciliation check
+  const [reconciling, setReconciling] = useState(false);
+  const [reconcileDrawerOpen, setReconcileDrawerOpen] = useState(false);
+  const [reconcileResult, setReconcileResult] = useState<ReconciliationSummary | null>(null);
+
+  // Expandable supporting agreement panels inside Intelligence cards
+  const [expandedInsightIds, setExpandedInsightIds] = useState<Record<string, boolean>>({});
+
+  // Accessible Chart / Table toggles for Section 20.5 charts
+  const [chartViewMode, setChartViewMode] = useState<{
+    workload: 'chart' | 'table';
+    unpaidCity: 'chart' | 'table';
+    bucketGap: 'chart' | 'table';
+    ageing: 'chart' | 'table';
+  }>({
+    workload: 'chart',
+    unpaidCity: 'chart',
+    bucketGap: 'chart',
+    ageing: 'chart',
+  });
+
+  const updateFilterParams = useCallback(
+    (patch: Record<string, string | null>) => {
+      const next = new URLSearchParams(searchParams);
+      for (const [k, v] of Object.entries(patch)) {
+        if (!v || v === 'ALL' || (k === 'drill_level' && v === 'AUTO')) {
+          next.delete(k);
+        } else {
+          next.set(k, v);
+        }
+      }
+      // Strict cascading rule: Executive filter must be cleared & hidden unless Assigned is selected
+      const nextAssign = (next.get('assignment_state') ?? 'ALL').toUpperCase();
+      if (nextAssign !== 'ASSIGNED') {
+        next.delete('executive_id');
+        if (next.get('drill_level') === 'EXECUTIVE') {
+          next.delete('drill_level');
+        }
+      }
+      setSearchParams(next, { replace: true });
+    },
+    [searchParams, setSearchParams]
+  );
+
+  const resetAllFilters = useCallback(() => {
+    setSearchParams(new URLSearchParams(), { replace: true });
+  }, [setSearchParams]);
+
+  const buildCaseRegisterLink = useCallback(
+    (overrides?: Record<string, string | null>) => {
+      const p = new URLSearchParams();
+      if (effectiveClientId) p.set('client_id', effectiveClientId);
+      if (assignmentState === 'ASSIGNED' || assignmentState === 'UNASSIGNED') {
+        p.set('assignment_state', assignmentState);
+      }
+      if (bucket) p.set('bucket', bucket);
+      if (city) p.set('city', city);
+      if (assignmentState === 'ASSIGNED' && executiveId) p.set('owner_id', executiveId);
+      if (
+        paymentState === 'PAID' ||
+        paymentState === 'UNPAID' ||
+        paymentState === 'UNCLASSIFIED' ||
+        paymentState === 'PENDING_UNKNOWN' ||
+        paymentState === 'PARTIAL'
+      ) {
+        p.set('payment_state', paymentState);
+      }
+      if (overrides) {
+        for (const [k, v] of Object.entries(overrides)) {
+          if (!v) p.delete(k);
+          else p.set(k, v);
+        }
+      }
+      const qs = p.toString();
+      return qs ? `/cases?${qs}` : '/cases';
+    },
+    [effectiveClientId, assignmentState, bucket, city, executiveId, paymentState]
+  );
+
+  const loadDashboard = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [cRes, uRes, aRes, colRes] = await Promise.all([
-        apiRequest<ClientRecord[]>('/clients?per_page=200'),
-        apiRequest<UserRecord[]>('/users?per_page=200'),
-        apiRequest<AuditEntry[]>('/audit'),
-        apiRequest<CollectionsSummaryResponse>('/collections/summary'),
-      ]);
-      setClients(cRes.data);
-      setUsers(uRes.data);
-      setAudits(aRes.data);
-      setCollections(colRes.data);
-      setLastRefreshed(new Date().toISOString());
+      const q = new URLSearchParams();
+      if (effectiveClientId) q.set('client_id', effectiveClientId);
+      if (assignmentState !== 'ALL') q.set('assignment_state', assignmentState);
+      if (bucket) q.set('bucket', bucket);
+      if (city) q.set('city', city);
+      if (assignmentState === 'ASSIGNED' && executiveId) q.set('executive_id', executiveId);
+      if (paymentState !== 'ALL') q.set('payment_state', paymentState);
+      if (dateFrom) q.set('date_from', dateFrom);
+      if (dateTo) q.set('date_to', dateTo);
+      if (drillLevel !== 'AUTO') q.set('drill_level', drillLevel);
+      if (sortBy) q.set('sort_by', sortBy);
+
+      const res = await apiRequest<ManagementDashboardResponse>(
+        `/dashboard/management${q.toString() ? `?${q.toString()}` : ''}`
+      );
+      setDashboard(res.data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load foundation metrics.');
+      setError(err instanceof ApiRequestError ? err.message : 'Failed to load management dashboard.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [
+    effectiveClientId,
+    assignmentState,
+    bucket,
+    city,
+    executiveId,
+    paymentState,
+    dateFrom,
+    dateTo,
+    drillLevel,
+    sortBy,
+  ]);
+
+  const loadInsightsAndClients = useCallback(async () => {
+    setInsightsLoading(true);
+    try {
+      const q = effectiveClientId ? `?client_id=${encodeURIComponent(effectiveClientId)}` : '';
+      const [intRes, cliRes] = await Promise.all([
+        apiRequest<{ insights: IntelligenceInsight[]; generated_at_utc: string }>(`/intelligence${q}`),
+        apiRequest<ClientRecord[]>('/clients?per_page=200'),
+      ]);
+      setInsights(Array.isArray(intRes.data?.insights) ? intRes.data.insights : []);
+      setClients(cliRes.data);
+    } catch {
+      // Non-fatal; surfaced cleanly in intelligence panel if empty
+    } finally {
+      setInsightsLoading(false);
+    }
+  }, [effectiveClientId]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    loadDashboard();
+  }, [loadDashboard]);
 
-  const activeClients = clients.filter((c) => c.status === 'ACTIVE');
-  const activeEmployees = users.filter((u) => u.role === 'EMPLOYEE' && u.status === 'ACTIVE');
-  const totalPortfolioCases = clients.reduce((acc, c) => acc + c.total_cases, 0);
-  const totalPortfolioPos = sumDecimalStrings(clients.map((c) => c.total_pos));
-  const assignedCases = activeEmployees.reduce((acc, u) => acc + u.active_cases_count, 0);
-  const assignedPos = sumDecimalStrings(activeEmployees.map((u) => u.active_pos));
+  useEffect(() => {
+    loadInsightsAndClients();
+  }, [loadInsightsAndClients]);
 
-  const checklist = [
-    {
-      label: 'Organization & Management role verified',
-      done: true,
-      actionLabel: 'Verified',
-      onClick: () => navigate('/audit'),
-    },
-    {
-      label: 'Create financial clients and configure transfer approval rules',
-      done: clients.length > 0,
-      actionLabel: clients.length > 0 ? `${clients.length} clients` : 'Add client',
-      onClick: () => navigate('/clients'),
-    },
-    {
-      label: 'Onboard employees, capacity limits, weights, and client scope',
-      done: activeEmployees.length > 0,
-      actionLabel:
-        activeEmployees.length > 0 ? `${activeEmployees.length} executives` : 'Add employee',
-      onClick: () => navigate('/employees'),
-    },
-    {
-      label: 'Master allocation import & Case Register ready',
-      done: totalPortfolioCases > 0,
-      actionLabel: totalPortfolioCases > 0 ? `${formatCount(totalPortfolioCases)} cases` : 'Import Master',
-      onClick: () => navigate(totalPortfolioCases > 0 ? '/cases' : '/imports'),
-    },
-    {
-      label: 'Distribute unassigned & pool cases via Smart Distribution Engine',
-      done: assignedCases > 0,
-      actionLabel: 'Allocation Engine',
-      onClick: () => navigate('/allocation'),
-    },
-    {
-      label: 'Review Release Requests, Ready-to-Assign Pool & Case Transfers',
-      done: true,
-      actionLabel: 'Releases & Pool',
-      onClick: () => navigate('/releases'),
-    },
-    {
-      label: 'Verify uploaded payments, timestamp attribution & explicit settlements',
-      done: Boolean(collections && (collections.dac.paid_count + collections.ecs.paid_count + collections.special.paid_count > 0)),
-      actionLabel: 'Payments Workbench',
-      onClick: () => navigate('/payments'),
-    },
-    {
-      label: 'Monitor post-settlement Rollback Management & isolated recovery audit',
-      done: true,
-      actionLabel: 'Rollback Register',
-      onClick: () => navigate('/rollback'),
-    },
-  ];
+  const handleRunReconcile = async () => {
+    setReconciling(true);
+    try {
+      const res = await apiRequest<ReconciliationSummary>('/dashboard/reconcile', {
+        method: 'POST',
+        idempotencyKey: generateIdempotencyKey(),
+        body: effectiveClientId ? { client_id: Number(effectiveClientId) } : {},
+      });
+      setReconcileResult(res.data);
+      setReconcileDrawerOpen(true);
+      pushToast({
+        kind: res.data.is_reconciled ? 'success' : 'error',
+        title: res.data.is_reconciled
+          ? 'Portfolio & financial invariants reconciled'
+          : 'Reconciliation found discrepancies',
+      });
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: err instanceof ApiRequestError ? err.message : 'Reconciliation check failed.',
+      });
+    } finally {
+      setReconciling(false);
+    }
+  };
+
+  const kpis = dashboard?.kpis;
+  const activeReconciliation = reconcileResult ?? dashboard?.reconciliation ?? null;
+
+  const hasActiveFilters = Boolean(
+    urlClientId ||
+      assignmentState !== 'ALL' ||
+      bucket ||
+      city ||
+      executiveId ||
+      paymentState !== 'ALL' ||
+      dateFrom ||
+      dateTo ||
+      drillLevel !== 'AUTO' ||
+      sortBy !== 'pos_desc'
+  );
+
+  // Drill-down breadcrumbs representing the strict hierarchy path
+  const hierarchyBreadcrumbs = useMemo(() => {
+    const items: Array<{ label: string; onClick: () => void; current?: boolean }> = [
+      {
+        label: 'Portfolio Overview',
+        onClick: () =>
+          updateFilterParams({
+            assignment_state: null,
+            bucket: null,
+            city: null,
+            executive_id: null,
+            payment_state: null,
+            drill_level: 'ASSIGNMENT',
+          }),
+      },
+    ];
+    if (assignmentState !== 'ALL') {
+      items.push({
+        label: assignmentState === 'ASSIGNED' ? 'Assigned' : 'Unassigned',
+        onClick: () =>
+          updateFilterParams({
+            bucket: null,
+            city: null,
+            executive_id: null,
+            payment_state: null,
+            drill_level: 'BUCKET',
+          }),
+      });
+    }
+    if (bucket) {
+      items.push({
+        label: `Bucket: ${bucket}`,
+        onClick: () =>
+          updateFilterParams({
+            city: null,
+            executive_id: null,
+            payment_state: null,
+            drill_level: 'CITY',
+          }),
+      });
+    }
+    if (city) {
+      items.push({
+        label: `City: ${city}`,
+        onClick: () =>
+          updateFilterParams({
+            executive_id: null,
+            payment_state: null,
+            drill_level: assignmentState === 'ASSIGNED' ? 'EXECUTIVE' : 'PAYMENT_STATE',
+          }),
+      });
+    }
+    if (assignmentState === 'ASSIGNED' && executiveId) {
+      const exec = dashboard?.facets.executives.find((e) => String(e.id) === executiveId);
+      items.push({
+        label: exec ? `${exec.full_name} (${exec.employee_code})` : `Executive #${executiveId}`,
+        onClick: () =>
+          updateFilterParams({
+            payment_state: null,
+            drill_level: 'PAYMENT_STATE',
+          }),
+      });
+    }
+    if (paymentState !== 'ALL') {
+      items.push({
+        label:
+          paymentState === 'PAID'
+            ? 'Paid (Confirmed Settled)'
+            : paymentState === 'UNPAID'
+              ? 'Unpaid'
+              : paymentState === 'PARTIAL'
+                ? 'Has Partial Payment'
+                : 'Unclassified / Exceptions',
+        onClick: () => updateFilterParams({ drill_level: 'AGREEMENTS' }),
+      });
+    }
+    if (items.length > 0) {
+      items[items.length - 1].current = true;
+    }
+    return items;
+  }, [assignmentState, bucket, city, executiveId, paymentState, dashboard?.facets.executives, updateFilterParams]);
+
+  const handleDrillRow = (row: HierarchyBreakdownRow) => {
+    const lvl = dashboard?.hierarchy.level;
+    if (lvl === 'ASSIGNMENT') {
+      updateFilterParams({
+        assignment_state: row.dim_key,
+        drill_level: 'BUCKET',
+      });
+    } else if (lvl === 'BUCKET') {
+      updateFilterParams({
+        bucket: row.dim_key,
+        drill_level: 'CITY',
+      });
+    } else if (lvl === 'CITY') {
+      updateFilterParams({
+        city: row.dim_key,
+        drill_level: assignmentState === 'ASSIGNED' ? 'EXECUTIVE' : 'PAYMENT_STATE',
+      });
+    } else if (lvl === 'EXECUTIVE') {
+      updateFilterParams({
+        assignment_state: 'ASSIGNED',
+        executive_id: row.dim_key,
+        drill_level: 'PAYMENT_STATE',
+      });
+    } else if (lvl === 'PAYMENT_STATE') {
+      updateFilterParams({
+        payment_state: row.dim_key,
+        drill_level: 'AGREEMENTS',
+      });
+    }
+  };
+
+  const maxBreakdownPos = useMemo(() => {
+    const rows = dashboard?.hierarchy.rows ?? [];
+    if (rows.length === 0) return 1;
+    let maxVal = 1;
+    for (const r of rows) {
+      const p = Number(toPaise(isAgreementRow(r) ? r.principal_outstanding : r.total_pos));
+      if (p > maxVal) maxVal = p;
+    }
+    return maxVal;
+  }, [dashboard?.hierarchy.rows]);
+
+  const selectedExecutiveName = useMemo(() => {
+    if (!executiveId) return '';
+    return dashboard?.facets.executives.find((e) => String(e.id) === executiveId)?.full_name ?? '';
+  }, [executiveId, dashboard?.facets.executives]);
 
   return (
     <div className="flex flex-col gap-6">
       {/* Page Header */}
-      <div className="flex flex-wrap items-end justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-[20px] font-semibold text-[var(--text-primary)] m-0">
-            Management Overview
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-[20px] font-semibold text-[var(--text-primary)] m-0">
+              Management Dashboard &amp; Intelligence
+            </h1>
+            {activeReconciliation && (
+              <button
+                type="button"
+                onClick={() => {
+                  setReconcileResult(activeReconciliation);
+                  setReconcileDrawerOpen(true);
+                }}
+                className="focus-ring cursor-pointer rounded-[6px]"
+                title="View portfolio and financial reconciliation checks"
+              >
+                <StatusBadge status={activeReconciliation.is_reconciled ? 'ACTIVE' : 'ESCALATED'} />
+              </button>
+            )}
+          </div>
           <p className="text-[13px] text-[var(--text-muted)] mt-1 mb-0">
-            {organization?.name} · Foundation setup, authorized clients, executive capacity, and
-            audit trail
+            {organization?.name} · Unique-case POS accounting · DAC, ECS &amp; SPECIAL tracked
+            separately
+            {dashboard?.generated_at_utc
+              ? ` · Updated ${formatISTDateTime(dashboard.generated_at_utc)} IST`
+              : ''}
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
-          {lastRefreshed && (
-            <span className="text-[12px] text-[var(--text-muted)] hidden sm:inline">
-              Updated {formatISTDateTime(lastRefreshed)}
-            </span>
-          )}
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="secondary"
             size="sm"
-            onClick={loadData}
+            onClick={handleRunReconcile}
+            loading={reconciling}
+            iconLeft={<ShieldCheck className="w-3.5 h-3.5" />}
+          >
+            Reconcile Check
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              loadDashboard();
+              loadInsightsAndClients();
+            }}
             loading={loading}
             iconLeft={<RefreshCw className="w-3.5 h-3.5" />}
           >
@@ -167,215 +456,1437 @@ export function ManagementOverviewPage() {
           <Button
             variant="primary"
             size="sm"
-            onClick={() => navigate('/employees?new=1')}
-            iconLeft={<Users className="w-3.5 h-3.5" />}
+            onClick={() => navigate('/reports')}
+            iconLeft={<FileBarChart2 className="w-3.5 h-3.5" />}
           >
-            Add Employee
+            22 Collection Reports
           </Button>
         </div>
       </div>
 
-      {/* KPI Row */}
-      <section aria-label="Foundation metrics" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-        <KpiCard
-          label="Active Financial Clients"
-          value={formatCount(activeClients.length)}
-          secondaryValue={`${formatCount(clients.length)} total configured`}
-          definitionTooltip="Financial institutions whose loan portfolios are managed by this organization."
-          icon={<Building2 className="w-4 h-4" />}
-          loading={loading}
-          error={error}
-          onRetry={loadData}
-          onClick={() => navigate('/clients')}
-        />
-        <KpiCard
-          label="Active Employees"
-          value={formatCount(activeEmployees.length)}
-          secondaryValue={`${formatCount(users.length)} total user accounts`}
-          definitionTooltip="Active executives eligible to hold case ownership within authorized clients."
-          icon={<Users className="w-4 h-4" />}
-          loading={loading}
-          error={error}
-          onRetry={loadData}
-          onClick={() => navigate('/employees')}
-        />
-        <KpiCard
-          label="Client Portfolio POS"
-          value={formatINRCompact(totalPortfolioPos)}
-          exactValueTooltip={formatINR(totalPortfolioPos)}
-          secondaryValue={`${formatCount(totalPortfolioCases)} unique cases`}
-          definitionTooltip="Principal Outstanding summed strictly over unique canonical case records, never payment joins."
-          icon={<Wallet className="w-4 h-4" />}
-          loading={loading}
-          error={error}
-          onRetry={loadData}
-          onClick={() => navigate('/cases')}
-        />
-        <KpiCard
-          label="Active Assigned POS"
-          value={formatINRCompact(assignedPos)}
-          exactValueTooltip={formatINR(assignedPos)}
-          secondaryValue={`${formatCount(assignedCases)} active assigned cases`}
-          definitionTooltip="Total POS currently held by active employees."
-          icon={<ShieldCheck className="w-4 h-4" />}
-          loading={loading}
-          error={error}
-          onRetry={loadData}
-          onClick={() => navigate('/employees?role=EMPLOYEE&status=ACTIVE')}
-        />
+      {/* Section 16: 17 Clickable KPI Cards */}
+      <section aria-label="Portfolio and queue KPIs" className="flex flex-col gap-3">
+        {/* Portfolio Band: 12 KPIs with Paid + Unpaid + Unclassified = Total */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          <KpiCard
+            label="Total Cases"
+            value={formatCount(kpis?.total_cases ?? 0)}
+            secondaryValue="Paid + Unpaid + Unclassified"
+            definitionTooltip="Unique canonical cases matching current dashboard filters."
+            icon={<Briefcase className="w-4 h-4" />}
+            loading={loading}
+            error={error}
+            onRetry={loadDashboard}
+            onClick={() => navigate(buildCaseRegisterLink())}
+          />
+          <KpiCard
+            label="Total POS"
+            value={formatINRCompact(kpis?.total_pos ?? '0.00')}
+            exactValueTooltip={formatINR(kpis?.total_pos ?? '0.00')}
+            secondaryValue={kpis ? formatINR(kpis.total_pos) : '₹0.00'}
+            definitionTooltip="Principal Outstanding summed strictly over unique cases, never payment joins."
+            icon={<Wallet className="w-4 h-4" />}
+            loading={loading}
+            error={error}
+            onRetry={loadDashboard}
+            onClick={() => navigate(buildCaseRegisterLink())}
+          />
+          <KpiCard
+            label="Assigned Cases"
+            value={formatCount(kpis?.assigned_cases ?? 0)}
+            secondaryValue="With active owner interval"
+            icon={<Users className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate(buildCaseRegisterLink({ assignment_state: 'ASSIGNED' }))}
+          />
+          <KpiCard
+            label="Assigned POS"
+            value={formatINRCompact(kpis?.assigned_pos ?? '0.00')}
+            exactValueTooltip={formatINR(kpis?.assigned_pos ?? '0.00')}
+            secondaryValue={kpis ? formatINR(kpis.assigned_pos) : '₹0.00'}
+            icon={<ShieldCheck className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate(buildCaseRegisterLink({ assignment_state: 'ASSIGNED' }))}
+          />
+          <KpiCard
+            label="Unassigned Cases"
+            value={formatCount(kpis?.unassigned_cases ?? 0)}
+            secondaryValue="Unassigned + Ready to Assign"
+            icon={<Layers className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate(buildCaseRegisterLink({ assignment_state: 'UNASSIGNED' }))}
+          />
+          <KpiCard
+            label="Unassigned POS"
+            value={formatINRCompact(kpis?.unassigned_pos ?? '0.00')}
+            exactValueTooltip={formatINR(kpis?.unassigned_pos ?? '0.00')}
+            secondaryValue={kpis ? formatINR(kpis.unassigned_pos) : '₹0.00'}
+            icon={<Wallet className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate(buildCaseRegisterLink({ assignment_state: 'UNASSIGNED' }))}
+          />
+          <KpiCard
+            label="Paid Cases (Settled)"
+            value={formatCount(kpis?.paid_cases ?? 0)}
+            secondaryValue="Management-confirmed settled only"
+            definitionTooltip="Cases explicitly confirmed as settled (ALREADY_PAID / CONFIRMED_SETTLED). Partial payments never count as Paid."
+            icon={<CheckCircle2 className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'PAID' }))}
+          />
+          <KpiCard
+            label="Paid POS"
+            value={formatINRCompact(kpis?.paid_pos ?? '0.00')}
+            exactValueTooltip={formatINR(kpis?.paid_pos ?? '0.00')}
+            secondaryValue={kpis ? formatINR(kpis.paid_pos) : '₹0.00'}
+            icon={<CheckCircle2 className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'PAID' }))}
+          />
+          <KpiCard
+            label="Unpaid Cases"
+            value={formatCount(kpis?.unpaid_cases ?? 0)}
+            secondaryValue={`${formatCount(kpis?.partial_payment_cases ?? 0)} with partial payment`}
+            definitionTooltip="Active unsettled cases excluding Confirmed Settled and Unclassified/Exception accounts."
+            icon={<AlertCircle className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'UNPAID' }))}
+          />
+          <KpiCard
+            label="Unpaid POS"
+            value={formatINRCompact(kpis?.unpaid_pos ?? '0.00')}
+            exactValueTooltip={formatINR(kpis?.unpaid_pos ?? '0.00')}
+            secondaryValue={kpis ? formatINR(kpis.unpaid_pos) : '₹0.00'}
+            icon={<AlertCircle className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'UNPAID' }))}
+          />
+          <KpiCard
+            label="Unclassified / Exceptions"
+            value={formatCount(kpis?.unclassified_cases ?? 0)}
+            secondaryValue={
+              kpis
+                ? `${formatINRCompact(kpis.unclassified_pos)} · Restricted / pending`
+                : '₹0.00'
+            }
+            definitionTooltip="Unsettled cases with pending payment decisions, attribution exceptions, or RESTRICTED hold so Paid + Unpaid + Unclassified = Total."
+            icon={<AlertCircle className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'UNCLASSIFIED' }))}
+          />
+          <KpiCard
+            label="Has Partial Payment"
+            value={formatCount(kpis?.partial_payment_cases ?? 0)}
+            secondaryValue={
+              kpis
+                ? `${formatINRCompact(kpis.partial_payment_pos)} · Still Unpaid`
+                : '₹0.00'
+            }
+            definitionTooltip="Unsettled cases with confirmed partial PAID receipts. Tracked separately and never counted in Paid Cases."
+            icon={<Clock className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'PARTIAL' }))}
+          />
+        </div>
+
+        {/* Workflow Queues (4 KPIs) + Strictly Separated Collections (3 KPIs) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-3">
+          <KpiCard
+            label="Pending Settlement Review"
+            value={formatCount(kpis?.pending_settlement_review_cases ?? 0)}
+            secondaryValue={`${formatCount(kpis?.pending_payment_decisions_count ?? 0)} payment reviews`}
+            definitionTooltip="Cases meeting approximate foreclosure awaiting explicit management settlement confirmation."
+            icon={<Clock className="w-4 h-4" />}
+            loading={loading}
+            onClick={() =>
+              navigate(buildCaseRegisterLink({ settlement_status: 'PENDING_CONFIRMATION' }))
+            }
+          />
+          <KpiCard
+            label="Ready to Assign"
+            value={formatCount(kpis?.ready_to_assign_cases ?? 0)}
+            secondaryValue={kpis ? formatINRCompact(kpis.ready_to_assign_pos) : '₹0'}
+            icon={<Layers className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate('/releases?tab=ready')}
+          />
+          <KpiCard
+            label="Release Requests"
+            value={formatCount(kpis?.release_requests_count ?? 0)}
+            secondaryValue={`${formatCount(kpis?.release_requested_cases ?? 0)} case(s) held`}
+            icon={<UploadCloud className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate('/releases')}
+          />
+          <KpiCard
+            label="Rollback Cases"
+            value={formatCount(kpis?.rollback_cases ?? 0)}
+            secondaryValue={kpis ? formatINRCompact(kpis.rollback_pos) : '₹0'}
+            icon={<RotateCcw className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate('/rollback')}
+          />
+          <KpiCard
+            label="Total DAC Collection"
+            value={formatINRCompact(kpis?.total_dac_collection ?? '0.00')}
+            exactValueTooltip={formatINR(kpis?.total_dac_collection ?? '0.00')}
+            secondaryValue={
+              kpis
+                ? `${formatCount(kpis.dac_paid_count)} Paid · of which rollback: ${formatINRCompact(kpis.dac_rollback_collection)} (${formatCount(kpis.dac_rollback_count)})`
+                : '0 Paid'
+            }
+            definitionTooltip="Verified Paid DAC collections. Never combined with ECS or SPECIAL."
+            accentColorVar="var(--pay-dac)"
+            icon={<IndianRupee className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate('/payments?tab=PAID&type=DAC')}
+          />
+          <KpiCard
+            label="Total ECS"
+            value={formatINRCompact(kpis?.total_ecs_collection ?? '0.00')}
+            exactValueTooltip={formatINR(kpis?.total_ecs_collection ?? '0.00')}
+            secondaryValue={
+              kpis
+                ? `${formatCount(kpis.ecs_paid_count)} Paid · of which rollback: ${formatINRCompact(kpis.ecs_rollback_collection)} (${formatCount(kpis.ecs_rollback_count)})`
+                : '0 Paid'
+            }
+            definitionTooltip="Verified Paid ECS collections tracked separately from DAC."
+            accentColorVar="var(--pay-ecs)"
+            icon={<IndianRupee className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate('/payments?tab=PAID&type=ECS')}
+          />
+          <KpiCard
+            label="Total Special"
+            value={formatINRCompact(kpis?.total_special_collection ?? '0.00')}
+            exactValueTooltip={formatINR(kpis?.total_special_collection ?? '0.00')}
+            secondaryValue={
+              kpis
+                ? `${formatCount(kpis.special_paid_count)} Paid · of which rollback: ${formatINRCompact(kpis.special_rollback_collection)} (${formatCount(kpis.special_rollback_count)})`
+                : '0 Paid'
+            }
+            definitionTooltip="Verified Paid SPECIAL collections tracked separately from DAC and ECS."
+            accentColorVar="var(--pay-special)"
+            icon={<Sparkles className="w-4 h-4" />}
+            loading={loading}
+            onClick={() => navigate('/payments?tab=PAID&type=SPECIAL')}
+          />
+        </div>
       </section>
 
-      {/* Separated Collections Reconciliation Strip (DAC / ECS / SPECIAL never combined) */}
-      <section aria-label="Collections reconciliation metrics" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-        <KpiCard
-          label="DAC Realized (Direct)"
-          value={collections ? formatINRCompact(collections.dac.paid_total) : '₹0'}
-          exactValueTooltip={collections ? formatINR(collections.dac.paid_total) : undefined}
-          secondaryValue={
-            collections
-              ? `${collections.dac.paid_count} Paid · Pending ${formatINR(collections.dac.pending_total)}`
-              : 'Loading…'
-          }
-          definitionTooltip="Verified Paid DAC collections attributed by actual payment timestamp. Never combined with ECS or SPECIAL."
-          icon={<IndianRupee className="w-4 h-4" />}
-          loading={loading}
-          onClick={() => navigate('/payments?type=DAC')}
-        />
-        <KpiCard
-          label="ECS Tracked (Mandate)"
-          value={collections ? formatINRCompact(collections.ecs.paid_total) : '₹0'}
-          exactValueTooltip={collections ? formatINR(collections.ecs.paid_total) : undefined}
-          secondaryValue={
-            collections
-              ? `${collections.ecs.paid_count} Paid · Pending ${formatINR(collections.ecs.pending_total)}`
-              : 'Loading…'
-          }
-          definitionTooltip="Verified Paid ECS collections tracked separately from executive DAC totals."
-          icon={<IndianRupee className="w-4 h-4" />}
-          loading={loading}
-          onClick={() => navigate('/payments?type=ECS')}
-        />
-        <KpiCard
-          label="SPECIAL Tracked"
-          value={collections ? formatINRCompact(collections.special.paid_total) : '₹0'}
-          exactValueTooltip={collections ? formatINR(collections.special.paid_total) : undefined}
-          secondaryValue={
-            collections
-              ? `${collections.special.paid_count} Paid · Pending ${formatINR(collections.special.pending_total)}`
-              : 'Loading…'
-          }
-          definitionTooltip="Verified Paid SPECIAL settlements/schemes tracked separately."
-          icon={<IndianRupee className="w-4 h-4" />}
-          loading={loading}
-          onClick={() => navigate('/payments?type=SPECIAL')}
-        />
-        <KpiCard
-          label="Pending Payment Review"
-          value={formatCount((collections?.pending_review_count ?? 0) + (collections?.exceptions_count ?? 0))}
-          secondaryValue={`${formatCount(collections?.pending_review_count ?? 0)} Pending · ${formatCount(collections?.exceptions_count ?? 0)} Exceptions`}
-          definitionTooltip="Uploaded payments awaiting Paid/Unpaid confirmation or manual timestamp attribution resolution."
-          icon={<AlertCircle className="w-4 h-4" />}
-          loading={loading}
-          onClick={() => navigate('/payments')}
-        />
-      </section>
-
-      {/* Onboarding Checklist + Recent Audit */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        <section className="lg:col-span-5 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-5">
-          <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0 mb-1">
-            Foundation Readiness Checklist
-          </h2>
-          <p className="text-[12px] text-[var(--text-muted)] m-0 mb-4">
-            Complete Phase 1 setup before importing Master Allocation files.
-          </p>
-
-          <div className="divide-y divide-[var(--border-default)]">
-            {checklist.map((item) => (
-              <div key={item.label} className="py-3 flex items-center justify-between gap-3">
-                <div className="flex items-start gap-2.5 min-w-0">
-                  {item.done ? (
-                    <CheckCircle2
-                      className="w-4 h-4 mt-0.5 shrink-0 text-[var(--status-ok-fg)]"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <Clock
-                      className="w-4 h-4 mt-0.5 shrink-0 text-[var(--text-muted)]"
-                      aria-hidden="true"
-                    />
-                  )}
-                  <span className="text-[13px] text-[var(--text-primary)]">{item.label}</span>
-                </div>
-                {item.onClick ? (
-                  <Button variant="secondary" size="sm" onClick={item.onClick}>
-                    {item.actionLabel}
-                  </Button>
-                ) : (
-                  <span className="text-[12px] text-[var(--text-muted)] whitespace-nowrap shrink-0">
-                    {item.actionLabel}
-                  </span>
-                )}
-              </div>
-            ))}
+      {/* Section 16.2: Strict Cascading Filter Strip */}
+      <section
+        aria-label="Cascading portfolio filters"
+        className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex flex-col gap-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--text-primary)]">
+            <Filter className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />
+            <span>Cascading Hierarchy Filters</span>
+            <span className="text-[12px] font-normal text-[var(--text-muted)]">
+              1. Assigned / Unassigned → 2. Bucket → 3. City
+              {assignmentState === 'ASSIGNED' ? ' → 4. Executive' : ' (select Assigned for Executive)'}
+            </span>
           </div>
-        </section>
-
-        <section className="lg:col-span-7 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-5">
-          <div className="flex items-center justify-between gap-3 mb-4">
-            <div>
-              <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0">
-                Recent Audit Trail
-              </h2>
-              <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5">
-                Every login, client change, and employee update is immutably recorded.
-              </p>
-            </div>
+          {hasActiveFilters && (
             <Button
-              variant="secondary"
+              variant="ghost"
               size="sm"
-              onClick={() => navigate('/audit')}
-              iconLeft={<FileClock className="w-3.5 h-3.5" />}
+              onClick={resetAllFilters}
+              iconLeft={<X className="w-3.5 h-3.5" />}
             >
-              View all
+              Reset Filters
             </Button>
-          </div>
+          )}
+        </div>
 
-          {loading ? (
-            <div className="flex flex-col gap-2.5 animate-pulse">
-              {Array.from({ length: 4 }).map((_, i) => (
-                <div key={i} className="h-10 rounded bg-[var(--bg-subtle)]" />
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2.5 items-end">
+          {/* Client Filter */}
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-muted)]">
+            <span className="font-medium">Client</span>
+            <select
+              aria-label="Filter by client"
+              value={urlClientId}
+              onChange={(e) => updateFilterParams({ client_id: e.target.value || null })}
+              className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-primary)]"
+            >
+              <option value="">
+                {selectedClientId !== 'ALL' ? 'Header Client Scope' : 'All Authorized Clients'}
+              </option>
+              {clients.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
               ))}
-            </div>
-          ) : audits.length === 0 ? (
-            <div className="py-8 text-center text-[13px] text-[var(--text-muted)]">
-              No audit events recorded in this session yet.
-            </div>
-          ) : (
-            <div className="divide-y divide-[var(--border-default)]">
-              {audits.slice(0, 6).map((a) => (
-                <div
-                  key={a.id}
-                  className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-[13px]"
+            </select>
+          </label>
+
+          {/* Step 1: Assigned / Unassigned */}
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-muted)]">
+            <span className="font-medium">1. Assignment State</span>
+            <select
+              aria-label="Filter by assignment state"
+              value={assignmentState}
+              onChange={(e) =>
+                updateFilterParams({
+                  assignment_state: e.target.value === 'ALL' ? null : e.target.value,
+                  executive_id: null,
+                })
+              }
+              className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-primary)]"
+            >
+              <option value="ALL">All (Assigned &amp; Unassigned)</option>
+              <option value="ASSIGNED">Assigned</option>
+              <option value="UNASSIGNED">Unassigned</option>
+            </select>
+          </label>
+
+          {/* Step 2: Bucket */}
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-muted)]">
+            <span className="font-medium">2. Bucket</span>
+            <select
+              aria-label="Filter by bucket"
+              value={bucket}
+              onChange={(e) => updateFilterParams({ bucket: e.target.value || null })}
+              className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-primary)]"
+            >
+              <option value="">All Buckets</option>
+              {(dashboard?.facets.buckets ?? []).map((b) => (
+                <option key={b} value={b}>
+                  {b}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {/* Step 3: City */}
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-muted)]">
+            <span className="font-medium">3. City</span>
+            <select
+              aria-label="Filter by city"
+              value={city}
+              onChange={(e) => updateFilterParams({ city: e.target.value || null })}
+              className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-primary)]"
+            >
+              <option value="">All Cities</option>
+              {(dashboard?.facets.cities ?? []).map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          {/* Step 4: Executive — STRICTLY HIDDEN unless Assigned is selected */}
+          {assignmentState === 'ASSIGNED' && dashboard?.facets.executive_selector_visible !== false && (
+            <label className="flex flex-col gap-1 text-[12px] text-[var(--text-muted)]">
+              <span className="font-medium">4. Executive</span>
+              <select
+                aria-label="Filter by executive"
+                value={executiveId}
+                onChange={(e) => updateFilterParams({ executive_id: e.target.value || null })}
+                className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-primary)]"
+              >
+                <option value="">All Assigned Executives</option>
+                {(dashboard?.facets.executives ?? []).map((exec) => (
+                  <option key={exec.id} value={exec.id}>
+                    {exec.full_name} ({exec.employee_code})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          {/* Payment State */}
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-muted)]">
+            <span className="font-medium">Payment State</span>
+            <select
+              aria-label="Filter by payment state"
+              value={paymentState}
+              onChange={(e) =>
+                updateFilterParams({
+                  payment_state: e.target.value === 'ALL' ? null : e.target.value,
+                })
+              }
+              className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-primary)]"
+            >
+              <option value="ALL">All Payment States</option>
+              <option value="PAID">Paid (Confirmed Settled)</option>
+              <option value="UNPAID">Unpaid</option>
+              <option value="UNCLASSIFIED">Unclassified / Exceptions</option>
+              <option value="PARTIAL">Has Partial Payment</option>
+            </select>
+          </label>
+
+          {/* Date From / Date To */}
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-muted)]">
+            <span className="font-medium">Payment Date From</span>
+            <input
+              type="date"
+              aria-label="Payment date from"
+              value={dateFrom}
+              onChange={(e) => updateFilterParams({ date_from: e.target.value || null })}
+              className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-primary)]"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-muted)]">
+            <span className="font-medium">Payment Date To</span>
+            <input
+              type="date"
+              aria-label="Payment date to"
+              value={dateTo}
+              onChange={(e) => updateFilterParams({ date_to: e.target.value || null })}
+              className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-primary)]"
+            />
+          </label>
+        </div>
+
+        {/* Active filter summary line (clean inline text) */}
+        {hasActiveFilters && (
+          <div className="text-[12px] text-[var(--text-secondary)] flex flex-wrap items-center gap-2 pt-1 border-t border-[var(--border-default)]">
+            <span className="text-[var(--text-muted)]">Scope:</span>
+            {assignmentState !== 'ALL' && <span>Assignment = {assignmentState}</span>}
+            {bucket && <span>· Bucket = {bucket}</span>}
+            {city && <span>· City = {city}</span>}
+            {selectedExecutiveName && <span>· Executive = {selectedExecutiveName}</span>}
+            {paymentState !== 'ALL' && <span>· Payment = {paymentState}</span>}
+            {(dateFrom || dateTo) && (
+              <span>
+                · Window = {dateFrom || 'Start'} to {dateTo || 'Today'}
+              </span>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Main Analytics Grid: Left (Hierarchy + 4 Charts) | Right (Section 17 Intelligence Feed) */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
+        {/* Left 8 columns: Drill-Down Hierarchy Tree-Table + Charts */}
+        <div className="xl:col-span-8 flex flex-col gap-5 min-w-0">
+          {/* Interactive Drill-Down Hierarchy Tree-Table */}
+          <section className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] overflow-hidden">
+            <div className="px-4 py-3 border-b border-[var(--border-default)] flex flex-wrap items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0">
+                  Portfolio Drill-Down Hierarchy
+                </h2>
+                {/* Hierarchy Breadcrumbs */}
+                <nav aria-label="Hierarchy drill-down path" className="flex flex-wrap items-center gap-1 mt-1 text-[12px]">
+                  {hierarchyBreadcrumbs.map((bc, idx) => (
+                    <span key={bc.label} className="inline-flex items-center gap-1">
+                      {idx > 0 && <ChevronRight className="w-3 h-3 text-[var(--text-muted)]" />}
+                      <button
+                        type="button"
+                        onClick={bc.onClick}
+                        className={`focus-ring rounded px-1 py-0.5 cursor-pointer ${
+                          bc.current
+                            ? 'font-semibold text-[var(--brand-primary)]'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:underline'
+                        }`}
+                      >
+                        {bc.label}
+                      </button>
+                    </span>
+                  ))}
+                </nav>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Sort category rows"
+                  value={sortBy}
+                  onChange={(e) =>
+                    updateFilterParams({
+                      sort_by: e.target.value === 'pos_desc' ? null : e.target.value,
+                    })
+                  }
+                  className="focus-ring min-h-[32px] px-2.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-primary)]"
                 >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <StatusBadge status={a.role_code === 'EMPLOYEE' ? 'EMPLOYEE' : 'MANAGEMENT'} />
-                    <span className="font-medium text-[var(--text-primary)] truncate">
-                      {a.action}
+                  <option value="pos_desc">Sort: Highest POS</option>
+                  <option value="case_count_desc">Sort: Highest Case Count</option>
+                  <option value="unpaid_count_desc">Sort: Highest Unpaid Count</option>
+                  <option value="unpaid_pos_desc">Sort: Highest Unpaid POS</option>
+                  <option value="paid_count_desc">Sort: Highest Paid Count</option>
+                  <option value="bucket_asc">Sort: Bucket Order</option>
+                  <option value="city_asc">Sort: City Name (A–Z)</option>
+                  <option value="executive_asc">Sort: Executive Name (A–Z)</option>
+                  <option value="lowest_assigned_asc">Sort: Lowest Assigned First</option>
+                </select>
+                <select
+                  aria-label="Hierarchy level"
+                  value={drillLevel}
+                  onChange={(e) => updateFilterParams({ drill_level: e.target.value })}
+                  className="focus-ring min-h-[32px] px-2.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-primary)]"
+                >
+                  <option value="AUTO">
+                    Auto Level ({dashboard?.hierarchy.level ?? 'ASSIGNMENT'})
+                  </option>
+                  <option value="ASSIGNMENT">1. Assigned / Unassigned</option>
+                  <option value="BUCKET">2. Bucket</option>
+                  <option value="CITY">3. City</option>
+                  {assignmentState === 'ASSIGNED' && <option value="EXECUTIVE">4. Executive</option>}
+                  <option value="PAYMENT_STATE">5. Paid / Unpaid / Unclassified</option>
+                  <option value="AGREEMENTS">6. Agreement IDs</option>
+                </select>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => navigate(buildCaseRegisterLink())}
+                  iconRight={<ExternalLink className="w-3.5 h-3.5" />}
+                >
+                  Open in Register
+                </Button>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              {loading ? (
+                <div className="p-6 space-y-2.5 animate-pulse">
+                  {Array.from({ length: 4 }).map((_, i) => (
+                    <div key={i} className="h-10 rounded bg-[var(--bg-subtle)]" />
+                  ))}
+                </div>
+              ) : !dashboard || dashboard.hierarchy.rows.length === 0 ? (
+                <div className="py-10 px-4 text-center text-[13px] text-[var(--text-muted)]">
+                  No matching portfolio records for the current filters.
+                </div>
+              ) : dashboard.hierarchy.level === 'AGREEMENTS' ? (
+                <table className="w-full text-left border-collapse text-[13px]">
+                  <thead>
+                    <tr className="bg-[var(--bg-canvas)] border-b border-[var(--border-default)] text-[11px] font-semibold text-[var(--text-muted)]">
+                      <th className="py-2.5 px-3">Agreement ID</th>
+                      <th className="py-2.5 px-3">Customer</th>
+                      <th className="py-2.5 px-3">Bucket / City</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-3">Owner</th>
+                      <th className="py-2.5 px-3 text-right">POS</th>
+                      <th className="py-2.5 px-3 text-right" style={{ color: 'var(--pay-dac)' }}>
+                        DAC
+                      </th>
+                      <th className="py-2.5 px-3 text-right" style={{ color: 'var(--pay-ecs)' }}>
+                        ECS
+                      </th>
+                      <th className="py-2.5 px-3 text-right" style={{ color: 'var(--pay-special)' }}>
+                        Special
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-default)]">
+                    {(dashboard.hierarchy.rows as HierarchyAgreementRow[]).map((ag) => (
+                      <tr
+                        key={ag.id}
+                        onClick={() => navigate(`/cases?caseId=${ag.id}`)}
+                        className="hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+                      >
+                        <td className="py-2.5 px-3 font-mono font-medium text-[var(--brand-primary)] whitespace-nowrap">
+                          {ag.agreement_id}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="font-medium text-[var(--text-primary)]">{ag.customer_name}</div>
+                          <div className="text-[11px] text-[var(--text-muted)]">{ag.client_name}</div>
+                        </td>
+                        <td className="py-2.5 px-3 text-[var(--text-secondary)] whitespace-nowrap">
+                          {ag.bucket} · {ag.city}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <StatusBadge status={ag.case_status} />
+                            {ag.has_partial_payment && (
+                              <StatusBadge status="PARTIAL_PAID" />
+                            )}
+                            {ag.is_unclassified && (
+                              <StatusBadge status="INCOMPLETE_DATA" />
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-[var(--text-secondary)]">
+                          {ag.owner_name ? `${ag.owner_name} (${ag.owner_code})` : 'Unassigned'}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-semibold tabular-nums whitespace-nowrap">
+                          {formatINR(ag.principal_outstanding)}
+                        </td>
+                        <td
+                          className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap"
+                          style={{ color: 'var(--pay-dac)' }}
+                        >
+                          {formatINR(ag.dac_collection)}
+                        </td>
+                        <td
+                          className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap"
+                          style={{ color: 'var(--pay-ecs)' }}
+                        >
+                          {formatINR(ag.ecs_collection)}
+                        </td>
+                        <td
+                          className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap"
+                          style={{ color: 'var(--pay-special)' }}
+                        >
+                          {formatINR(ag.special_collection)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <table className="w-full text-left border-collapse text-[13px]">
+                  <thead>
+                    <tr className="bg-[var(--bg-canvas)] border-b border-[var(--border-default)] text-[11px] font-semibold text-[var(--text-muted)]">
+                      <th className="py-2.5 px-3">Dimension ({dashboard.hierarchy.level})</th>
+                      <th className="py-2.5 px-3 text-right">Cases</th>
+                      <th className="py-2.5 px-3 text-right">Total POS</th>
+                      <th className="py-2.5 px-3 text-right">Paid (POS)</th>
+                      <th className="py-2.5 px-3 text-right">Unpaid (POS)</th>
+                      <th className="py-2.5 px-3 text-right">Unclassified (POS)</th>
+                      <th className="py-2.5 px-3 text-right" style={{ color: 'var(--pay-dac)' }}>
+                        DAC
+                      </th>
+                      <th className="py-2.5 px-3 text-right" style={{ color: 'var(--pay-ecs)' }}>
+                        ECS
+                      </th>
+                      <th className="py-2.5 px-3 text-right" style={{ color: 'var(--pay-special)' }}>
+                        Special
+                      </th>
+                      <th className="py-2.5 px-3 text-right">Drill</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-default)]">
+                    {(dashboard.hierarchy.rows as HierarchyBreakdownRow[]).map((row) => {
+                      const pct = Math.max(
+                        3,
+                        Math.round((Number(toPaise(row.total_pos)) / maxBreakdownPos) * 100)
+                      );
+                      const lvl = dashboard.hierarchy.level;
+                      const rowScopeOverride: Record<string, string | null> =
+                        lvl === 'ASSIGNMENT'
+                          ? { assignment_state: row.dim_key }
+                          : lvl === 'BUCKET'
+                            ? { bucket: row.dim_key }
+                            : lvl === 'CITY'
+                              ? { city: row.dim_key }
+                              : lvl === 'EXECUTIVE'
+                                ? { assignment_state: 'ASSIGNED', owner_id: row.dim_key }
+                                : {};
+                      return (
+                        <tr
+                          key={row.dim_key}
+                          onClick={() => handleDrillRow(row)}
+                          className="hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+                        >
+                          <td className="py-2.5 px-3 min-w-[170px]">
+                            <div className="font-medium text-[var(--text-primary)]">{row.label}</div>
+                            <div className="mt-1 h-1.5 w-full max-w-[160px] rounded-full bg-[var(--bg-muted)] overflow-hidden">
+                              <div
+                                style={{ width: `${pct}%`, backgroundColor: 'var(--brand-primary)' }}
+                                className="h-full rounded-full"
+                              />
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums font-medium">
+                            {formatCount(row.case_count)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums font-semibold whitespace-nowrap">
+                            {formatINRCompact(row.total_pos)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                navigate(buildCaseRegisterLink({ ...rowScopeOverride, payment_state: 'PAID' }));
+                              }}
+                              className="hover:underline cursor-pointer"
+                              title="Drill down to Paid Agreement IDs"
+                            >
+                              <span className="text-[var(--status-ok-fg)] font-medium">
+                                {formatCount(row.paid_count)}
+                              </span>{' '}
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                ({formatINRCompact(row.paid_pos)})
+                              </span>
+                            </button>
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                navigate(buildCaseRegisterLink({ ...rowScopeOverride, payment_state: 'UNPAID' }));
+                              }}
+                              className="hover:underline cursor-pointer text-right"
+                              title="Drill down to Unpaid Agreement IDs"
+                            >
+                              <div>
+                                <span className="text-[var(--status-danger-fg)] font-medium">
+                                  {formatCount(row.unpaid_count)}
+                                </span>{' '}
+                                <span className="text-[11px] text-[var(--text-muted)]">
+                                  ({formatINRCompact(row.unpaid_pos)})
+                                </span>
+                              </div>
+                              {row.partial_payment_count > 0 && (
+                                <div className="text-[10px] text-[var(--status-info-fg)]">
+                                  {formatCount(row.partial_payment_count)} partial
+                                </div>
+                              )}
+                            </button>
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                navigate(
+                                  buildCaseRegisterLink({ ...rowScopeOverride, payment_state: 'UNCLASSIFIED' })
+                                );
+                              }}
+                              className="hover:underline cursor-pointer text-[var(--text-secondary)]"
+                              title="Drill down to Unclassified / Exception Agreement IDs"
+                            >
+                              <span className="font-medium">{formatCount(row.unclassified_count)}</span>{' '}
+                              <span className="text-[11px] text-[var(--text-muted)]">
+                                ({formatINRCompact(row.unclassified_pos)})
+                              </span>
+                            </button>
+                          </td>
+                          <td
+                            className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap"
+                            style={{ color: 'var(--pay-dac)' }}
+                          >
+                            <div>{formatINRCompact(row.dac_collection)}</div>
+                            {toPaise(row.rollback_dac_collection) > 0n && (
+                              <div className="text-[10px] text-[var(--status-rollback-fg)]">
+                                rb: {formatINRCompact(row.rollback_dac_collection)}
+                              </div>
+                            )}
+                          </td>
+                          <td
+                            className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap"
+                            style={{ color: 'var(--pay-ecs)' }}
+                          >
+                            {formatINRCompact(row.ecs_collection)}
+                          </td>
+                          <td
+                            className="py-2.5 px-3 text-right tabular-nums whitespace-nowrap"
+                            style={{ color: 'var(--pay-special)' }}
+                          >
+                            {formatINRCompact(row.special_collection)}
+                          </td>
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--brand-primary)]">
+                              Drill <ChevronRight className="w-3.5 h-3.5" />
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </section>
+
+          {/* Section 20.5: 4 Interactive Analytics Charts with Table Toggles */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Chart 1: Workload by Executive */}
+            <section className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-[14px] font-semibold text-[var(--text-primary)] m-0">
+                    Workload by Executive
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-muted)] m-0 mt-0.5">
+                    Assigned active cases &amp; POS (click bar to filter executive)
+                  </p>
+                </div>
+                <div className="inline-flex rounded-[6px] border border-[var(--border-default)] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setChartViewMode((m) => ({ ...m, workload: 'chart' }))}
+                    className={`px-2 py-1 text-[11px] cursor-pointer flex items-center gap-1 ${
+                      chartViewMode.workload === 'chart'
+                        ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)] font-medium'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                    }`}
+                    aria-label="Workload chart view"
+                  >
+                    <BarChart3 className="w-3 h-3" /> Chart
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChartViewMode((m) => ({ ...m, workload: 'table' }))}
+                    className={`px-2 py-1 text-[11px] cursor-pointer flex items-center gap-1 border-l border-[var(--border-default)] ${
+                      chartViewMode.workload === 'table'
+                        ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)] font-medium'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                    }`}
+                    aria-label="Workload table view"
+                  >
+                    <Table2 className="w-3 h-3" /> Table
+                  </button>
+                </div>
+              </div>
+
+              {(dashboard?.charts.workload_by_executive.length ?? 0) === 0 ? (
+                <div className="py-6 text-center text-[12px] text-[var(--text-muted)]">
+                  No assigned executive workload in this filter scope.
+                </div>
+              ) : chartViewMode.workload === 'table' ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[12px] border-collapse">
+                    <thead>
+                      <tr className="border-b border-[var(--border-default)] text-[var(--text-muted)]">
+                        <th className="py-1.5 text-left">Executive</th>
+                        <th className="py-1.5 text-right">Cases</th>
+                        <th className="py-1.5 text-right">Active POS</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-default)]">
+                      {dashboard!.charts.workload_by_executive.map((w) => (
+                        <tr
+                          key={w.executive_id}
+                          onClick={() =>
+                            updateFilterParams({
+                              assignment_state: 'ASSIGNED',
+                              executive_id: String(w.executive_id),
+                            })
+                          }
+                          className="hover:bg-[var(--bg-subtle)] cursor-pointer"
+                        >
+                          <td className="py-1.5 font-medium text-[var(--text-primary)]">
+                            {w.label}
+                          </td>
+                          <td className="py-1.5 text-right tabular-nums">
+                            {formatCount(w.case_count)}
+                            {w.max_active_cases ? ` / ${w.max_active_cases}` : ''}
+                          </td>
+                          <td className="py-1.5 text-right tabular-nums">
+                            {formatINRCompact(w.total_pos)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2.5">
+                  {(() => {
+                    const list = dashboard!.charts.workload_by_executive.slice(0, 6);
+                    const maxPos = Math.max(1, ...list.map((x) => Number(toPaise(x.total_pos))));
+                    return list.map((w) => {
+                      const pct = Math.max(4, Math.round((Number(toPaise(w.total_pos)) / maxPos) * 100));
+                      return (
+                        <button
+                          key={w.executive_id}
+                          type="button"
+                          onClick={() =>
+                            updateFilterParams({
+                              assignment_state: 'ASSIGNED',
+                              executive_id: String(w.executive_id),
+                            })
+                          }
+                          className="focus-ring text-left group cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between text-[12px] mb-1">
+                            <span className="font-medium text-[var(--text-primary)] group-hover:text-[var(--brand-primary)] truncate">
+                              {w.label}
+                            </span>
+                            <span className="tabular-nums text-[var(--text-secondary)] shrink-0">
+                              {formatCount(w.case_count)} cases · {formatINRCompact(w.total_pos)}
+                            </span>
+                          </div>
+                          <div className="h-2 rounded-full bg-[var(--bg-muted)] overflow-hidden">
+                            <div
+                              style={{ width: `${pct}%`, backgroundColor: 'var(--brand-primary)' }}
+                              className="h-full rounded-full transition-all"
+                            />
+                          </div>
+                        </button>
+                      );
+                    });
+                  })()}
+                </div>
+              )}
+            </section>
+
+            {/* Chart 2: Unpaid POS by City */}
+            <section className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-[14px] font-semibold text-[var(--text-primary)] m-0">
+                    Unpaid POS by City
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-muted)] m-0 mt-0.5">
+                    Unique unpaid principal exposure (click bar to inspect city)
+                  </p>
+                </div>
+                <div className="inline-flex rounded-[6px] border border-[var(--border-default)] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setChartViewMode((m) => ({ ...m, unpaidCity: 'chart' }))}
+                    className={`px-2 py-1 text-[11px] cursor-pointer flex items-center gap-1 ${
+                      chartViewMode.unpaidCity === 'chart'
+                        ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)] font-medium'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                    }`}
+                  >
+                    <BarChart3 className="w-3 h-3" /> Chart
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChartViewMode((m) => ({ ...m, unpaidCity: 'table' }))}
+                    className={`px-2 py-1 text-[11px] cursor-pointer flex items-center gap-1 border-l border-[var(--border-default)] ${
+                      chartViewMode.unpaidCity === 'table'
+                        ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)] font-medium'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                    }`}
+                  >
+                    <Table2 className="w-3 h-3" /> Table
+                  </button>
+                </div>
+              </div>
+
+              {(dashboard?.charts.unpaid_pos_by_city.length ?? 0) === 0 ? (
+                <div className="py-6 text-center text-[12px] text-[var(--text-muted)]">
+                  Zero unpaid cases in this filter scope.
+                </div>
+              ) : chartViewMode.unpaidCity === 'table' ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[12px] border-collapse">
+                    <thead>
+                      <tr className="border-b border-[var(--border-default)] text-[var(--text-muted)]">
+                        <th className="py-1.5 text-left">City</th>
+                        <th className="py-1.5 text-right">Unpaid Cases</th>
+                        <th className="py-1.5 text-right">Unpaid POS</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-default)]">
+                      {dashboard!.charts.unpaid_pos_by_city.map((c) => (
+                        <tr
+                          key={c.label}
+                          onClick={() =>
+                            updateFilterParams({ city: c.label, payment_state: 'UNPAID' })
+                          }
+                          className="hover:bg-[var(--bg-subtle)] cursor-pointer"
+                        >
+                          <td className="py-1.5 font-medium text-[var(--text-primary)]">{c.label}</td>
+                          <td className="py-1.5 text-right tabular-nums">{formatCount(c.case_count)}</td>
+                          <td className="py-1.5 text-right tabular-nums">
+                            {formatINRCompact(c.total_pos)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2.5">
+                  {(() => {
+                    const list = dashboard!.charts.unpaid_pos_by_city.slice(0, 6);
+                    const maxPos = Math.max(1, ...list.map((x) => Number(toPaise(x.total_pos))));
+                    return list.map((c) => {
+                      const pct = Math.max(4, Math.round((Number(toPaise(c.total_pos)) / maxPos) * 100));
+                      return (
+                        <button
+                          key={c.label}
+                          type="button"
+                          onClick={() =>
+                            updateFilterParams({ city: c.label, payment_state: 'UNPAID' })
+                          }
+                          className="focus-ring text-left group cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between text-[12px] mb-1">
+                            <span className="font-medium text-[var(--text-primary)] group-hover:text-[var(--brand-primary)]">
+                              {c.label}
+                            </span>
+                            <span className="tabular-nums text-[var(--text-secondary)]">
+                              {formatCount(c.case_count)} · {formatINRCompact(c.total_pos)}
+                            </span>
+                          </div>
+                          <div className="h-2 rounded-full bg-[var(--bg-muted)] overflow-hidden">
+                            <div
+                              style={{
+                                width: `${pct}%`,
+                                backgroundColor: 'var(--status-danger-fg)',
+                              }}
+                              className="h-full rounded-full"
+                            />
+                          </div>
+                        </button>
+                      );
+                    });
+                  })()}
+                </div>
+              )}
+            </section>
+
+            {/* Chart 3: Allocation Gap by Bucket */}
+            <section className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-[14px] font-semibold text-[var(--text-primary)] m-0">
+                    Allocation Gap by Bucket
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-muted)] m-0 mt-0.5">
+                    Assigned vs Unassigned mix per bucket (click to filter bucket)
+                  </p>
+                </div>
+                <div className="inline-flex rounded-[6px] border border-[var(--border-default)] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setChartViewMode((m) => ({ ...m, bucketGap: 'chart' }))}
+                    className={`px-2 py-1 text-[11px] cursor-pointer flex items-center gap-1 ${
+                      chartViewMode.bucketGap === 'chart'
+                        ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)] font-medium'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                    }`}
+                  >
+                    <BarChart3 className="w-3 h-3" /> Chart
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChartViewMode((m) => ({ ...m, bucketGap: 'table' }))}
+                    className={`px-2 py-1 text-[11px] cursor-pointer flex items-center gap-1 border-l border-[var(--border-default)] ${
+                      chartViewMode.bucketGap === 'table'
+                        ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)] font-medium'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                    }`}
+                  >
+                    <Table2 className="w-3 h-3" /> Table
+                  </button>
+                </div>
+              </div>
+
+              {(dashboard?.charts.allocation_gap_by_bucket.length ?? 0) === 0 ? (
+                <div className="py-6 text-center text-[12px] text-[var(--text-muted)]">
+                  No bucket records in this scope.
+                </div>
+              ) : chartViewMode.bucketGap === 'table' ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[12px] border-collapse">
+                    <thead>
+                      <tr className="border-b border-[var(--border-default)] text-[var(--text-muted)]">
+                        <th className="py-1.5 text-left">Bucket</th>
+                        <th className="py-1.5 text-right">Assigned</th>
+                        <th className="py-1.5 text-right">Unassigned</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-default)]">
+                      {dashboard!.charts.allocation_gap_by_bucket.map((b) => (
+                        <tr
+                          key={b.label}
+                          onClick={() => updateFilterParams({ bucket: b.label })}
+                          className="hover:bg-[var(--bg-subtle)] cursor-pointer"
+                        >
+                          <td className="py-1.5 font-medium text-[var(--text-primary)]">{b.label}</td>
+                          <td className="py-1.5 text-right tabular-nums">
+                            {formatCount(b.assigned_cases)} ({formatINRCompact(b.assigned_pos)})
+                          </td>
+                          <td className="py-1.5 text-right tabular-nums text-[var(--status-warn-fg)]">
+                            {formatCount(b.unassigned_cases)} ({formatINRCompact(b.unassigned_pos)})
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2.5">
+                  {dashboard!.charts.allocation_gap_by_bucket.map((b) => {
+                    const tot = Math.max(1, b.total_cases);
+                    const assignedPct = Math.round((b.assigned_cases / tot) * 100);
+                    const unassignedPct = 100 - assignedPct;
+                    return (
+                      <button
+                        key={b.label}
+                        type="button"
+                        onClick={() => updateFilterParams({ bucket: b.label })}
+                        className="focus-ring text-left group cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between text-[12px] mb-1">
+                          <span className="font-medium text-[var(--text-primary)] group-hover:text-[var(--brand-primary)]">
+                            {b.label}
+                          </span>
+                          <span className="tabular-nums text-[var(--text-secondary)]">
+                            {formatCount(b.assigned_cases)} assigned ·{' '}
+                            <span className="text-[var(--status-warn-fg)] font-medium">
+                              {formatCount(b.unassigned_cases)} unassigned
+                            </span>
+                          </span>
+                        </div>
+                        <div className="h-2.5 rounded-full bg-[var(--bg-muted)] overflow-hidden flex">
+                          <div
+                            style={{ width: `${assignedPct}%`, backgroundColor: 'var(--brand-primary)' }}
+                            className="h-full"
+                          />
+                          <div
+                            style={{
+                              width: `${unassignedPct}%`,
+                              backgroundColor: 'var(--status-warn-fg)',
+                            }}
+                            className="h-full opacity-80"
+                          />
+                        </div>
+                      </button>
+                    );
+                  })}
+                  <div className="flex items-center gap-4 text-[11px] text-[var(--text-muted)] pt-1">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className="w-2.5 h-2.5 rounded-[2px]"
+                        style={{ backgroundColor: 'var(--brand-primary)' }}
+                      />
+                      Assigned
                     </span>
-                    <span className="text-[var(--text-muted)] text-[12px] truncate">
-                      {a.entity_type} #{a.entity_id ?? '—'}
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className="w-2.5 h-2.5 rounded-[2px]"
+                        style={{ backgroundColor: 'var(--status-warn-fg)' }}
+                      />
+                      Unassigned Gap
                     </span>
-                  </div>
-                  <div className="text-[12px] text-[var(--text-muted)] tabular-nums">
-                    {formatISTDateTime(a.created_at)}
                   </div>
                 </div>
-              ))}
+              )}
+            </section>
+
+            {/* Chart 4: Ready-to-Assign Ageing */}
+            <section className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-[14px] font-semibold text-[var(--text-primary)] m-0">
+                    Ready-to-Assign Ageing
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-muted)] m-0 mt-0.5">
+                    Released pool cases waiting for Smart Distribution
+                  </p>
+                </div>
+                <div className="inline-flex rounded-[6px] border border-[var(--border-default)] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setChartViewMode((m) => ({ ...m, ageing: 'chart' }))}
+                    className={`px-2 py-1 text-[11px] cursor-pointer flex items-center gap-1 ${
+                      chartViewMode.ageing === 'chart'
+                        ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)] font-medium'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                    }`}
+                  >
+                    <BarChart3 className="w-3 h-3" /> Chart
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChartViewMode((m) => ({ ...m, ageing: 'table' }))}
+                    className={`px-2 py-1 text-[11px] cursor-pointer flex items-center gap-1 border-l border-[var(--border-default)] ${
+                      chartViewMode.ageing === 'table'
+                        ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)] font-medium'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+                    }`}
+                  >
+                    <Table2 className="w-3 h-3" /> Table
+                  </button>
+                </div>
+              </div>
+
+              {(dashboard?.charts.ready_to_assign_ageing.length ?? 0) === 0 ? (
+                <div className="py-6 text-center text-[12px] text-[var(--text-muted)]">
+                  No ageing bands recorded.
+                </div>
+              ) : chartViewMode.ageing === 'table' ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[12px] border-collapse">
+                    <thead>
+                      <tr className="border-b border-[var(--border-default)] text-[var(--text-muted)]">
+                        <th className="py-1.5 text-left">Age Band</th>
+                        <th className="py-1.5 text-right">Pool Cases</th>
+                        <th className="py-1.5 text-right">Pool POS</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-default)]">
+                      {dashboard!.charts.ready_to_assign_ageing.map((band) => (
+                        <tr
+                          key={band.label}
+                          onClick={() => navigate('/releases?tab=ready')}
+                          className="hover:bg-[var(--bg-subtle)] cursor-pointer"
+                        >
+                          <td className="py-1.5 font-medium text-[var(--text-primary)]">{band.label}</td>
+                          <td className="py-1.5 text-right tabular-nums">
+                            {formatCount(band.case_count)}
+                          </td>
+                          <td className="py-1.5 text-right tabular-nums">
+                            {formatINRCompact(band.total_pos)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2.5">
+                  {(() => {
+                    const bands = dashboard!.charts.ready_to_assign_ageing;
+                    const maxCases = Math.max(1, ...bands.map((b) => b.case_count));
+                    return bands.map((band) => {
+                      const pct =
+                        band.case_count > 0
+                          ? Math.max(6, Math.round((band.case_count / maxCases) * 100))
+                          : 0;
+                      return (
+                        <button
+                          key={band.label}
+                          type="button"
+                          onClick={() => navigate('/releases?tab=ready')}
+                          className="focus-ring text-left group cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between text-[12px] mb-1">
+                            <span className="font-medium text-[var(--text-primary)] group-hover:text-[var(--brand-primary)]">
+                              {band.label}
+                            </span>
+                            <span className="tabular-nums text-[var(--text-secondary)]">
+                              {formatCount(band.case_count)} cases · {formatINRCompact(band.total_pos)}
+                            </span>
+                          </div>
+                          <div className="h-2 rounded-full bg-[var(--bg-muted)] overflow-hidden">
+                            <div
+                              style={{
+                                width: `${pct}%`,
+                                backgroundColor: 'var(--status-violet-fg)',
+                              }}
+                              className="h-full rounded-full"
+                            />
+                          </div>
+                        </button>
+                      );
+                    });
+                  })()}
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
+
+        {/* Right 4 columns: Section 17 Intelligence & Analytics Feed */}
+        <aside className="xl:col-span-4 flex flex-col gap-3 min-w-0">
+          <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4">
+            <div className="flex items-start justify-between gap-2 mb-3">
+              <div>
+                <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0">
+                  Intelligence &amp; Analytics Feed
+                </h2>
+                <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5">
+                  Computed strictly from live records. Advisory cards never auto-reassign.
+                </p>
+              </div>
+              <Button variant="secondary" size="sm" onClick={() => navigate('/reports')}>
+                Reports
+              </Button>
             </div>
-          )}
-        </section>
+
+            {insightsLoading ? (
+              <div className="space-y-3 animate-pulse">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <div key={i} className="h-24 rounded-[6px] bg-[var(--bg-subtle)]" />
+                ))}
+              </div>
+            ) : insights.length === 0 ? (
+              <div className="py-8 text-center text-[13px] text-[var(--text-muted)]">
+                No intelligence alerts in the current scope.
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3">
+                {insights.map((insight) => {
+                  const expanded = Boolean(expandedInsightIds[insight.id]);
+                  return (
+                    <article
+                      key={insight.id}
+                      className="rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)] p-3.5 flex flex-col gap-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <StatusBadge status={insight.category} />
+                        <span className="text-[13px] font-semibold tabular-nums text-[var(--text-primary)]">
+                          {insight.headline_metric}
+                        </span>
+                      </div>
+
+                      <h3 className="text-[13px] font-semibold text-[var(--text-primary)] m-0">
+                        {insight.title}
+                      </h3>
+
+                      <p className="text-[12px] text-[var(--text-secondary)] m-0 leading-relaxed">
+                        {insight.summary}
+                      </p>
+
+                      <p className="text-[11px] text-[var(--text-muted)] m-0">
+                        Basis: {insight.methodology_note}
+                      </p>
+
+                      {insight.suggested_action_note && (
+                        <div className="text-[11px] px-2.5 py-1.5 rounded-[6px] bg-[var(--status-violet-bg)] text-[var(--status-violet-fg)]">
+                          {insight.suggested_action_note}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border-default)]">
+                        {insight.supporting_cases.length > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedInsightIds((prev) => ({
+                                ...prev,
+                                [insight.id]: !prev[insight.id],
+                              }))
+                            }
+                            className="focus-ring inline-flex items-center gap-1 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                          >
+                            {expanded ? (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            )}
+                            Supporting Agreements ({formatCount(insight.supporting_count)})
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                            POS: {formatINRCompact(insight.supporting_pos)}
+                          </span>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => navigate(insight.drill_to.route)}
+                          className="focus-ring inline-flex items-center gap-1 text-[12px] font-medium text-[var(--brand-primary)] hover:underline cursor-pointer"
+                        >
+                          {insight.drill_to.label}
+                          <ExternalLink className="w-3 h-3" />
+                        </button>
+                      </div>
+
+                      {expanded && insight.supporting_cases.length > 0 && (
+                        <div className="mt-1 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-surface)] divide-y divide-[var(--border-default)] max-h-[210px] overflow-y-auto">
+                          {insight.supporting_cases.map((sc) => (
+                            <button
+                              key={`${insight.id}-${sc.case_id}`}
+                              type="button"
+                              onClick={() => navigate(`/cases?caseId=${sc.case_id}`)}
+                              className="w-full text-left px-2.5 py-2 hover:bg-[var(--bg-subtle)] cursor-pointer flex items-center justify-between gap-2 text-[12px]"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-mono font-medium text-[var(--brand-primary)] truncate">
+                                  {sc.agreement_id}
+                                </div>
+                                <div className="text-[11px] text-[var(--text-muted)] truncate">
+                                  {sc.customer_name} · {sc.city} · {sc.bucket}
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <div className="tabular-nums font-medium text-[var(--text-primary)]">
+                                  {formatINRCompact(sc.principal_outstanding)}
+                                </div>
+                                <div className="text-[11px] text-[var(--text-muted)]">
+                                  {sc.metric_detail}
+                                </div>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </aside>
       </div>
+
+      {/* Reconciliation Result Drawer (Section 33.11) */}
+      <Drawer
+        open={reconcileDrawerOpen}
+        onClose={() => setReconcileDrawerOpen(false)}
+        title="Dashboard Reconciliation Verification"
+        subtitle="Section 33.11 Portfolio & Financial Integrity Invariants"
+      >
+        {reconcileResult ? (
+          <div className="flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-3 p-3.5 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)]">
+              <div>
+                <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                  Overall Verification Status
+                </div>
+                <div className="text-[12px] text-[var(--text-muted)] mt-0.5">
+                  Audited in real time over unique cases and payment transactions.
+                </div>
+              </div>
+              <StatusBadge status={reconcileResult.is_reconciled ? 'ACTIVE' : 'ESCALATED'} />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-[13px]">
+              <div className="p-3 rounded-[6px] border border-[var(--border-default)]">
+                <div className="text-[11px] text-[var(--text-muted)]">Unique Case POS Verified</div>
+                <div className="mt-1 font-semibold text-[var(--status-ok-fg)]">
+                  {reconcileResult.pos_unique_verified ? 'Passed (No Join Inflation)' : 'Check Failed'}
+                </div>
+              </div>
+              <div className="p-3 rounded-[6px] border border-[var(--border-default)]">
+                <div className="text-[11px] text-[var(--text-muted)]">DAC / ECS / SPECIAL Isolated</div>
+                <div className="mt-1 font-semibold text-[var(--status-ok-fg)]">
+                  {reconcileResult.dac_ecs_special_isolated ? 'Passed (Separated)' : 'Check Failed'}
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-[8px] border border-[var(--border-default)] divide-y divide-[var(--border-default)] text-[13px]">
+              <div className="px-3.5 py-2.5 flex justify-between">
+                <span className="text-[var(--text-muted)]">Total Unique Cases</span>
+                <span className="font-semibold tabular-nums">
+                  {formatCount(reconcileResult.total_cases)}
+                </span>
+              </div>
+              <div className="px-3.5 py-2.5 flex justify-between">
+                <span className="text-[var(--text-muted)]">Total Unique POS</span>
+                <span className="font-semibold tabular-nums">
+                  {formatINR(reconcileResult.total_pos)}
+                </span>
+              </div>
+              <div className="px-3.5 py-2.5 flex justify-between">
+                <span className="text-[var(--text-muted)]">Assigned Cases</span>
+                <span className="tabular-nums">{formatCount(reconcileResult.assigned_cases)}</span>
+              </div>
+              <div className="px-3.5 py-2.5 flex justify-between">
+                <span className="text-[var(--text-muted)]">Unassigned + Ready-to-Assign</span>
+                <span className="tabular-nums">{formatCount(reconcileResult.unassigned_cases)}</span>
+              </div>
+              <div className="px-3.5 py-2.5 flex justify-between">
+                <span className="text-[var(--text-muted)]">Confirmed Settled (Already Paid)</span>
+                <span className="tabular-nums">{formatCount(reconcileResult.settled_cases)}</span>
+              </div>
+              <div className="px-3.5 py-2.5 flex justify-between">
+                <span className="text-[var(--text-muted)]">Rollback Workflow Cases</span>
+                <span className="tabular-nums">{formatCount(reconcileResult.rollback_cases)}</span>
+              </div>
+              <div className="px-3.5 py-2.5 flex justify-between">
+                <span className="text-[var(--text-muted)]">Restricted Cases</span>
+                <span className="tabular-nums">{formatCount(reconcileResult.restricted_cases)}</span>
+              </div>
+            </div>
+
+            {reconcileResult.discrepancies.length > 0 ? (
+              <div className="p-3.5 rounded-[8px] bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)] text-[12px]">
+                <div className="font-semibold mb-1">Discrepancies Detected</div>
+                <ul className="m-0 pl-4 space-y-1">
+                  {reconcileResult.discrepancies.map((d) => (
+                    <li key={d}>{d}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <div className="p-3.5 rounded-[8px] bg-[var(--status-ok-bg)] text-[var(--status-ok-fg)] text-[12px]">
+                Zero discrepancies found. Every active bucket, ownership interval, and channel ledger
+                matches canonical counts.
+              </div>
+            )}
+          </div>
+        ) : null}
+      </Drawer>
     </div>
   );
 }

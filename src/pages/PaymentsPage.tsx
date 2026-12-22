@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type ChangeEvent } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
   CheckCircle2,
@@ -46,6 +47,8 @@ import type {
 type ManagementTab =
   | 'PENDING_REVIEW'
   | 'EXCEPTIONS'
+  | 'ALREADY_PAID_NO_OWNER'
+  | 'ROLLBACK'
   | 'PAID'
   | 'UNPAID'
   | 'REVERSED'
@@ -93,6 +96,12 @@ const PAYMENT_CSV_FIELDS: Array<{
     label: 'Payment Time (IST)',
     required: false,
     aliases: ['payment_time', 'time', 'tx_time', 'collection_time'],
+  },
+  {
+    key: 'decision',
+    label: 'Decision (PAID / UNPAID, Optional)',
+    required: false,
+    aliases: ['decision', 'decision_status', 'paid_status', 'status'],
   },
 ];
 
@@ -165,20 +174,59 @@ function sumByType(rows: PaymentTransactionRecord[]): {
 export function PaymentsPage() {
   const { user } = useAuth();
   const { pushToast: rawPushToast } = useToast();
+  const [searchParams] = useSearchParams();
   const pushToast = useCallback(
     (kind: ToastKind, title: string) => rawPushToast({ kind, title }),
     [rawPushToast]
   );
   const isManagement = user?.role === 'MANAGEMENT';
 
+  const tabParam = searchParams.get('tab') as ManagementTab | null;
+  const typeParam = searchParams.get('type') as PaymentType | null;
+
+  const VALID_TABS: ManagementTab[] = [
+    'PENDING_REVIEW',
+    'EXCEPTIONS',
+    'ALREADY_PAID_NO_OWNER',
+    'ROLLBACK',
+    'PAID',
+    'UNPAID',
+    'REVERSED',
+    'SETTLEMENT',
+    'UPLOAD',
+  ];
+
   // Filters
-  const [activeTab, setActiveTab] = useState<ManagementTab>('PENDING_REVIEW');
+  const [activeTab, setActiveTab] = useState<ManagementTab>(
+    tabParam && VALID_TABS.includes(tabParam)
+      ? tabParam
+      : typeParam
+        ? 'PAID'
+        : 'PENDING_REVIEW'
+  );
   const [searchQ, setSearchQ] = useState('');
-  const [filterType, setFilterType] = useState<'' | PaymentType>('');
+  const [filterType, setFilterType] = useState<'' | PaymentType>(
+    typeParam && ['DAC', 'ECS', 'SPECIAL'].includes(typeParam) ? typeParam : ''
+  );
+
   const [filterClientId, setFilterClientId] = useState('');
   const [filterExecId, setFilterExecId] = useState('');
   const [filterMonth, setFilterMonth] = useState('');
   const [page, setPage] = useState(1);
+
+  useEffect(() => {
+    if (tabParam && VALID_TABS.includes(tabParam)) {
+      setActiveTab(tabParam);
+    } else if (typeParam && ['DAC', 'ECS', 'SPECIAL'].includes(typeParam)) {
+      setActiveTab('PAID');
+    }
+    if (typeParam && ['DAC', 'ECS', 'SPECIAL'].includes(typeParam)) {
+      setFilterType(typeParam);
+    } else if (!typeParam) {
+      setFilterType('');
+    }
+    setPage(1);
+  }, [tabParam, typeParam]);
 
   // Reference options
   const [clients, setClients] = useState<ClientRecord[]>([]);
@@ -676,7 +724,7 @@ export function PaymentsPage() {
         status: res.data.status,
       });
       setUploadStep(4);
-      pushToast('success', `${res.data.inserted_transactions} payment transaction(s) queued for decision.`);
+      pushToast('success', `${res.data.inserted_transactions} payment transaction(s) imported.`);
       await refreshAll();
     } catch (err) {
       pushToast('error', err instanceof ApiRequestError ? err.message : 'Commit failed.');
@@ -704,8 +752,15 @@ export function PaymentsPage() {
         header: 'Transaction / Ref',
         render: (r) => (
           <div>
-            <div className="font-mono text-[12px] font-semibold text-[var(--text-primary)]">
-              {r.transaction_code}
+            <div className="flex items-center gap-1.5">
+              <span className="font-mono text-[12px] font-semibold text-[var(--text-primary)]">
+                {r.transaction_code}
+              </span>
+              {r.is_rollback_payment && (
+                <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--status-rollback-bg)] text-[var(--status-rollback-fg)]">
+                  Rollback
+                </span>
+              )}
             </div>
             <div className="text-[11px] text-[var(--text-muted)]">{r.source_reference}</div>
           </div>
@@ -961,10 +1016,10 @@ export function PaymentsPage() {
             exactValueTooltip={summary ? formatINR(summary.dac.paid_total) : undefined}
             secondaryValue={
               summary
-                ? `${summary.dac.paid_count} Paid · Pending ${formatINR(summary.dac.pending_total)}`
+                ? `${summary.dac.paid_count} Paid · of which rollback: ${formatINRCompact(summary.dac.rollback_paid_total)} (${summary.dac.rollback_paid_count})`
                 : undefined
             }
-            definitionTooltip="Confirmed Paid DAC receipts attributed to your ownership interval at payment timestamp. Excludes ECS, SPECIAL, Unpaid, and Reversed."
+            definitionTooltip="Confirmed Paid DAC receipts attributed to your ownership or rollback interval at payment timestamp. Excludes ECS, SPECIAL, Unpaid, and Reversed."
             accentColorVar="var(--pay-dac)"
             loading={summaryLoading}
           />
@@ -974,7 +1029,7 @@ export function PaymentsPage() {
             exactValueTooltip={summary ? formatINR(summary.ecs.paid_total) : undefined}
             secondaryValue={
               summary
-                ? `${summary.ecs.paid_count} Paid · Excluded from DAC total`
+                ? `${summary.ecs.paid_count} Paid · of which rollback: ${formatINRCompact(summary.ecs.rollback_paid_total)} (${summary.ecs.rollback_paid_count})`
                 : undefined
             }
             definitionTooltip="Electronic Clearing Service transactions tracked separately from field DAC."
@@ -987,7 +1042,7 @@ export function PaymentsPage() {
             exactValueTooltip={summary ? formatINR(summary.special.paid_total) : undefined}
             secondaryValue={
               summary
-                ? `${summary.special.paid_count} Paid · Excluded from DAC total`
+                ? `${summary.special.paid_count} Paid · of which rollback: ${formatINRCompact(summary.special.rollback_paid_total)} (${summary.special.rollback_paid_count})`
                 : undefined
             }
             definitionTooltip="Special settlement or OTS adjustments tracked separately from field DAC."
@@ -1139,6 +1194,12 @@ export function PaymentsPage() {
   const mgmtTabs: Array<{ key: ManagementTab; label: string; count?: number }> = [
     { key: 'PENDING_REVIEW', label: 'Pending Review', count: summary?.pending_review_count },
     { key: 'EXCEPTIONS', label: 'Attribution Exceptions', count: summary?.exceptions_count },
+    {
+      key: 'ALREADY_PAID_NO_OWNER',
+      label: 'Already Paid - No Owner',
+      count: summary?.already_paid_no_owner_count,
+    },
+    { key: 'ROLLBACK', label: 'Rollback Payments', count: summary?.rollback_count },
     { key: 'PAID', label: 'Paid' },
     { key: 'UNPAID', label: 'Unpaid' },
     { key: 'REVERSED', label: 'Reversed' },
@@ -1200,7 +1261,7 @@ export function PaymentsPage() {
           exactValueTooltip={summary ? formatINR(summary.dac.paid_total) : undefined}
           secondaryValue={
             summary
-              ? `${summary.dac.paid_count} Paid · Pending ${formatINR(summary.dac.pending_total)}`
+              ? `${summary.dac.paid_count} Paid · of which rollback: ${formatINRCompact(summary.dac.rollback_paid_total)} (${summary.dac.rollback_paid_count})`
               : undefined
           }
           definitionTooltip="Confirmed Paid direct collections. Strictly separated from ECS & SPECIAL."
@@ -1213,7 +1274,7 @@ export function PaymentsPage() {
           exactValueTooltip={summary ? formatINR(summary.ecs.paid_total) : undefined}
           secondaryValue={
             summary
-              ? `${summary.ecs.paid_count} Paid · Pending ${formatINR(summary.ecs.pending_total)}`
+              ? `${summary.ecs.paid_count} Paid · of which rollback: ${formatINRCompact(summary.ecs.rollback_paid_total)} (${summary.ecs.rollback_paid_count})`
               : undefined
           }
           definitionTooltip="Electronic Clearing Service collections. Never added to executive DAC performance."
@@ -1226,7 +1287,7 @@ export function PaymentsPage() {
           exactValueTooltip={summary ? formatINR(summary.special.paid_total) : undefined}
           secondaryValue={
             summary
-              ? `${summary.special.paid_count} Paid · Pending ${formatINR(summary.special.pending_total)}`
+              ? `${summary.special.paid_count} Paid · of which rollback: ${formatINRCompact(summary.special.rollback_paid_total)} (${summary.special.rollback_paid_count})`
               : undefined
           }
           definitionTooltip="Special OTS/settlement collections. Never added to executive DAC performance."
@@ -1434,12 +1495,17 @@ export function PaymentsPage() {
                       />
                       <div className="flex-1 min-w-0">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                             <span className="font-mono text-[12px] font-semibold text-[var(--text-primary)]">
                               {tx.transaction_code}
                             </span>
                             <StatusBadge status={tx.payment_type} />
                             <StatusBadge status={tx.decision_status} />
+                            {tx.is_rollback_payment && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--status-rollback-bg)] text-[var(--status-rollback-fg)]">
+                                Rollback
+                              </span>
+                            )}
                           </div>
                           <span
                             className={`text-[14px] font-semibold tabular-nums ${
@@ -1536,6 +1602,11 @@ export function PaymentsPage() {
                     <StatusBadge status={txDetail.transaction.payment_type} />
                     <StatusBadge status={txDetail.transaction.decision_status} />
                     <StatusBadge status={txDetail.transaction.attribution_status} />
+                    {txDetail.transaction.is_rollback_payment && (
+                      <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-[var(--status-rollback-bg)] text-[var(--status-rollback-fg)]">
+                        Rollback Payment
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -1957,6 +2028,7 @@ export function PaymentsPage() {
                           <th className="text-left px-3 py-2 font-medium">Reference</th>
                           <th className="text-left px-3 py-2 font-medium">Type</th>
                           <th className="text-right px-3 py-2 font-medium">Amount</th>
+                          <th className="text-left px-3 py-2 font-medium">Decision</th>
                           <th className="text-left px-3 py-2 font-medium">IST Timestamp</th>
                           <th className="text-left px-3 py-2 font-medium">Attribution</th>
                         </tr>
@@ -1972,11 +2044,27 @@ export function PaymentsPage() {
                               {sr.amount ? formatINR(sr.amount) : '—'}
                             </td>
                             <td className="px-3 py-2">
+                              <StatusBadge
+                                status={
+                                  sr.raw_decision === 'PAID'
+                                    ? 'PAID'
+                                    : sr.raw_decision === 'UNPAID'
+                                      ? 'UNPAID'
+                                      : 'PENDING_REVIEW'
+                                }
+                              />
+                            </td>
+                            <td className="px-3 py-2">
                               {sr.payment_ts ? formatISTDateTime(sr.payment_ts) : sr.raw_timestamp_string}
                             </td>
                             <td className="px-3 py-2">
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 {sr.attribution_status && <StatusBadge status={sr.attribution_status} />}
+                                {sr.is_rollback_payment && (
+                                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--status-rollback-bg)] text-[var(--status-rollback-fg)]">
+                                    Rollback
+                                  </span>
+                                )}
                                 {sr.attributed_owner_name && (
                                   <span className="text-[var(--text-secondary)]">
                                     {sr.attributed_owner_name}
@@ -2028,8 +2116,8 @@ export function PaymentsPage() {
                 <div className="text-[16px] font-semibold text-[var(--text-primary)]">
                   Payment Batch Committed ({commitResult.status})
                 </div>
-                <p className="text-[13px] text-[var(--text-muted)] m-0">
-                  {commitResult.inserted} transaction(s) created in PENDING_REVIEW for explicit Management verification.
+                <p className="text-[13px] text-[var(--text-muted)] m-0 max-w-lg">
+                  {commitResult.inserted} transaction(s) imported. Rows with an explicit CSV decision (PAID/UNPAID) were applied immediately and audited; blank rows remain in Pending Review.
                 </p>
                 <div className="flex items-center gap-2 mt-2">
                   <Button variant="secondary" onClick={resetWizard}>

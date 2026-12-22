@@ -20,10 +20,13 @@ use Mahavtaar\Controllers\AllocationStrategiesController;
 use Mahavtaar\Controllers\AuthController;
 use Mahavtaar\Controllers\CasesController;
 use Mahavtaar\Controllers\ClientsController;
+use Mahavtaar\Controllers\DashboardController;
 use Mahavtaar\Controllers\HealthController;
 use Mahavtaar\Controllers\ImportsController;
+use Mahavtaar\Controllers\IntelligenceController;
 use Mahavtaar\Controllers\PaymentsController;
 use Mahavtaar\Controllers\ReleasesController;
+use Mahavtaar\Controllers\ReportsController;
 use Mahavtaar\Controllers\RollbackController;
 use Mahavtaar\Controllers\SavedViewsController;
 use Mahavtaar\Controllers\SearchController;
@@ -35,6 +38,7 @@ Http::initRequestId();
 
 header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: strict-origin-when-cross-origin');
+header('Cache-Control: no-store, private');
 
 $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
 $uriPath = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
@@ -165,6 +169,19 @@ try {
     if ($method === 'POST' && preg_match('#^/rollback/(\d+)/update-status$#', $route, $m) === 1) RollbackController::updateStatus($pdo, (int)$m[1]);
     if ($method === 'POST' && preg_match('#^/rollback/(\d+)/close$#', $route, $m) === 1) RollbackController::close($pdo, (int)$m[1]);
     if ($method === 'POST' && preg_match('#^/rollback/(\d+)/reverse-payment$#', $route, $m) === 1) RollbackController::reversePayment($pdo, (int)$m[1]);
+
+    // Phase 7: Dashboard Hierarchy, Intelligence & 22 Collection Reports
+    if ($method === 'GET' && $route === '/dashboard/management') DashboardController::management($pdo);
+    if ($method === 'POST' && $route === '/dashboard/reconcile') DashboardController::reconcile($pdo);
+    if ($method === 'GET' && $route === '/dashboard/employee') DashboardController::employee($pdo);
+    if ($method === 'GET' && $route === '/intelligence') IntelligenceController::index($pdo);
+    if ($method === 'GET' && $route === '/reports/catalog') ReportsController::catalog($pdo);
+    if ($method === 'GET' && preg_match('#^/reports/([a-z0-9_]+)/export$#', $route, $m) === 1) ReportsController::exportCsv($pdo, $m[1]);
+    if ($method === 'GET' && preg_match('#^/reports/([a-z0-9_]+)$#', $route, $m) === 1) ReportsController::show($pdo, $m[1]);
+
+    // M4 Notifications
+    if ($method === 'GET' && $route === '/notifications') DashboardController::notifications($pdo);
+    if ($method === 'POST' && preg_match('#^/notifications/(\d+)/read$#', $route, $m) === 1) DashboardController::markNotificationRead($pdo, (int)$m[1]);
 
     Http::error(404, 'ROUTE_NOT_FOUND', "Endpoint {$method} /api/v1{$route} was not found.");
 } catch (\Throwable $e) {

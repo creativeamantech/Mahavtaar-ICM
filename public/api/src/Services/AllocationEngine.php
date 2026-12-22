@@ -44,9 +44,32 @@ final class AllocationEngine
         return ($neg ? '-' : '') . $whole . '.' . $frac;
     }
 
+    private static function resolveHmacSecret(): string
+    {
+        $env = getenv('APP_HMAC_SECRET');
+        if (is_string($env) && strlen($env) >= 32) {
+            return $env;
+        }
+        $storageDir = getenv('PRIVATE_STORAGE_DIR') ?: dirname(__DIR__, 4) . '/storage';
+        if (!is_dir($storageDir)) {
+            @mkdir($storageDir, 0750, true);
+        }
+        $keyFile = rtrim($storageDir, '/') . '/.hmac_secret';
+        if (is_file($keyFile)) {
+            $stored = trim((string)@file_get_contents($keyFile));
+            if (strlen($stored) >= 32) {
+                return $stored;
+            }
+        }
+        $generated = bin2hex(random_bytes(32));
+        @file_put_contents($keyFile, $generated, LOCK_EX);
+        @chmod($keyFile, 0600);
+        return $generated;
+    }
+
     public static function computePreviewToken(int $batchId, array $cases, array $config): string
     {
-        $secret = getenv('APP_HMAC_SECRET') ?: 'mahavtaar_phase3_preview_hmac_key_v1';
+        $secret = self::resolveHmacSecret();
         $sortedCases = $cases;
         usort($sortedCases, static fn(array $a, array $b): int => (int)$a['id'] <=> (int)$b['id']);
         $versions = implode(',', array_map(

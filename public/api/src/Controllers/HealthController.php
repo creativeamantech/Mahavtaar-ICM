@@ -14,7 +14,7 @@ final class HealthController
         Http::success([
             'status' => 'healthy',
             'utc_time' => gmdate('c'),
-            'phase' => '6-rollback',
+            'phase' => '8-production-readiness',
         ]);
     }
 }

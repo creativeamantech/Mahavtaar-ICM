@@ -91,6 +91,32 @@ final class Http
         return is_string($ip) ? substr($ip, 0, 45) : null;
     }
 
+    public static function enforceRateLimit(string $bucket, int $maxHits = 20, int $windowSeconds = 60): void
+    {
+        $ip = self::clientIp() ?? 'unknown';
+        $dir = (getenv('PRIVATE_STORAGE_DIR') ?: sys_get_temp_dir()) . '/mahavtaar_rl';
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0750, true);
+        }
+        $file = $dir . '/' . hash('sha256', $bucket . '|' . $ip) . '.json';
+        $now = time();
+        $hits = [];
+        if (is_file($file)) {
+            $decoded = json_decode((string)@file_get_contents($file), true);
+            if (is_array($decoded)) {
+                $hits = array_values(array_filter(
+                    $decoded,
+                    static fn($ts): bool => is_int($ts) && ($now - $ts) < $windowSeconds
+                ));
+            }
+        }
+        if (count($hits) >= $maxHits) {
+            self::error(429, 'RATE_LIMIT_EXCEEDED', 'Too many requests. Please wait a minute and retry.');
+        }
+        $hits[] = $now;
+        @file_put_contents($file, json_encode($hits), LOCK_EX);
+    }
+
     public static function checkIdempotency(PDO $pdo, int $orgId, ?int $userId, string $endpoint, array $body): ?string
     {
         $key = $_SERVER['HTTP_IDEMPOTENCY_KEY'] ?? '';

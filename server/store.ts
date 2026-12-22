@@ -468,6 +468,8 @@ export type PaymentType = 'DAC' | 'ECS' | 'SPECIAL';
 export type PaymentDecisionStatus = 'PENDING_REVIEW' | 'PAID' | 'UNPAID' | 'REVERSED';
 export type AttributionStatus =
   | 'ATTRIBUTED'
+  | 'ATTRIBUTED_ROLLBACK'
+  | 'ALREADY_PAID_NO_OWNER'
   | 'EXCEPTION_NO_OWNER'
   | 'EXCEPTION_AMBIGUOUS'
   | 'EXCEPTION_NO_TIMESTAMP'
@@ -515,6 +517,7 @@ export interface PaymentImportRowRecord {
   source_reference: string | null;
   payment_type: PaymentType | null;
   amount: string | null;
+  raw_decision: string | null;
   raw_payment_date: string;
   raw_payment_time: string;
   raw_timestamp_string: string;
@@ -522,6 +525,8 @@ export interface PaymentImportRowRecord {
   attribution_status: AttributionStatus | null;
   attributed_owner_id: number | null;
   ownership_history_id: number | null;
+  is_rollback_payment: boolean;
+  rollback_case_id: number | null;
   payment_idempotency_key: string | null;
   action_type: 'IMPORT' | 'DUPLICATE' | 'ERROR';
   raw_json: Record<string, string>;
@@ -562,6 +567,8 @@ export interface PaymentTransactionRecord {
   attribution_status: AttributionStatus;
   attributed_owner_id: number | null;
   ownership_history_id: number | null;
+  is_rollback_payment: boolean;
+  rollback_case_id: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -694,6 +701,33 @@ export interface RollbackHistoryRecord {
   created_at: string;
 }
 
+export interface CaseStatusHistoryRecord {
+  id: number;
+  organization_id: number;
+  case_id: number;
+  from_status: CaseStatus | null;
+  to_status: CaseStatus;
+  changed_by: number;
+  source_event: string;
+  remarks: string | null;
+  created_at: string;
+}
+
+export interface NotificationRecord {
+  id: number;
+  organization_id: number;
+  user_id: number;
+  type: string;
+  title: string;
+  message: string;
+  entity_type: string | null;
+  entity_id: string | null;
+  route: string | null;
+  is_read: boolean;
+  read_at: string | null;
+  created_at: string;
+}
+
 // ---------------------------------------------------------------------------
 // Helpers: Password & Exact Decimal Addition (Paise BigInt)
 // ---------------------------------------------------------------------------
@@ -773,6 +807,8 @@ export const store = {
   nextRollbackCaseId: 1,
   nextRollbackAssignmentId: 1,
   nextRollbackHistoryId: 1,
+  nextCaseStatusHistoryId: 1,
+  nextNotificationId: 1,
   nextSessionId: 1,
   nextAuditId: 1,
 
@@ -993,6 +1029,8 @@ export const store = {
   rollbackCases: [] as RollbackCaseRecord[],
   rollbackAssignments: [] as RollbackAssignmentRecord[],
   rollbackHistory: [] as RollbackHistoryRecord[],
+  caseStatusHistory: [] as CaseStatusHistoryRecord[],
+  notifications: [] as NotificationRecord[],
   sessions: new Map<string, SessionRecord>(),
   auditLogs: [] as AuditRecord[],
   idempotencyStore: new Map<string, IdempotencyRecord>(),
@@ -1506,16 +1544,24 @@ function seedDemoPhase4() {
   }
 }
 
-function resolveIntervalInStore(caseId: number, paymentTsIso: string | null): {
+function resolveIntervalInStore(
+  caseId: number,
+  paymentTsIso: string | null,
+  decisionHint?: PaymentDecisionStatus | null
+): {
   attribution_status: AttributionStatus;
   attributed_owner_id: number | null;
   ownership_history_id: number | null;
+  is_rollback_payment: boolean;
+  rollback_case_id: number | null;
 } {
   if (!paymentTsIso) {
     return {
       attribution_status: 'EXCEPTION_NO_TIMESTAMP',
       attributed_owner_id: null,
       ownership_history_id: null,
+      is_rollback_payment: false,
+      rollback_case_id: null,
     };
   }
   const pMs = Date.parse(paymentTsIso);
@@ -1524,8 +1570,38 @@ function resolveIntervalInStore(caseId: number, paymentTsIso: string | null): {
       attribution_status: 'EXCEPTION_NO_TIMESTAMP',
       attributed_owner_id: null,
       ownership_history_id: null,
+      is_rollback_payment: false,
+      rollback_case_id: null,
     };
   }
+
+  // R3 & R4: Check rollback assignment intervals [assigned_at, released_at) first
+  const rbMatches = store.rollbackAssignments.filter((ra) => {
+    if (ra.case_id !== caseId) return false;
+    const startMs = Date.parse(ra.assigned_at);
+    const endMs = ra.released_at ? Date.parse(ra.released_at) : Number.POSITIVE_INFINITY;
+    return pMs >= startMs && pMs < endMs;
+  });
+  if (rbMatches.length === 1) {
+    return {
+      attribution_status: 'ATTRIBUTED_ROLLBACK',
+      attributed_owner_id: rbMatches[0].rollback_executive_id,
+      ownership_history_id: null,
+      is_rollback_payment: true,
+      rollback_case_id: rbMatches[0].rollback_case_id,
+    };
+  }
+  if (rbMatches.length > 1) {
+    return {
+      attribution_status: 'EXCEPTION_AMBIGUOUS',
+      attributed_owner_id: null,
+      ownership_history_id: null,
+      is_rollback_payment: true,
+      rollback_case_id: rbMatches[0].rollback_case_id,
+    };
+  }
+
+  // R1: Regular ownership half-open interval [assigned_at, released_at)
   const matches = store.ownershipHistory.filter((oh) => {
     if (oh.case_id !== caseId) return false;
     const startMs = Date.parse(oh.assigned_at);
@@ -1537,6 +1613,8 @@ function resolveIntervalInStore(caseId: number, paymentTsIso: string | null): {
       attribution_status: 'ATTRIBUTED',
       attributed_owner_id: matches[0].owner_id,
       ownership_history_id: matches[0].id,
+      is_rollback_payment: false,
+      rollback_case_id: null,
     };
   }
   if (matches.length > 1) {
@@ -1544,12 +1622,28 @@ function resolveIntervalInStore(caseId: number, paymentTsIso: string | null): {
       attribution_status: 'EXCEPTION_AMBIGUOUS',
       attributed_owner_id: null,
       ownership_history_id: null,
+      is_rollback_payment: false,
+      rollback_case_id: null,
     };
   }
+
+  // R2: Paid with no owner at timestamp -> Already Paid - No Owner
+  if (decisionHint === 'PAID') {
+    return {
+      attribution_status: 'ALREADY_PAID_NO_OWNER',
+      attributed_owner_id: null,
+      ownership_history_id: null,
+      is_rollback_payment: false,
+      rollback_case_id: null,
+    };
+  }
+
   return {
     attribution_status: 'EXCEPTION_NO_OWNER',
     attributed_owner_id: null,
     ownership_history_id: null,
+    is_rollback_payment: false,
+    rollback_case_id: null,
   };
 }
 
@@ -1586,7 +1680,7 @@ function seedDemoPhase5() {
         `${opts.caseRec.client_id}|${opts.caseRec.agreement_id}|${opts.paymentTs ?? opts.rawStr}|${opts.amount}|${opts.paymentType}|${opts.sourceRef}`
       )
       .digest('hex');
-    const attr = resolveIntervalInStore(opts.caseRec.id, opts.paymentTs);
+    const attr = resolveIntervalInStore(opts.caseRec.id, opts.paymentTs, opts.decisionStatus);
     const tx: PaymentTransactionRecord = {
       id: txId,
       organization_id: 1,
@@ -1610,6 +1704,8 @@ function seedDemoPhase5() {
       attribution_status: attr.attribution_status,
       attributed_owner_id: attr.attributed_owner_id,
       ownership_history_id: attr.ownership_history_id,
+      is_rollback_payment: attr.is_rollback_payment,
+      rollback_case_id: attr.rollback_case_id,
       created_at: '2026-12-18T09:05:00.000Z',
       updated_at: '2026-12-18T11:30:00.000Z',
     };
@@ -1905,9 +2001,67 @@ function seedDemoPhase5() {
     });
   }
 
+  //    (c) R2 Demo: Already Paid with No Owner at payment timestamp (automatic, separate register)
+  const noOwnerPaidCase = store.cases.find(
+    (c) =>
+      c.organization_id === 1 &&
+      c.case_status === 'UNASSIGNED' &&
+      c.id !== unassignedCase?.id &&
+      !store.paymentTransactions.some((pt) => pt.case_id === c.id)
+  );
+  if (noOwnerPaidCase) {
+    const fcAmt = noOwnerPaidCase.approximate_foreclosure_amount;
+    pushDemoTx({
+      caseRec: noOwnerPaidCase,
+      sourceRef: 'NEFT-NOOWNER-802',
+      amount: fcAmt,
+      paymentType: 'DAC',
+      rawDate: '2026-12-16',
+      rawTime: '10:15:00',
+      rawStr: '2026-12-16 10:15:00 IST',
+      paymentTs: '2026-12-16T04:45:00.000Z',
+      decisionStatus: 'PAID',
+      decisionReason: 'Already Paid with no executive interval match (R2 automatic register)',
+      decidedAt: '2026-12-16T05:00:00.000Z',
+    });
+    noOwnerPaidCase.case_status = 'ALREADY_PAID';
+    noOwnerPaidCase.settlement_status = 'CONFIRMED_SETTLED';
+    noOwnerPaidCase.current_owner_id = null;
+    noOwnerPaidCase.is_locked = true;
+    noOwnerPaidCase.updated_at = '2026-12-16T05:00:00.000Z';
+    store.caseSettlements.push({
+      id: store.nextSettlementId++,
+      organization_id: 1,
+      client_id: noOwnerPaidCase.client_id,
+      case_id: noOwnerPaidCase.id,
+      confirmed_paid_total: fcAmt,
+      foreclosure_amount: fcAmt,
+      settlement_amount: fcAmt,
+      settlement_notes: 'Direct customer settlement while unassigned (Already Paid - No Owner).',
+      confirmed_by: 1,
+      confirmed_at: '2026-12-16T05:00:00.000Z',
+      is_active: true,
+    });
+    store.caseStatusHistory.push({
+      id: store.nextCaseStatusHistoryId++,
+      organization_id: 1,
+      case_id: noOwnerPaidCase.id,
+      from_status: 'UNASSIGNED',
+      to_status: 'ALREADY_PAID',
+      changed_by: 1,
+      source_event: 'PAYMENT_ALREADY_PAID_NO_OWNER',
+      remarks: 'Direct payment credited automatically with no executive owner (R2).',
+      created_at: '2026-12-16T05:00:00.000Z',
+    });
+  }
+
   const batchTotal = sumDecimalStrings(store.paymentTransactions.map((t) => t.amount));
-  const attributedCount = store.paymentTransactions.filter((t) => t.attribution_status === 'ATTRIBUTED').length;
-  const exceptionCount = store.paymentTransactions.length - attributedCount;
+  const attributedCount = store.paymentTransactions.filter(
+    (t) => t.attribution_status === 'ATTRIBUTED' || t.attribution_status === 'ATTRIBUTED_ROLLBACK'
+  ).length;
+  const exceptionCount = store.paymentTransactions.filter((t) =>
+    t.attribution_status.startsWith('EXCEPTION_')
+  ).length;
 
   store.paymentBatches.push({
     id: batchId,
@@ -1987,6 +2141,8 @@ function seedDemoPhase6() {
     attribution_status: attr.attribution_status,
     attributed_owner_id: origOwnerId,
     ownership_history_id: origOhId,
+    is_rollback_payment: false,
+    rollback_case_id: null,
     created_at: '2026-12-13T09:00:00.000Z',
     updated_at: '2026-12-14T07:00:00.000Z',
   };
@@ -2043,6 +2199,18 @@ function seedDemoPhase6() {
   rbTargetCase.current_owner_id = null;
   rbTargetCase.is_locked = true;
   rbTargetCase.updated_at = '2026-12-18T10:30:00.000Z';
+
+  store.caseStatusHistory.push({
+    id: store.nextCaseStatusHistoryId++,
+    organization_id: 1,
+    case_id: rbTargetCase.id,
+    from_status: 'ALREADY_PAID',
+    to_status: 'ROLLBACK_ASSIGNED',
+    changed_by: 1,
+    source_event: 'ROLLBACK_ASSIGNED',
+    remarks: 'Post-settlement rollback assigned to Rahul Verma while preserving original owner credit.',
+    created_at: '2026-12-18T10:30:00.000Z',
+  });
 
   const origOwner = store.users.find((u) => u.id === origOwnerId);
   const rbId = store.nextRollbackCaseId++;
@@ -2111,6 +2279,101 @@ function seedDemoPhase6() {
     },
     created_at: '2026-12-18T10:30:00.000Z',
   });
+
+  // R3-R5 Demo: New Paid DAC payment received during Rahul Verma's (#2) rollback assignment
+  // -> Credits Rahul Verma (#2) without altering Amit Joshi's (#4) original credit or regular ownership history.
+  const rbPayTs = '2026-12-19T08:15:00.000Z';
+  const rbAttr = resolveIntervalInStore(rbTargetCase.id, rbPayTs, 'PAID');
+  const rbPayId = store.nextPaymentTxId++;
+  store.paymentTransactions.push({
+    id: rbPayId,
+    organization_id: 1,
+    client_id: rbTargetCase.client_id,
+    case_id: rbTargetCase.id,
+    agreement_id: rbTargetCase.agreement_id,
+    upload_batch_id: store.paymentBatches[0]?.id ?? null,
+    transaction_code: `PAY-DEMO-${String(rbPayId).padStart(4, '0')}`,
+    source_reference: 'UTR-RB-NEW-9941',
+    payment_idempotency_key: crypto
+      .createHash('sha256')
+      .update(`${rbTargetCase.client_id}|${rbTargetCase.agreement_id}|${rbPayTs}|5400.00|DAC|UTR-RB-NEW-9941`)
+      .digest('hex'),
+    amount: '5400.00',
+    payment_type: 'DAC',
+    raw_payment_date: '2026-12-19',
+    raw_payment_time: '13:45:00',
+    raw_timestamp_string: '2026-12-19 13:45:00 IST',
+    payment_ts: rbPayTs,
+    decision_status: 'PAID',
+    decision_by: 1,
+    decision_at: '2026-12-19T09:00:00.000Z',
+    decision_reason: 'Rollback differential interest recovery collected via DAC (R3-R5)',
+    attribution_status: rbAttr.attribution_status,
+    attributed_owner_id: rbAttr.attributed_owner_id,
+    ownership_history_id: null,
+    is_rollback_payment: true,
+    rollback_case_id: rbId,
+    created_at: '2026-12-19T09:00:00.000Z',
+    updated_at: '2026-12-19T09:00:00.000Z',
+  });
+  store.paymentAttributions.push({
+    id: store.nextPaymentAttributionId++,
+    organization_id: 1,
+    payment_transaction_id: rbPayId,
+    case_id: rbTargetCase.id,
+    previous_owner_id: null,
+    attributed_owner_id: rbAttr.attributed_owner_id,
+    ownership_history_id: null,
+    attribution_status: rbAttr.attribution_status,
+    resolution_reason: 'Attributed to rollback executive interval [rollback_assigned_at, released_at)',
+    is_active: true,
+    attributed_by: 1,
+    attributed_at: '2026-12-19T09:00:00.000Z',
+  });
+  store.paymentDecisions.push({
+    id: store.nextPaymentDecisionId++,
+    organization_id: 1,
+    payment_transaction_id: rbPayId,
+    previous_decision: 'PENDING_REVIEW',
+    new_decision: 'PAID',
+    reason: 'Confirmed PAID on rollback upload (Decision column)',
+    decided_by: 1,
+    decided_at: '2026-12-19T09:00:00.000Z',
+  });
+
+  const seededR2Tx = store.paymentTransactions.find(
+    (pt) => pt.organization_id === 1 && pt.attribution_status === 'ALREADY_PAID_NO_OWNER'
+  );
+  store.notifications.push(
+    {
+      id: store.nextNotificationId++,
+      organization_id: 1,
+      user_id: 1,
+      type: 'ALREADY_PAID_NO_OWNER',
+      title: 'Already Paid - No Owner Recorded',
+      message: `Case ${seededR2Tx?.agreement_id ?? 'N/A'} settled directly while unassigned; listed in Already Paid - No Owner.`,
+      entity_type: 'case',
+      entity_id: String(seededR2Tx?.case_id ?? ''),
+      route: '/payments?tab=ALREADY_PAID_NO_OWNER',
+      is_read: false,
+      read_at: null,
+      created_at: '2026-12-16T05:00:00.000Z',
+    },
+    {
+      id: store.nextNotificationId++,
+      organization_id: 1,
+      user_id: 2,
+      type: 'ROLLBACK_ASSIGNED',
+      title: 'Rollback Case & Credit Updated',
+      message: `Rollback ${rbTargetCase.agreement_id} (${rbPayId ? '₹5,400.00 DAC' : 'assigned'}) credited to your rollback interval.`,
+      entity_type: 'rollback_case',
+      entity_id: String(rbId),
+      route: '/rollback',
+      is_read: false,
+      read_at: null,
+      created_at: '2026-12-19T09:00:00.000Z',
+    }
+  );
 }
 
 seedDemoCases();

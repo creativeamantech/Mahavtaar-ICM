@@ -7,9 +7,11 @@ import {
   ChevronLeft,
   ChevronRight,
   Component,
+  FileBarChart2,
   FileClock,
   Home,
   IndianRupee,
+  Layers,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -21,6 +23,7 @@ import {
   Sun,
   Upload,
   UploadCloud,
+  User,
   Users,
   X,
 } from 'lucide-react';
@@ -103,22 +106,10 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const navGroups = useMemo(() => {
     if (isManagement) {
-      const core: NavItem[] = [
+      const mainItems: NavItem[] = [
         { to: '/', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
         { to: '/cases', label: 'Case Register', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
         { to: '/allocation', label: 'Allocation Engine', icon: <Shuffle className="w-4 h-4 shrink-0" /> },
-        {
-          to: '/releases',
-          label: 'Releases & Pool',
-          icon: <UploadCloud className="w-4 h-4 shrink-0" />,
-          badge: queueCounts.pending_releases + queueCounts.ready_to_assign,
-        },
-        {
-          to: '/transfers',
-          label: 'Transfers',
-          icon: <ArrowRightLeft className="w-4 h-4 shrink-0" />,
-          badge: queueCounts.pending_transfers,
-        },
         {
           to: '/payments',
           label: 'Payments & Collections',
@@ -126,24 +117,55 @@ export function AppShell({ children }: { children: ReactNode }) {
           badge: queueCounts.pending_payments + queueCounts.unattributed_payments,
         },
         {
+          to: '/reports',
+          label: 'Collection Reports',
+          icon: <FileBarChart2 className="w-4 h-4 shrink-0" />,
+        },
+      ];
+
+      const opsItems: NavItem[] = [
+        {
+          to: '/transfers',
+          label: 'Transfers',
+          icon: <ArrowRightLeft className="w-4 h-4 shrink-0" />,
+          badge: queueCounts.pending_transfers,
+        },
+        {
+          to: '/releases',
+          label: 'Release Requests',
+          icon: <UploadCloud className="w-4 h-4 shrink-0" />,
+          badge: queueCounts.pending_releases,
+        },
+        {
+          to: '/releases?tab=ready',
+          label: 'Ready to Assign',
+          icon: <Layers className="w-4 h-4 shrink-0" />,
+          badge: queueCounts.ready_to_assign,
+        },
+        {
           to: '/rollback',
           label: 'Rollback',
           icon: <RotateCcw className="w-4 h-4 shrink-0" />,
           badge: queueCounts.active_rollbacks,
         },
+        { to: '/employees', label: 'Employees', icon: <Users className="w-4 h-4 shrink-0" /> },
         { to: '/imports', label: 'Master Imports', icon: <Upload className="w-4 h-4 shrink-0" /> },
         { to: '/clients', label: 'Clients', icon: <Building2 className="w-4 h-4 shrink-0" /> },
-        { to: '/employees', label: 'Employees', icon: <Users className="w-4 h-4 shrink-0" /> },
         { to: '/audit', label: 'Audit Log', icon: <FileClock className="w-4 h-4 shrink-0" /> },
       ];
+
       if (organization?.is_demo) {
-        core.push({
+        opsItems.push({
           to: '/design-system',
           label: 'Design System',
           icon: <Component className="w-4 h-4 shrink-0" />,
         });
       }
-      return [{ heading: 'Operations & Foundation', items: core }];
+
+      return [
+        { heading: 'Main', items: mainItems },
+        { heading: 'Operations & Admin', items: opsItems },
+      ];
     }
 
     return [
@@ -153,12 +175,6 @@ export function AppShell({ children }: { children: ReactNode }) {
           { to: '/employee', label: 'Home', icon: <Home className="w-4 h-4 shrink-0" /> },
           { to: '/my-cases', label: 'My Cases', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
           {
-            to: '/releases',
-            label: 'Releases',
-            icon: <UploadCloud className="w-4 h-4 shrink-0" />,
-            badge: queueCounts.pending_releases,
-          },
-          {
             to: '/transfers',
             label: 'Transfers',
             icon: <ArrowRightLeft className="w-4 h-4 shrink-0" />,
@@ -166,8 +182,14 @@ export function AppShell({ children }: { children: ReactNode }) {
           },
           {
             to: '/payments',
-            label: 'My Collections',
+            label: 'Collection',
             icon: <IndianRupee className="w-4 h-4 shrink-0" />,
+          },
+          {
+            to: '/releases',
+            label: 'Release Requests',
+            icon: <UploadCloud className="w-4 h-4 shrink-0" />,
+            badge: queueCounts.pending_releases,
           },
           {
             to: '/rollback',
@@ -180,6 +202,11 @@ export function AppShell({ children }: { children: ReactNode }) {
             label: 'Authorized Clients',
             icon: <Building2 className="w-4 h-4 shrink-0" />,
           },
+          {
+            to: '/profile',
+            label: 'Profile',
+            icon: <User className="w-4 h-4 shrink-0" />,
+          },
         ],
       },
     ];
@@ -190,19 +217,24 @@ export function AppShell({ children }: { children: ReactNode }) {
     if (path === '/') return 'Overview';
     if (path.startsWith('/cases')) return 'Case Register';
     if (path.startsWith('/allocation')) return 'Allocation Engine';
-    if (path.startsWith('/releases')) return isManagement ? 'Releases & Pool' : 'My Releases';
+    if (path.startsWith('/releases')) {
+      if (isManagement && location.search.includes('tab=ready')) return 'Ready to Assign';
+      return isManagement ? 'Release Requests' : 'My Releases';
+    }
     if (path.startsWith('/transfers')) return 'Transfers';
-    if (path.startsWith('/payments')) return isManagement ? 'Payments & Collections' : 'My Collections';
+    if (path.startsWith('/payments')) return isManagement ? 'Payments & Collections' : 'Collection';
+    if (path.startsWith('/reports')) return 'Collection Reports';
     if (path.startsWith('/rollback')) return isManagement ? 'Rollback Management' : 'My Rollback Cases';
     if (path.startsWith('/imports')) return 'Master Imports';
     if (path.startsWith('/my-cases')) return 'My Cases';
+    if (path.startsWith('/profile')) return 'Profile';
     if (path.startsWith('/clients')) return isManagement ? 'Clients' : 'Authorized Clients';
     if (path.startsWith('/employees')) return 'Employees';
     if (path.startsWith('/audit')) return 'Audit Log';
     if (path.startsWith('/design-system')) return 'Design System';
     if (path.startsWith('/employee')) return 'Home';
     return 'Workspace';
-  }, [location.pathname, isManagement]);
+  }, [location.pathname, location.search, isManagement]);
 
   const handleCycleTheme = async () => {
     const next = preference === 'light' ? 'dark' : preference === 'dark' ? 'system' : 'light';
@@ -282,7 +314,11 @@ export function AppShell({ children }: { children: ReactNode }) {
               const isActive =
                 item.to === '/'
                   ? location.pathname === '/'
-                  : location.pathname.startsWith(item.to);
+                  : item.to === '/releases?tab=ready'
+                    ? location.pathname === '/releases' && location.search.includes('tab=ready')
+                    : item.to === '/releases'
+                      ? location.pathname === '/releases' && !location.search.includes('tab=ready')
+                      : location.pathname.startsWith(item.to);
               return (
                 <Link
                   key={item.to}
@@ -477,29 +513,23 @@ export function AppShell({ children }: { children: ReactNode }) {
         <main className="flex-1 p-4 sm:p-6 max-w-full overflow-x-hidden">{children}</main>
       </div>
 
-      {/* Employee Mobile Bottom Navigation (< md) */}
+      {/* Employee Mobile Bottom Navigation (< md): Exact 5 M3 Tabs */}
       {!isManagement && (
         <nav
           aria-label="Employee mobile navigation"
-          className="md:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-[var(--bg-surface)] border-t border-[var(--border-default)] grid grid-cols-6"
+          className="md:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-[var(--bg-surface)] border-t border-[var(--border-default)] grid grid-cols-5"
         >
           {[
             { to: '/employee', label: 'Home', icon: <Home className="w-4 h-4" /> },
-            { to: '/my-cases', label: 'Cases', icon: <Briefcase className="w-4 h-4" /> },
-            { to: '/payments', label: 'Collections', icon: <IndianRupee className="w-4 h-4" /> },
-            {
-              to: '/releases',
-              label: 'Releases',
-              icon: <UploadCloud className="w-4 h-4" />,
-              badge: queueCounts.pending_releases,
-            },
+            { to: '/my-cases', label: 'My Cases', icon: <Briefcase className="w-4 h-4" /> },
             {
               to: '/transfers',
               label: 'Transfers',
               icon: <ArrowRightLeft className="w-4 h-4" />,
               badge: queueCounts.pending_transfers,
             },
-            { to: '/clients', label: 'Clients', icon: <Building2 className="w-4 h-4" /> },
+            { to: '/payments', label: 'Collection', icon: <IndianRupee className="w-4 h-4" /> },
+            { to: '/profile', label: 'Profile', icon: <User className="w-4 h-4" /> },
           ].map((tab) => {
             const active = location.pathname.startsWith(tab.to);
             return (

@@ -60,6 +60,27 @@ final class CasesController
             $params[':case_status'] = $caseStatus;
         }
 
+        $settlementStatus = strtoupper(trim((string)($_GET['settlement_status'] ?? '')));
+        $validSettlements = ['UNSETTLED', 'PARTIAL_PAID', 'PENDING_CONFIRMATION', 'CONFIRMED_SETTLED'];
+        if ($settlementStatus !== '' && in_array($settlementStatus, $validSettlements, true)) {
+            $where[] = 'c.settlement_status = :settlement_status';
+            $params[':settlement_status'] = $settlementStatus;
+        }
+
+        $paymentState = strtoupper(trim((string)($_GET['payment_state'] ?? '')));
+        if ($paymentState === 'PAID') {
+            $where[] = "(c.case_status = 'ALREADY_PAID' OR c.settlement_status = 'CONFIRMED_SETTLED')";
+        } elseif ($paymentState === 'UNPAID') {
+            $where[] = "c.case_status <> 'ALREADY_PAID' AND c.settlement_status <> 'CONFIRMED_SETTLED' AND c.case_status <> 'RESTRICTED'
+                        AND NOT EXISTS (SELECT 1 FROM payment_transactions pt_u WHERE pt_u.case_id = c.id AND (pt_u.decision_status = 'PENDING_REVIEW' OR pt_u.attribution_status IN ('EXCEPTION_NO_OWNER','EXCEPTION_AMBIGUOUS','EXCEPTION_NO_TIMESTAMP')))";
+        } elseif ($paymentState === 'UNCLASSIFIED' || $paymentState === 'PENDING_UNKNOWN') {
+            $where[] = "c.case_status <> 'ALREADY_PAID' AND c.settlement_status <> 'CONFIRMED_SETTLED'
+                        AND (c.case_status = 'RESTRICTED' OR EXISTS (SELECT 1 FROM payment_transactions pt_u WHERE pt_u.case_id = c.id AND (pt_u.decision_status = 'PENDING_REVIEW' OR pt_u.attribution_status IN ('EXCEPTION_NO_OWNER','EXCEPTION_AMBIGUOUS','EXCEPTION_NO_TIMESTAMP'))))";
+        } elseif ($paymentState === 'PARTIAL') {
+            $where[] = "c.case_status <> 'ALREADY_PAID' AND c.settlement_status <> 'CONFIRMED_SETTLED'
+                        AND (c.settlement_status IN ('PARTIAL_PAID','PENDING_CONFIRMATION') OR EXISTS (SELECT 1 FROM payment_transactions pt_p WHERE pt_p.case_id = c.id AND pt_p.decision_status = 'PAID'))";
+        }
+
         $bucket = trim((string)($_GET['bucket'] ?? ''));
         if ($bucket !== '') {
             $where[] = 'c.bucket = :bucket';
@@ -329,10 +350,21 @@ final class CasesController
         $sStmt->execute([':cid' => $caseId]);
         $settlement = $sStmt->fetch() ?: null;
 
+        $cshStmt = $pdo->prepare(
+            'SELECT csh.*, u.full_name AS changed_by_name
+             FROM case_status_history csh
+             LEFT JOIN users u ON u.id = csh.changed_by
+             WHERE csh.case_id = :cid AND csh.organization_id = :org_id
+             ORDER BY csh.created_at DESC'
+        );
+        $cshStmt->execute([':cid' => $caseId, ':org_id' => $ctx['organization_id']]);
+        $statusHistory = $cshStmt->fetchAll();
+
         Http::success([
             'case' => $case,
             'ownership_history' => $ownership,
             'attribute_history' => $attributes,
+            'case_status_history' => $statusHistory,
             'feedback' => $feedback,
             'notes' => $notes,
             'audit_logs' => $audits,

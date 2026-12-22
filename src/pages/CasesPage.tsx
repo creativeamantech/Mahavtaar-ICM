@@ -37,6 +37,8 @@ const FILTER_KEYS = [
   'client_id',
   'assignment_state',
   'case_status',
+  'settlement_status',
+  'payment_state',
   'bucket',
   'city',
   'owner_id',
@@ -88,6 +90,8 @@ export function CasesPage() {
   const clientParam = searchParams.get('client_id') ?? '';
   const assignParam = searchParams.get('assignment_state') ?? '';
   const statusParam = searchParams.get('case_status') ?? '';
+  const settlementParam = searchParams.get('settlement_status') ?? '';
+  const paymentStateParam = searchParams.get('payment_state') ?? '';
   const bucketParam = searchParams.get('bucket') ?? '';
   const cityParam = searchParams.get('city') ?? '';
   const ownerParam = searchParams.get('owner_id') ?? '';
@@ -163,6 +167,8 @@ export function CasesPage() {
     if (effectiveClientId) qs.set('client_id', effectiveClientId);
     if (assignParam) qs.set('assignment_state', assignParam);
     if (statusParam) qs.set('case_status', statusParam);
+    if (settlementParam) qs.set('settlement_status', settlementParam);
+    if (paymentStateParam) qs.set('payment_state', paymentStateParam);
     if (bucketParam) qs.set('bucket', bucketParam);
     if (cityParam) qs.set('city', cityParam);
     if (ownerParam) qs.set('owner_id', ownerParam);
@@ -180,6 +186,8 @@ export function CasesPage() {
     effectiveClientId,
     assignParam,
     statusParam,
+    settlementParam,
+    paymentStateParam,
     bucketParam,
     cityParam,
     ownerParam,
@@ -366,6 +374,12 @@ export function CasesPage() {
     if (statusParam) {
       chips.push({ key: 'status', label: `Status: ${statusParam}`, clear: () => updateParams({ case_status: null }) });
     }
+    if (settlementParam) {
+      chips.push({ key: 'settlement', label: `Settlement: ${settlementParam}`, clear: () => updateParams({ settlement_status: null }) });
+    }
+    if (paymentStateParam) {
+      chips.push({ key: 'payment_state', label: `Payment: ${paymentStateParam}`, clear: () => updateParams({ payment_state: null }) });
+    }
     if (bucketParam) {
       chips.push({ key: 'bucket', label: `Bucket: ${bucketParam}`, clear: () => updateParams({ bucket: null }) });
     }
@@ -396,6 +410,8 @@ export function CasesPage() {
     clientParam,
     assignParam,
     statusParam,
+    settlementParam,
+    paymentStateParam,
     bucketParam,
     cityParam,
     ownerParam,
@@ -481,7 +497,16 @@ export function CasesPage() {
     {
       key: 'case_status',
       header: 'Status',
-      render: (r) => <StatusBadge status={r.case_status} />,
+      render: (r) => (
+        <div className="flex flex-wrap items-center gap-1">
+          <StatusBadge status={r.case_status} />
+          {r.case_status !== 'ALREADY_PAID' &&
+            (r.settlement_status === 'PARTIAL_PAID' ||
+              r.settlement_status === 'PENDING_CONFIRMATION') && (
+              <StatusBadge status={r.settlement_status} />
+            )}
+        </div>
+      ),
     },
     {
       key: 'emi_amount',
@@ -728,6 +753,19 @@ export function CasesPage() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <select
+              aria-label="Filter by payment state"
+              value={paymentStateParam}
+              onChange={(e) => updateParams({ payment_state: e.target.value || null })}
+              className="focus-ring min-h-[34px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+            >
+              <option value="">All Payment States</option>
+              <option value="PAID">Paid (Confirmed Settled)</option>
+              <option value="UNPAID">Unpaid</option>
+              <option value="UNCLASSIFIED">Unclassified / Exceptions</option>
+              <option value="PARTIAL">Has Partial Payment</option>
+            </select>
+
+            <select
               aria-label="Filter by owner"
               value={ownerParam}
               onChange={(e) => updateParams({ owner_id: e.target.value || null })}
@@ -855,7 +893,7 @@ export function CasesPage() {
               onClick={() => navigate(`/allocation?ids=${selectedIds.join(',')}`)}
               iconLeft={<Shuffle className="w-3.5 h-3.5" />}
             >
-              Send to Allocation
+              Assign selected
             </Button>
             <Button
               variant="secondary"

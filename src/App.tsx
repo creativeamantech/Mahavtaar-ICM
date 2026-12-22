@@ -9,6 +9,7 @@ import { CasesPage } from './pages/CasesPage';
 import { ClientsPage } from './pages/ClientsPage';
 import { DesignSystemPage } from './pages/DesignSystemPage';
 import { EmployeeHomePage } from './pages/EmployeeHomePage';
+import { EmployeeProfilePage } from './pages/EmployeeProfilePage';
 import { EmployeesPage } from './pages/EmployeesPage';
 import { ImportsPage } from './pages/ImportsPage';
 import { LoginPage } from './pages/LoginPage';
@@ -16,6 +17,7 @@ import { ManagementOverviewPage } from './pages/ManagementOverviewPage';
 import { MyCasesPage } from './pages/MyCasesPage';
 import { PaymentsPage } from './pages/PaymentsPage';
 import { ReleasesPage } from './pages/ReleasesPage';
+import { ReportsPage } from './pages/ReportsPage';
 import { RollbackPage } from './pages/RollbackPage';
 import { TransfersPage } from './pages/TransfersPage';
 
@@ -53,11 +55,13 @@ function AppRoutes() {
         />
         <Route path="/employee" element={<EmployeeHomePage />} />
         <Route path="/my-cases" element={<MyCasesPage />} />
+        <Route path="/profile" element={<EmployeeProfilePage />} />
         <Route path="/cases" element={<CasesPage />} />
         <Route path="/allocation" element={<AllocationPage />} />
         <Route path="/releases" element={<ReleasesPage />} />
         <Route path="/transfers" element={<TransfersPage />} />
         <Route path="/payments" element={<PaymentsPage />} />
+        <Route path="/reports" element={<ReportsPage />} />
         <Route path="/rollback" element={<RollbackPage />} />
         <Route path="/imports" element={<ImportsPage />} />
         <Route path="/clients" element={<ClientsPage />} />

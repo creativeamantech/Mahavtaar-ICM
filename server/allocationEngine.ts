@@ -50,12 +50,14 @@ function stableJson(val: unknown): string {
   return JSON.stringify(val);
 }
 
+const EPHEMERAL_HMAC_SECRET = crypto.randomBytes(32).toString('hex');
+
 export function computePreviewToken(
   batchId: number,
   cases: Array<{ id: number; row_version: number }>,
   config: Record<string, unknown>
 ): string {
-  const secret = process.env.APP_HMAC_SECRET || 'mahavtaar_phase3_preview_hmac_key_v1';
+  const secret = process.env.APP_HMAC_SECRET || EPHEMERAL_HMAC_SECRET;
   const sortedVersions = [...cases]
     .sort((a, b) => a.id - b.id)
     .map((c) => `${c.id}:${c.row_version}`)

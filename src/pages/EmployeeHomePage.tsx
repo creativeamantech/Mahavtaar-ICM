@@ -1,11 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  AlertCircle,
   ArrowRightLeft,
   Briefcase,
   Building2,
   IndianRupee,
   MapPin,
+  RefreshCw,
   RotateCcw,
   Shield,
   UploadCloud,
@@ -15,36 +17,57 @@ import { Button } from '../components/ui/Button';
 import { KpiCard } from '../components/ui/KpiCard';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest } from '../lib/api';
+import { ApiRequestError, apiRequest } from '../lib/api';
 import { formatCount, formatINR, formatINRCompact, formatISTDateTime } from '../lib/format';
-import type { CollectionsSummaryResponse, QueueCounts } from '../types/domain';
+import type { EmployeeDashboardResponse } from '../types/domain';
+
+function toPaise(val: string): bigint {
+  const clean = (val || '0').trim();
+  const [w, f = ''] = clean.split('.');
+  return BigInt(w || '0') * 100n + BigInt((f + '00').slice(0, 2));
+}
 
 export function EmployeeHomePage() {
   const navigate = useNavigate();
   const { user, authorizedClients, organization } = useAuth();
-  const [counts, setCounts] = useState<QueueCounts>({
-    pending_releases: 0,
-    ready_to_assign: 0,
-    pending_transfers: 0,
-    pending_payments: 0,
-    unattributed_payments: 0,
-    active_rollbacks: 0,
-  });
-  const [collections, setCollections] = useState<CollectionsSummaryResponse | null>(null);
+  const [dashboard, setDashboard] = useState<EmployeeDashboardResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+
+  const loadDashboard = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiRequest<EmployeeDashboardResponse>('/dashboard/employee');
+      setDashboard(res.data);
+      setLastUpdated(new Date().toISOString());
+    } catch (err) {
+      setError(err instanceof ApiRequestError ? err.message : 'Failed to load executive dashboard.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
-    apiRequest<QueueCounts>('/queues/counts')
-      .then((res) => setCounts(res.data))
-      .catch(() => {});
-    apiRequest<CollectionsSummaryResponse>('/collections/summary')
-      .then((res) => setCollections(res.data))
-      .catch(() => {});
-  }, []);
+    loadDashboard();
+  }, [loadDashboard]);
 
   if (!user) return null;
 
+  const activeCases = dashboard?.active_cases ?? user.active_cases_count;
+  const activePos = dashboard?.active_pos ?? user.active_pos;
+  const maxBucketPos = Math.max(
+    1,
+    ...(dashboard?.bucket_breakdown ?? []).map((b) => Number(toPaise(b.total_pos)))
+  );
+  const maxCityPos = Math.max(
+    1,
+    ...(dashboard?.city_breakdown ?? []).map((c) => Number(toPaise(c.total_pos)))
+  );
+
   return (
-    <div className="flex flex-col gap-6 max-w-[1120px] pb-16 md:pb-0">
+    <div className="flex flex-col gap-6 max-w-[1180px] pb-16 md:pb-0">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
@@ -54,132 +77,165 @@ export function EmployeeHomePage() {
           <p className="text-[13px] text-[var(--text-muted)] mt-1 mb-0">
             {organization?.name} · Employee Code {user.employee_code}
             {user.city ? ` · ${user.city}` : ''}
+            {lastUpdated ? ` · Updated ${formatISTDateTime(lastUpdated)} IST` : ''}
           </p>
         </div>
-        <StatusBadge status={user.status} />
+        <div className="flex items-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={loadDashboard}
+            loading={loading}
+            iconLeft={<RefreshCw className="w-3.5 h-3.5" />}
+          >
+            Refresh
+          </Button>
+          <StatusBadge status={user.status} />
+        </div>
       </div>
 
-      {/* 4 Compact Stat Tiles (DAC strictly isolated from ECS & SPECIAL) */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      {/* Primary KPIs: Cases, POS, Pending Releases, Incoming Transfers, Rollback */}
+      <section aria-label="My portfolio summary" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <KpiCard
           label="My Active Cases"
-          value={formatCount(user.active_cases_count)}
+          value={formatCount(activeCases)}
           secondaryValue={`Capacity limit: ${formatCount(user.max_active_cases)}`}
           definitionTooltip="Active cases currently assigned to your ownership interval."
           icon={<Briefcase className="w-4 h-4" />}
+          loading={loading}
+          error={error}
+          onRetry={loadDashboard}
           onClick={() => navigate('/my-cases')}
         />
         <KpiCard
           label="My Active POS"
-          value={formatINRCompact(user.active_pos)}
-          exactValueTooltip={formatINR(user.active_pos)}
+          value={formatINRCompact(activePos)}
+          exactValueTooltip={formatINR(activePos)}
           secondaryValue={`Max POS cap: ${formatINRCompact(user.max_active_pos)}`}
-          definitionTooltip="Principal outstanding across your active assigned cases."
+          definitionTooltip="Principal outstanding summed over your unique active assigned cases."
           icon={<Wallet className="w-4 h-4" />}
+          loading={loading}
+          error={error}
+          onRetry={loadDashboard}
           onClick={() => navigate('/my-cases')}
         />
         <KpiCard
-          label="My DAC Collection"
-          value={collections ? formatINRCompact(collections.dac.paid_total) : '₹0'}
-          exactValueTooltip={collections ? formatINR(collections.dac.paid_total) : undefined}
-          secondaryValue={
-            collections
-              ? `${collections.dac.paid_count} Paid · Pending ${formatINR(collections.dac.pending_total)}`
-              : 'Direct executive collections'
-          }
-          definitionTooltip="Verified Paid DAC collections attributed to your historical ownership intervals. Never combined with ECS or SPECIAL."
-          icon={<IndianRupee className="w-4 h-4" />}
-          onClick={() => navigate('/payments')}
+          label="Pending Release Requests"
+          value={formatCount(dashboard?.pending_release_requests ?? 0)}
+          secondaryValue="Awaiting management review or clarification"
+          icon={<UploadCloud className="w-4 h-4" />}
+          loading={loading}
+          onClick={() => navigate('/releases')}
         />
         <KpiCard
-          label="Incoming Transfers"
-          value={formatCount(counts.pending_transfers)}
-          secondaryValue={`${formatCount(counts.pending_releases)} open release request(s)`}
+          label="Incoming Transfer Requests"
+          value={formatCount(dashboard?.incoming_transfer_requests ?? 0)}
+          secondaryValue={`${formatCount(dashboard?.rollback_cases ?? 0)} active rollback case(s)`}
           icon={<ArrowRightLeft className="w-4 h-4" />}
+          loading={loading}
           onClick={() => navigate('/transfers?tab=incoming')}
         />
       </section>
 
-      {/* Separated ECS & SPECIAL Collection Trackers */}
-      <section className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-6">
-          <div>
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-muted)]">
-              <span>My ECS Tracked</span>
-              <StatusBadge status="ECS" />
-            </div>
-            <div className="text-[16px] font-semibold tabular-nums text-[var(--text-primary)] mt-0.5">
-              {collections ? formatINR(collections.ecs.paid_total) : '₹0.00'}
-            </div>
-            <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
-              {collections ? `${collections.ecs.paid_count} Paid · ${collections.ecs.pending_count} Pending` : 'Separated from DAC'}
-            </div>
-          </div>
-          <div className="hidden sm:block h-9 w-px bg-[var(--border-default)]" aria-hidden="true" />
-          <div>
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-muted)]">
-              <span>My Special Tracked</span>
-              <StatusBadge status="SPECIAL" />
-            </div>
-            <div className="text-[16px] font-semibold tabular-nums text-[var(--text-primary)] mt-0.5">
-              {collections ? formatINR(collections.special.paid_total) : '₹0.00'}
-            </div>
-            <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
-              {collections ? `${collections.special.paid_count} Paid · ${collections.special.pending_count} Pending` : 'Separated from DAC'}
-            </div>
-          </div>
-        </div>
-        <Button variant="secondary" size="sm" onClick={() => navigate('/payments')}>
-          Open My Collections
-        </Button>
+      {/* Strictly Separated Collections Cards: DAC, ECS, SPECIAL + of which rollback */}
+      <section aria-label="My collections by channel" className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <KpiCard
+          label="My DAC Collection"
+          value={dashboard ? formatINRCompact(dashboard.dac_collection) : '₹0'}
+          exactValueTooltip={dashboard ? formatINR(dashboard.dac_collection) : undefined}
+          secondaryValue={
+            dashboard
+              ? `${formatCount(dashboard.dac_count)} Paid DAC · of which rollback: ${formatINRCompact(dashboard.dac_rollback_collection)} (${formatCount(dashboard.dac_rollback_count)})`
+              : '0 Paid DAC'
+          }
+          definitionTooltip="Verified Paid DAC collections attributed by actual payment timestamp to your ownership or rollback intervals."
+          accentColorVar="var(--pay-dac)"
+          icon={<IndianRupee className="w-4 h-4" />}
+          loading={loading}
+          onClick={() => navigate('/payments')}
+        />
+        <KpiCard
+          label="My ECS Collection"
+          value={dashboard ? formatINRCompact(dashboard.ecs_collection) : '₹0'}
+          exactValueTooltip={dashboard ? formatINR(dashboard.ecs_collection) : undefined}
+          secondaryValue={
+            dashboard
+              ? `${formatCount(dashboard.ecs_count)} Paid ECS · of which rollback: ${formatINRCompact(dashboard.ecs_rollback_collection)} (${formatCount(dashboard.ecs_rollback_count)})`
+              : '0 Paid ECS'
+          }
+          definitionTooltip="Verified Paid ECS mandate collections tracked separately. Never combined into DAC."
+          accentColorVar="var(--pay-ecs)"
+          icon={<IndianRupee className="w-4 h-4" />}
+          loading={loading}
+          onClick={() => navigate('/payments')}
+        />
+        <KpiCard
+          label="My Special Collection"
+          value={dashboard ? formatINRCompact(dashboard.special_collection) : '₹0'}
+          exactValueTooltip={dashboard ? formatINR(dashboard.special_collection) : undefined}
+          secondaryValue={
+            dashboard
+              ? `${formatCount(dashboard.special_count)} Paid Special · of which rollback: ${formatINRCompact(dashboard.special_rollback_collection)} (${formatCount(dashboard.special_rollback_count)})`
+              : '0 Paid Special'
+          }
+          definitionTooltip="Verified Paid SPECIAL settlements/schemes tracked separately. Never combined into DAC."
+          accentColorVar="var(--pay-special)"
+          icon={<IndianRupee className="w-4 h-4" />}
+          loading={loading}
+          onClick={() => navigate('/payments')}
+        />
       </section>
 
-      {/* Live Action Queues */}
+      {/* Zero-feedback attention callout + Rollback & Queues */}
       <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-5 flex items-center justify-between gap-4">
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="text-[14px] font-semibold text-[var(--text-primary)] flex items-center gap-2">
-              <ArrowRightLeft className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />
-              <span>Incoming &amp; Outgoing Transfers</span>
+              <AlertCircle
+                className="w-4 h-4 text-[var(--status-warn-fg)] shrink-0"
+                aria-hidden="true"
+              />
+              <span>Pending Field Feedback</span>
             </div>
-            <p className="text-[12px] text-[var(--text-muted)] mt-1 mb-0">
-              {counts.pending_transfers > 0
-                ? `${counts.pending_transfers} incoming transfer batch(es) waiting for your decision.`
-                : 'Review transfers sent to you or initiated from My Cases.'}
+            <p className="text-[12px] text-[var(--text-muted)] mt-1 mb-0 tabular-nums">
+              {formatCount(dashboard?.zero_feedback_cases ?? 0)} active assigned case(s) have no logged feedback yet.
             </p>
           </div>
-          <Button variant="primary" size="sm" onClick={() => navigate('/transfers?tab=incoming')}>
-            Open Transfers
+          <Button variant="primary" size="sm" onClick={() => navigate('/my-cases')}>
+            Open Cases
           </Button>
         </div>
 
-        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-5 flex items-center justify-between gap-4">
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="text-[14px] font-semibold text-[var(--text-primary)] flex items-center gap-2">
-              <UploadCloud className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />
-              <span>Release Requests &amp; Clarifications</span>
+              <ArrowRightLeft
+                className="w-4 h-4 text-[var(--brand-primary)] shrink-0"
+                aria-hidden="true"
+              />
+              <span>Transfers &amp; Releases</span>
             </div>
-            <p className="text-[12px] text-[var(--text-muted)] mt-1 mb-0">
-              {counts.pending_releases > 0
-                ? `${counts.pending_releases} release request(s) currently open or awaiting clarification.`
-                : 'Submit or track release approvals from Management.'}
+            <p className="text-[12px] text-[var(--text-muted)] mt-1 mb-0 tabular-nums">
+              {formatCount(dashboard?.incoming_transfer_requests ?? 0)} incoming ·{' '}
+              {formatCount(dashboard?.pending_release_requests ?? 0)} pending release
             </p>
           </div>
-          <Button variant="secondary" size="sm" onClick={() => navigate('/releases')}>
-            View Releases
+          <Button variant="secondary" size="sm" onClick={() => navigate('/transfers?tab=incoming')}>
+            Review
           </Button>
         </div>
 
-        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-5 flex items-center justify-between gap-4">
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex items-center justify-between gap-4">
           <div className="min-w-0">
             <div className="text-[14px] font-semibold text-[var(--text-primary)] flex items-center gap-2">
-              <RotateCcw className="w-4 h-4 text-[var(--status-rollback-fg)]" aria-hidden="true" />
-              <span>Rollback Cases</span>
+              <RotateCcw
+                className="w-4 h-4 text-[var(--status-rollback-fg)] shrink-0"
+                aria-hidden="true"
+              />
+              <span>My Rollback Cases</span>
             </div>
-            <p className="text-[12px] text-[var(--text-muted)] mt-1 mb-0">
-              {counts.active_rollbacks > 0
-                ? `${counts.active_rollbacks} isolated post-settlement rollback task(s) assigned to you.`
-                : 'Post-settlement rollback queue (kept separate from My Cases).'}
+            <p className="text-[12px] text-[var(--text-muted)] mt-1 mb-0 tabular-nums">
+              {formatCount(dashboard?.rollback_cases ?? 0)} isolated post-settlement task(s) assigned.
             </p>
           </div>
           <Button variant="secondary" size="sm" onClick={() => navigate('/rollback')}>
@@ -188,9 +244,214 @@ export function EmployeeHomePage() {
         </div>
       </section>
 
-      {/* Profile & Authorized Scope */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      {/* Bucket Breakdown + City Breakdown (N2) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <section className="lg:col-span-6 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-5">
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0">
+                My Active Cases by Bucket
+              </h2>
+              <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5">
+                Unique active portfolio POS grouped by delinquency bucket.
+              </p>
+            </div>
+            <Button variant="secondary" size="sm" onClick={() => navigate('/my-cases')}>
+              All Cases
+            </Button>
+          </div>
+
+          {loading ? (
+            <div className="space-y-2.5 animate-pulse">
+              {Array.from({ length: 3 }).map((_, idx) => (
+                <div key={idx} className="h-9 rounded bg-[var(--bg-subtle)]" />
+              ))}
+            </div>
+          ) : !dashboard || dashboard.bucket_breakdown.length === 0 ? (
+            <p className="text-[13px] text-[var(--text-muted)] py-6 text-center m-0">
+              No active cases currently assigned to your queue.
+            </p>
+          ) : (
+            <div className="flex flex-col gap-3">
+              {dashboard.bucket_breakdown.map((row) => {
+                const pct = Math.max(4, Math.round((Number(toPaise(row.total_pos)) / maxBucketPos) * 100));
+                return (
+                  <button
+                    key={row.bucket}
+                    type="button"
+                    onClick={() => navigate(`/my-cases?bucket=${encodeURIComponent(row.bucket)}`)}
+                    className="focus-ring text-left p-2.5 rounded-[6px] border border-[var(--border-default)] hover:border-[var(--brand-primary)] bg-[var(--bg-canvas)] cursor-pointer transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[13px]">
+                      <span className="font-medium text-[var(--text-primary)]">{row.bucket}</span>
+                      <span className="tabular-nums text-[var(--text-primary)] font-semibold">
+                        {formatINR(row.total_pos)}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex items-center gap-2">
+                      <div className="flex-1 h-2 rounded-full bg-[var(--bg-muted)] overflow-hidden">
+                        <div
+                          style={{ width: `${pct}%`, backgroundColor: 'var(--brand-primary)' }}
+                          className="h-full rounded-full"
+                        />
+                      </div>
+                      <span className="text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
+                        {formatCount(row.case_count)} case(s)
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        <section className="lg:col-span-6 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-5">
+          <div className="flex items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0">
+                My Active Cases by City
+              </h2>
+              <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5">
+                Unique active portfolio POS grouped by customer city.
+              </p>
+            </div>
+            <Button variant="secondary" size="sm" onClick={() => navigate('/my-cases')}>
+              Filter by City
+            </Button>
+          </div>
+
+          {loading ? (
+            <div className="space-y-2.5 animate-pulse">
+              {Array.from({ length: 3 }).map((_, idx) => (
+                <div key={idx} className="h-9 rounded bg-[var(--bg-subtle)]" />
+              ))}
+            </div>
+          ) : !dashboard || dashboard.city_breakdown.length === 0 ? (
+            <p className="text-[13px] text-[var(--text-muted)] py-6 text-center m-0">
+              No active cases currently assigned to your queue.
+            </p>
+          ) : (
+            <div className="flex flex-col gap-3">
+              {dashboard.city_breakdown.map((row) => {
+                const pct = Math.max(4, Math.round((Number(toPaise(row.total_pos)) / maxCityPos) * 100));
+                return (
+                  <button
+                    key={row.city}
+                    type="button"
+                    onClick={() => navigate(`/my-cases?city=${encodeURIComponent(row.city)}`)}
+                    className="focus-ring text-left p-2.5 rounded-[6px] border border-[var(--border-default)] hover:border-[var(--brand-primary)] bg-[var(--bg-canvas)] cursor-pointer transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[13px]">
+                      <span className="font-medium text-[var(--text-primary)] flex items-center gap-1.5">
+                        <MapPin className="w-3.5 h-3.5 text-[var(--text-muted)]" aria-hidden="true" />
+                        {row.city}
+                      </span>
+                      <span className="tabular-nums text-[var(--text-primary)] font-semibold">
+                        {formatINR(row.total_pos)}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex items-center gap-2">
+                      <div className="flex-1 h-2 rounded-full bg-[var(--bg-muted)] overflow-hidden">
+                        <div
+                          style={{ width: `${pct}%`, backgroundColor: 'var(--status-teal-fg)' }}
+                          className="h-full rounded-full"
+                        />
+                      </div>
+                      <span className="text-[11px] text-[var(--text-muted)] tabular-nums shrink-0">
+                        {formatCount(row.case_count)} case(s)
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* N2: Dedicated Unpaid & Pending Payment Records Section */}
+      <section className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-[var(--border-default)] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0">
+              Unpaid &amp; Pending Payment Records
+            </h2>
+            <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5 tabular-nums">
+              {formatCount(dashboard?.unpaid_payments_count ?? 0)} record(s) excluded from realized credit · Total{' '}
+              <strong className="text-[var(--text-primary)]">
+                {formatINR(dashboard?.unpaid_payments_total ?? '0.00')}
+              </strong>
+            </p>
+          </div>
+          <Button variant="secondary" size="sm" onClick={() => navigate('/payments')}>
+            View All Collections
+          </Button>
+        </div>
+
+        {loading ? (
+          <div className="p-5 text-[13px] text-[var(--text-muted)]">Loading payment records…</div>
+        ) : !dashboard || dashboard.unpaid_records.length === 0 ? (
+          <div className="p-6 text-center text-[13px] text-[var(--text-muted)]">
+            No unpaid, reversed, or pending-review payment records in your attributed intervals.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-[13px]">
+              <thead>
+                <tr className="bg-[var(--bg-canvas)] border-b border-[var(--border-default)] text-[11px] font-semibold text-[var(--text-muted)]">
+                  <th className="py-2.5 px-4">Transaction</th>
+                  <th className="py-2.5 px-3">Agreement / Customer</th>
+                  <th className="py-2.5 px-3">Type</th>
+                  <th className="py-2.5 px-3 text-right">Amount</th>
+                  <th className="py-2.5 px-3">Status</th>
+                  <th className="py-2.5 px-3">Timestamp (IST)</th>
+                  <th className="py-2.5 px-4">Notes</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-default)]">
+                {dashboard.unpaid_records.map((rec) => (
+                  <tr key={rec.id} className="hover:bg-[var(--bg-subtle)]">
+                    <td className="py-2.5 px-4 font-mono text-[12px] font-semibold text-[var(--text-primary)] whitespace-nowrap">
+                      {rec.transaction_code}
+                      {rec.is_rollback_payment && (
+                        <span className="ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-sans font-medium bg-[var(--status-rollback-bg)] text-[var(--status-rollback-fg)]">
+                          Rollback
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <div className="font-mono font-medium text-[var(--brand-primary)]">
+                        {rec.agreement_id}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">{rec.customer_name}</div>
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <StatusBadge status={rec.payment_type} />
+                    </td>
+                    <td className="py-2.5 px-3 text-right tabular-nums font-medium whitespace-nowrap">
+                      {formatINR(rec.amount)}
+                    </td>
+                    <td className="py-2.5 px-3 whitespace-nowrap">
+                      <StatusBadge status={rec.decision_status} />
+                    </td>
+                    <td className="py-2.5 px-3 text-[12px] text-[var(--text-secondary)] whitespace-nowrap">
+                      {rec.raw_timestamp_string}
+                    </td>
+                    <td className="py-2.5 px-4 text-[12px] text-[var(--text-muted)] max-w-[220px] truncate">
+                      {rec.decision_reason ?? 'Awaiting management decision'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Authorized Clients + Account Scope */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        <section className="lg:col-span-7 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-5">
           <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0 mb-3">
             Authorized Clients
           </h2>
@@ -222,29 +483,23 @@ export function EmployeeHomePage() {
           </div>
         </section>
 
-        <section className="lg:col-span-6 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-5 flex flex-col gap-3">
+        <section className="lg:col-span-5 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-5 flex flex-col gap-3">
           <div className="flex items-center gap-2">
             <Shield className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />
             <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0">
-              Account &amp; Role Scope
+              Account Scope
             </h2>
           </div>
-          <div className="grid grid-cols-2 gap-3 text-[13px]">
-            <div>
-              <div className="text-[12px] text-[var(--text-muted)]">Role</div>
-              <div className="mt-1">
-                <StatusBadge status={user.role} />
-              </div>
+          <div className="flex flex-col gap-2.5 text-[13px]">
+            <div className="flex items-center justify-between">
+              <span className="text-[12px] text-[var(--text-muted)]">Role</span>
+              <StatusBadge status={user.role} />
             </div>
             <div>
               <div className="text-[12px] text-[var(--text-muted)]">Last Sign-In</div>
-              <div className="mt-1 text-[var(--text-primary)] tabular-nums">
+              <div className="mt-0.5 text-[var(--text-primary)] tabular-nums text-[12px]">
                 {formatISTDateTime(user.last_login_at)}
               </div>
-            </div>
-            <div>
-              <div className="text-[12px] text-[var(--text-muted)]">Email</div>
-              <div className="mt-0.5 text-[var(--text-primary)] break-all">{user.email}</div>
             </div>
             <div>
               <div className="text-[12px] text-[var(--text-muted)]">Mobile</div>
@@ -252,25 +507,27 @@ export function EmployeeHomePage() {
                 {user.mobile_number}
               </div>
             </div>
-            <div>
-              <div className="text-[12px] text-[var(--text-muted)]">Allocation Weight</div>
-              <div className="mt-0.5 text-[var(--text-primary)] tabular-nums">{user.allocation_weight}</div>
+            <div className="flex items-center justify-between">
+              <span className="text-[12px] text-[var(--text-muted)]">Allocation Weight</span>
+              <span className="text-[var(--text-primary)] tabular-nums font-medium">
+                {user.allocation_weight}
+              </span>
             </div>
-            <div>
-              <div className="text-[12px] text-[var(--text-muted)]">Authorized Clients</div>
-              <div className="mt-0.5 text-[var(--text-primary)] tabular-nums">
+            <div className="flex items-center justify-between">
+              <span className="text-[12px] text-[var(--text-muted)]">Authorized Clients</span>
+              <span className="text-[var(--text-primary)] tabular-nums font-medium">
                 <Building2 className="w-3.5 h-3.5 inline mr-1 opacity-70" />
                 {formatCount(authorizedClients.length)}
-              </div>
+              </span>
             </div>
           </div>
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[12px] text-[var(--text-muted)] flex items-center gap-1">
+          <div className="mt-1 pt-2 border-t border-[var(--border-default)] flex items-center justify-between gap-2 text-[12px] text-[var(--text-muted)]">
+            <span className="flex items-center gap-1">
               <MapPin className="w-3.5 h-3.5" aria-hidden="true" />
               {user.city ?? 'Multi-city scope'}
             </span>
-            <Button variant="primary" size="sm" onClick={() => navigate('/my-cases')}>
-              Open My Cases
+            <Button variant="ghost" size="sm" onClick={() => navigate('/profile')}>
+              Open Profile
             </Button>
           </div>
         </section>

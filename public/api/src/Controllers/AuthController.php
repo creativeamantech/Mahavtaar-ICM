@@ -33,6 +33,7 @@ final class AuthController
 
     public static function setupAdmin(PDO $pdo): never
     {
+        Http::enforceRateLimit('auth_setup_admin', 10, 60);
         $body = Http::jsonBody();
         $orgName = trim((string)($body['organization_name'] ?? ''));
         $orgCode = strtoupper(trim((string)($body['organization_code'] ?? '')));
@@ -123,6 +124,7 @@ final class AuthController
 
     public static function login(PDO $pdo): never
     {
+        Http::enforceRateLimit('auth_login', 20, 60);
         $body = Http::jsonBody();
         $email = strtolower(trim((string)($body['email'] ?? '')));
         $password = (string)($body['password'] ?? '');

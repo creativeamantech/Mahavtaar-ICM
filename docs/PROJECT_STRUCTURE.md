@@ -5,7 +5,9 @@
 ├── public/
 │   └── api/                              # Hostinger PHP 8.2 REST API (document root /api)
 │       ├── .htaccess                     # Apache rewrite + Authorization pass-through
-│       ├── index.php                     # Front controller, PSR-4 loader, router, JSON envelope
+│       ├── index.php                     # Front controller, PSR-4 loader, router, JSON envelope & no-store headers
+│       ├── install.php                   # Phase 8: CLI / token-guarded SQL migration runner + install.lock
+│       ├── cron.php                      # Phase 8: CLI-only session prune, ownership integrity & reconciliation worker
 │       └── src/
 │           ├── Config/
 │           │   └── Database.php          # PDO MySQL connection (UTC + strict SQL mode)
@@ -29,6 +31,9 @@
 │               ├── TransfersController.php   # Phase 4: Atomic batch transfers & Management direct reassign
 │               ├── PaymentsController.php    # Phase 5: CSV upload, timestamp attribution, Paid/Unpaid, reversals & settle
 │               ├── RollbackController.php    # Phase 6: Post-settlement rollback assignment, credit isolation & closure
+│               ├── DashboardController.php   # Phase 7: Management 17-KPI hierarchy, reconciliation check & employee dashboard
+│               ├── IntelligenceController.php # Phase 7: Live fact/indicator/advisory/incomplete insights feed
+│               ├── ReportsController.php     # Phase 7: All 22 Section 18 Collection Reports & audited CSV export
 │               ├── SavedViewsController.php  # Saved filter/sort presets
 │               └── SearchController.php      # Global search across cases, clients, and users
 │
@@ -69,12 +74,14 @@
 │       ├── ReleasesPage.tsx              # Phase 4: Release Queue, Reasons Config, Ready-to-Assign Pool & Shuffle History
 │       ├── TransfersPage.tsx             # Phase 4: Incoming/Outgoing/All Transfers & Direct Reassignment
 │       ├── PaymentsPage.tsx              # Phase 5: Payments Workbench, CSV Import, Exceptions, Reversals & Settlement
+│       ├── ReportsPage.tsx               # Phase 7: 22 Collection Reports Hub, chart/table views & CSV export
 │       ├── RollbackPage.tsx              # Phase 6: Rollback Management & isolated Employee My Rollback Cases
 │       ├── ImportsPage.tsx               # Master Allocation 4-step Import Wizard & Import History
 │       ├── MyCasesPage.tsx               # Employee mobile-first assigned cases queue (+ batch Release / Transfer)
 │       ├── ClientsPage.tsx               # Clients register + CRUD drawer + status confirmation
 │       ├── EmployeesPage.tsx             # Employees register + capacity + safe deactivation
 │       ├── AuditLogPage.tsx              # Immutable audit log + before/after JSON diff drawer
+│       ├── EmployeeProfilePage.tsx       # Employee Profile tab: scope, client permissions & notification inbox
 │       └── DesignSystemPage.tsx          # Hidden Demo-only Section 20 component showcase
 │
 ├── database/
@@ -84,14 +91,17 @@
 │   │   ├── 003_phase3_allocation_engine.sql   # Strategies, allocation batches, previews & allocation audit
 │   │   ├── 004_phase4_releases_and_transfers.sql # Release reasons, release requests/events, batch transfers
 │   │   ├── 005_phase5_payments_and_attribution.sql # Payment batches, transactions, attributions, reversals & settlements
-│   │   └── 006_phase6_rollback.sql            # Post-settlement rollback cases, assignments & audit history
+│   │   ├── 006_phase6_rollback.sql            # Post-settlement rollback cases, assignments & audit history
+│   │   ├── 007_phase7_intelligence_and_reports.sql # Reconciliation logs, report bookmarks & analytics indexes
+│   │   └── 008_phase8_corrections.sql         # C2/C3/R2-R5/M4 canonical status history, notifications & rollback payment cols
 │   └── seeds/
 │       ├── 001_phase1_demo_seed.sql           # Roles, permissions & clearly labelled Demo org
 │       ├── 002_phase2_demo_cases.sql          # Demo cases & half-open ownership intervals
 │       ├── 003_phase3_demo_strategies.sql     # Clearly labelled Demo allocation strategies
 │       ├── 004_phase4_demo_releases_transfers.sql # Demo release reasons, pending releases & pool history
 │       ├── 005_phase5_demo_payments.sql       # Demo payments, historical attribution & exception cases
-│       └── 006_phase6_demo_rollback.sql       # Clearly labelled Demo post-settlement rollback case
+│       ├── 006_phase6_demo_rollback.sql       # Clearly labelled Demo post-settlement rollback case
+│       └── 007_phase7_demo_views.sql          # Clearly labelled Demo report bookmarks
 │
 ├── docs/
 │   ├── PROJECT_STRUCTURE.md
@@ -101,11 +111,25 @@
 │   ├── API_CONTRACT_PHASE4.md
 │   ├── API_CONTRACT_PHASE5.md
 │   ├── API_CONTRACT_PHASE6.md
-│   └── TRACEABILITY.md
+│   ├── API_CONTRACT_PHASE7.md
+│   ├── DEPLOYMENT_HOSTINGER.md           # Hostinger upload layout, cron, backup/restore & onboarding
+│   ├── USER_MANUAL.md                    # Management & Employee guides + Section 36.6 UAT script
+│   ├── CANONICAL_SCHEMA.md               # M4 unified canonical MySQL table/column reference
+│   ├── TEST_REPORT.md                    # Phase 8 Section 27 suite & security verification report
+│   └── TRACEABILITY.md                   # Complete Phase 1–8 feature traceability matrix
+│
+├── scripts/
+│   ├── deploy-hostinger.sh               # Builds dist/ and packages ./deploy_bundle/ for Hostinger
+│   ├── backup-db.sh                      # Compressed MySQL backup + SHA-256 verification file
+│   └── restore-db.sh                     # Checksum-verified MySQL restore + integrity check prompt
+│
+├── tests/
+│   └── run-all.mjs                       # Section 27 automated QA suite across all 6 categories
 │
 ├── server/
 │   ├── store.ts                          # Deterministic in-memory demo & data store with decimal math
-│   └── allocationEngine.ts               # Phase 3 Express mirror of all 12 distribution & bulk validation rules
+│   ├── allocationEngine.ts               # Phase 3 Express mirror of all 12 distribution & bulk validation rules
+│   └── analyticsEngine.ts                # Phase 7 Express mirror of dashboard hierarchy, intelligence & 22 reports
 ├── server.ts                             # Express contract-mirror API + Vite dev middleware
 ├── index.html
 ├── metadata.json
