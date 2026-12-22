@@ -11,6 +11,7 @@ import {
   VALID_ALLOCATION_METHODS,
   validateBulkRows,
 } from './server/allocationEngine';
+import { calculateMasterAllocation } from './server/masterAllocationEngine';
 import {
   buildEmployeeDashboard,
   buildIntelligenceFeed,
@@ -1576,6 +1577,19 @@ async function startServer() {
     }
 
     const hydrated = hydrateCaseRow(caseRec);
+    const confirmedCasePayments = store.paymentTransactions.filter(
+      (pt) => pt.organization_id === auth.organization.id &&
+        pt.case_id === caseRec.id &&
+        pt.decision_status === 'PAID'
+    );
+    const masterAllocation = calculateMasterAllocation({
+      emiAmount: caseRec.emi_amount,
+      principalOutstanding: caseRec.principal_outstanding,
+      approximateForeclosureAmount: caseRec.approximate_foreclosure_amount,
+      dac: sumDecimalStrings(confirmedCasePayments.filter((pt) => pt.payment_type === 'DAC').map((pt) => pt.amount)),
+      ecs: sumDecimalStrings(confirmedCasePayments.filter((pt) => pt.payment_type === 'ECS').map((pt) => pt.amount)),
+      special: sumDecimalStrings(confirmedCasePayments.filter((pt) => pt.payment_type === 'SPECIAL').map((pt) => pt.amount)),
+    });
     const ownership = store.ownershipHistory
       .filter((oh) => oh.case_id === caseRec.id)
       .sort((a, b) => b.assigned_at.localeCompare(a.assigned_at))
@@ -1679,6 +1693,7 @@ async function startServer() {
 
     return sendOk(res, {
       case: hydrated,
+      master_allocation: masterAllocation,
       ownership_history: ownership,
       attribute_history: attributes,
       case_status_history: statusHistory,
