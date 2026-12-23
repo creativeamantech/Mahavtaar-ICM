@@ -50,11 +50,13 @@ final class ImportsController
         header('Content-Disposition: attachment; filename="master_allocation_template.csv"');
         $out = fopen('php://output', 'wb');
         fputcsv($out, [
-            'agreement_id', 'customer_name', 'mobile_number', 'city', 'bucket',
+            'agreement_id', 'customer_name', 'mobile_number',
+            'ref1_name', 'ref1_mobile', 'ref2_name', 'ref2_mobile',
+            'city', 'state', 'bucket',
             'emi_amount', 'principal_outstanding', 'bcc_pending', 'penal_pending', 'approximate_foreclosure_amount',
         ]);
-        fputcsv($out, ['187329802', 'Ravi Kumar', '9826011001', 'Indore', 'B2', '12500.00', '348500.00', '6400.00', '7540.00', '362440.00']);
-        fputcsv($out, ['199001122', 'Ananya Verma', '9826099112', 'Bhopal', 'B1', '9200.00', '215000.00', '4500.00', '5000.00', '']);
+        fputcsv($out, ['187329802', 'Ravi Kumar', '9826011001', 'Suresh Kumar', '9826011002', 'Priya Kumar', '9826011003', 'Indore', 'Madhya Pradesh', 'B2', '12500.00', '348500.00', '6400.00', '7540.00', '362440.00']);
+        fputcsv($out, ['199001122', 'Ananya Verma', '9826099112', 'Rajesh Verma', '9826099113', '', '', 'Bhopal', 'Madhya Pradesh', 'B1', '9200.00', '215000.00', '4500.00', '5000.00', '']);
         fclose($out);
         exit;
     }
@@ -190,7 +192,13 @@ final class ImportsController
             $aid = $get('agreement_id');
             $name = $get('customer_name');
             $mobile = preg_replace('/\D+/', '', $get('mobile_number')) ?? '';
+            $ref1Name = $get('ref1_name');
+            $ref1Mobile = preg_replace('/\D+/', '', $get('ref1_mobile')) ?? '';
+            $ref2Name = $get('ref2_name');
+            $ref2Mobile = preg_replace('/\D+/', '', $get('ref2_mobile')) ?? '';
             $city = $get('city');
+            $stateRaw = $get('state');
+            $resolvedState = EmiAnalyticsService::inferStateFromCity($city, $stateRaw) ?? '';
             $bucketRaw = $get('bucket');
             $bucket = $bucketRaw !== '' ? EmiAnalyticsService::normalizeBucketCode($bucketRaw) : '';
             $emi = str_replace(',', '', $get('emi_amount'));
@@ -217,9 +225,11 @@ final class ImportsController
             $bccValid = ($bcc === '' || preg_match('/^\d+(\.\d{1,2})?$/', $bcc) === 1);
             $penalValid = ($penal === '' || preg_match('/^\d+(\.\d{1,2})?$/', $penal) === 1);
             $fcValid = ($fc === '' || preg_match('/^\d+(\.\d{1,2})?$/', $fc) === 1);
-            if ($name === '' || strlen($mobile) !== 10 || $city === '' || $bucket === '' || !preg_match('/^\d+(\.\d{1,2})?$/', $emi) || !preg_match('/^\d+(\.\d{1,2})?$/', $pos) || !$bccValid || !$penalValid || !$fcValid) {
+            $ref1MobValid = ($ref1Mobile === '' || strlen($ref1Mobile) === 10);
+            $ref2MobValid = ($ref2Mobile === '' || strlen($ref2Mobile) === 10);
+            if ($name === '' || strlen($mobile) !== 10 || !$ref1MobValid || !$ref2MobValid || $city === '' || $bucket === '' || !preg_match('/^\d+(\.\d{1,2})?$/', $emi) || !preg_match('/^\d+(\.\d{1,2})?$/', $pos) || !$bccValid || !$penalValid || !$fcValid) {
                 $errCount++;
-                $insErr->execute([':bid' => $batchId, ':rnum' => $row['row_number'], ':aid' => $aid, ':fld' => 'row', ':ecode' => 'INVALID_ROW_DATA', ':emsg' => 'Required fields missing or invalid mobile/decimal amount.', ':raw' => $row['raw_json']]);
+                $insErr->execute([':bid' => $batchId, ':rnum' => $row['row_number'], ':aid' => $aid, ':fld' => 'row', ':ecode' => 'INVALID_ROW_DATA', ':emsg' => 'Required fields missing or invalid mobile/REF mobile/decimal amount.', ':raw' => $row['raw_json']]);
                 $updRow->execute([':aid' => $aid, ':rhash' => null, ':act' => 'ERROR', ':diff' => null, ':id' => $row['id']]);
                 continue;
             }
@@ -231,7 +241,7 @@ final class ImportsController
             $fcNorm = $fc !== ''
                 ? AllocationEngine::paiseToDecimal(AllocationEngine::toPaise($fc))
                 : EmiAnalyticsService::computeApproxForeclosure($posNorm, $bccNorm, $penalNorm);
-            $rowHash = hash('sha256', implode('|', [$aid, $name, $mobile, $city, $bucket, $emiNorm, $posNorm, $bccNorm, $penalNorm, $fcNorm]));
+            $rowHash = hash('sha256', implode('|', [$aid, $name, $mobile, $ref1Name, $ref1Mobile, $ref2Name, $ref2Mobile, $city, $resolvedState, $bucket, $emiNorm, $posNorm, $bccNorm, $penalNorm, $fcNorm]));
 
             $lookupCase->execute([':org_id' => $ctx['organization_id'], ':cid' => $batch['client_id'], ':aid' => $aid]);
             $existing = $lookupCase->fetch();
@@ -244,7 +254,12 @@ final class ImportsController
                 $compare = [
                     'customer_name' => $name,
                     'mobile_number' => $mobile,
+                    'ref1_name' => $ref1Name,
+                    'ref1_mobile' => $ref1Mobile,
+                    'ref2_name' => $ref2Name,
+                    'ref2_mobile' => $ref2Mobile,
                     'city' => $city,
+                    'state' => $resolvedState,
                     'bucket' => $bucket,
                     'emi_amount' => $emiNorm,
                     'principal_outstanding' => $posNorm,
@@ -253,7 +268,11 @@ final class ImportsController
                     'approximate_foreclosure_amount' => $fcNorm,
                 ];
                 foreach ($compare as $field => $newVal) {
-                    $oldVal = (string)($existing[$field] ?? '0.00');
+                    $isOptionalText = str_starts_with($field, 'ref') || $field === 'state';
+                    $oldVal = (string)($existing[$field] ?? ($isOptionalText ? '' : '0.00'));
+                    if ($isOptionalText && $newVal === '') {
+                        continue; // Preserve existing REF/state if omitted
+                    }
                     if ($oldVal !== $newVal) {
                         $diffs[$field] = ['old' => $oldVal, 'new' => $newVal];
                     }
@@ -347,11 +366,14 @@ final class ImportsController
             $rows->execute([':bid' => $batchId]);
 
             $insCase = $pdo->prepare(
-                'INSERT INTO cases (organization_id, client_id, agreement_id, customer_name, mobile_number, city, bucket, emi_amount, principal_outstanding, bcc_pending, penal_pending, approximate_foreclosure_amount, case_status, settlement_status, import_batch_id)
-                 VALUES (:org_id, :cid, :aid, :name, :mob, :city, :bkt, :emi, :pos, :bcc, :penal, :fc, "UNASSIGNED", "UNSETTLED", :bid)'
+                'INSERT INTO cases (organization_id, client_id, agreement_id, customer_name, mobile_number, ref1_name, ref1_mobile, ref2_name, ref2_mobile, city, state, bucket, emi_amount, principal_outstanding, bcc_pending, penal_pending, approximate_foreclosure_amount, case_status, settlement_status, import_batch_id)
+                 VALUES (:org_id, :cid, :aid, :name, :mob, :r1n, :r1m, :r2n, :r2m, :city, :state, :bkt, :emi, :pos, :bcc, :penal, :fc, "UNASSIGNED", "UNSETTLED", :bid)'
             );
             $updCase = $pdo->prepare(
-                'UPDATE cases SET customer_name = :name, mobile_number = :mob, city = :city, bucket = :bkt, emi_amount = :emi, principal_outstanding = :pos, bcc_pending = :bcc, penal_pending = :penal, approximate_foreclosure_amount = :fc, import_batch_id = :bid, row_version = row_version + 1
+                'UPDATE cases SET customer_name = :name, mobile_number = :mob,
+                   ref1_name = COALESCE(:r1n, ref1_name), ref1_mobile = COALESCE(:r1m, ref1_mobile),
+                   ref2_name = COALESCE(:r2n, ref2_name), ref2_mobile = COALESCE(:r2m, ref2_mobile),
+                   city = :city, state = COALESCE(:state, state), bucket = :bkt, emi_amount = :emi, principal_outstanding = :pos, bcc_pending = :bcc, penal_pending = :penal, approximate_foreclosure_amount = :fc, import_batch_id = :bid, row_version = row_version + 1
                  WHERE organization_id = :org_id AND client_id = :cid AND agreement_id = :aid'
             );
             $insAttr = $pdo->prepare(
@@ -368,7 +390,14 @@ final class ImportsController
                 $aid = (string)$r['agreement_id'];
                 $name = $get('customer_name');
                 $mob = preg_replace('/\D+/', '', $get('mobile_number')) ?? '';
+                $r1n = $get('ref1_name') ?: null;
+                $r1mRaw = preg_replace('/\D+/', '', $get('ref1_mobile')) ?? '';
+                $r1m = $r1mRaw !== '' ? $r1mRaw : null;
+                $r2n = $get('ref2_name') ?: null;
+                $r2mRaw = preg_replace('/\D+/', '', $get('ref2_mobile')) ?? '';
+                $r2m = $r2mRaw !== '' ? $r2mRaw : null;
                 $city = $get('city');
+                $state = EmiAnalyticsService::inferStateFromCity($city, $get('state'));
                 $bkt = EmiAnalyticsService::normalizeBucketCode($get('bucket'));
                 $emi = AllocationEngine::paiseToDecimal(AllocationEngine::toPaise(str_replace(',', '', $get('emi_amount'))));
                 $pos = AllocationEngine::paiseToDecimal(AllocationEngine::toPaise(str_replace(',', '', $get('principal_outstanding'))));
@@ -388,7 +417,12 @@ final class ImportsController
                         ':aid' => $aid,
                         ':name' => $name,
                         ':mob' => $mob,
+                        ':r1n' => $r1n,
+                        ':r1m' => $r1m,
+                        ':r2n' => $r2n,
+                        ':r2m' => $r2m,
                         ':city' => $city,
+                        ':state' => $state,
                         ':bkt' => $bkt,
                         ':emi' => $emi,
                         ':pos' => $pos,
@@ -404,7 +438,9 @@ final class ImportsController
                     $caseId = (int)$cStmt->fetchColumn();
                     // Note: preserves current_owner_id and case_status!
                     $updCase->execute([
-                        ':name' => $name, ':mob' => $mob, ':city' => $city, ':bkt' => $bkt,
+                        ':name' => $name, ':mob' => $mob,
+                        ':r1n' => $r1n, ':r1m' => $r1m, ':r2n' => $r2n, ':r2m' => $r2m,
+                        ':city' => $city, ':state' => $state, ':bkt' => $bkt,
                         ':emi' => $emi, ':pos' => $pos, ':bcc' => $bcc, ':penal' => $penal, ':fc' => $fc, ':bid' => $batchId,
                         ':org_id' => $ctx['organization_id'], ':cid' => $batch['client_id'], ':aid' => $aid,
                     ]);

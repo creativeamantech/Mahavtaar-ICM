@@ -48,6 +48,18 @@ final class DashboardController
             $params[':city'] = $city;
         }
 
+        $state = trim((string)($query['state'] ?? ''));
+        if ($state !== '') {
+            $where[] = 'c.state = :state';
+            $params[':state'] = $state;
+        }
+
+        $caseStatus = strtoupper(trim((string)($query['case_status'] ?? '')));
+        if (in_array($caseStatus, ['UNASSIGNED', 'ACTIVE', 'RELEASE_REQUESTED', 'READY_TO_ASSIGN', 'ALREADY_PAID', 'RESTRICTED'], true)) {
+            $where[] = 'c.case_status = :case_status';
+            $params[':case_status'] = $caseStatus;
+        }
+
         // Section 16: Executive selection is available ONLY when Assigned is selected.
         $executiveId = (int)($query['executive_id'] ?? 0);
         if ($executiveId > 0 && (!$enforceStrictExecutiveRule || $assignmentState === 'ASSIGNED')) {
@@ -212,16 +224,32 @@ final class DashboardController
         $pendPayStmt->execute($params);
         $pendingPayReviewCount = (int)$pendPayStmt->fetchColumn();
 
-        // 3. Dynamic Cascading Filter Facets (Section 16 strict order: Assigned/Unassigned -> Bucket -> City -> Executive)
-        // Bucket options depend only on org + client + assignment_state
-        $bucketQuery = ['client_id' => $query['client_id'] ?? '', 'assignment_state' => $assignmentState];
+        // 3. Dynamic Cascading Filter Facets (Assigned/Unassigned -> Bucket -> State -> City -> Executive)
+        $bucketQuery = [
+            'client_id' => $query['client_id'] ?? '',
+            'assignment_state' => $assignmentState,
+            'case_status' => $query['case_status'] ?? '',
+        ];
         [$bWhere, $bParams] = self::buildCaseScope($ctx, $bucketQuery, true);
         $bStmt = $pdo->prepare("SELECT DISTINCT c.bucket FROM cases c WHERE {$bWhere} ORDER BY c.bucket ASC");
         $bStmt->execute($bParams);
         $buckets = array_column($bStmt->fetchAll(), 'bucket');
 
-        // City options depend on org + client + assignment_state + bucket
-        $cityQuery = array_merge($bucketQuery, ['bucket' => $query['bucket'] ?? '']);
+        $stateQuery = array_merge($bucketQuery, ['bucket' => $query['bucket'] ?? '']);
+        [$sWhere, $sParams] = self::buildCaseScope($ctx, $stateQuery, true);
+        $sStmt = $pdo->prepare("SELECT DISTINCT c.state, c.city FROM cases c WHERE {$sWhere}");
+        $sStmt->execute($sParams);
+        $statesSet = [];
+        foreach ($sStmt->fetchAll() as $sr) {
+            $stVal = EmiAnalyticsService::inferStateFromCity($sr['city'] ?? null, $sr['state'] ?? null);
+            if ($stVal !== null && $stVal !== '') {
+                $statesSet[$stVal] = true;
+            }
+        }
+        $states = array_keys($statesSet);
+        sort($states, SORT_STRING);
+
+        $cityQuery = array_merge($stateQuery, ['state' => $query['state'] ?? '']);
         [$cWhere, $cParams] = self::buildCaseScope($ctx, $cityQuery, true);
         $cStmt = $pdo->prepare("SELECT DISTINCT c.city FROM cases c WHERE {$cWhere} ORDER BY c.city ASC");
         $cStmt->execute($cParams);
@@ -345,6 +373,8 @@ final class DashboardController
         // Banking EMI Resolution, Main vs Team Paid/Rollback KPIs, 1-5 EMI Shortfalls & Multi-Target City Priority DRR
         $bankingBundle = EmiAnalyticsService::computeBundle($pdo, $orgId, $whereSql, $params, $payDateClauses, $payDateParams, $query);
 
+        $bucketMatrix = self::computeBucketMatrix($pdo, $whereSql, $params, $payDateClauses, $payDateParams, $isPaidCond, $isUncCond, $isUnpaidCond);
+
         Http::success([
             'kpis' => [
                 'total_cases' => (int)($kRow['total_cases'] ?? 0),
@@ -388,9 +418,12 @@ final class DashboardController
             'team_performance' => $bankingBundle['team_performance'],
             'bucket_performance' => $bankingBundle['bucket_performance'],
             'shortfall_cases' => $bankingBundle['shortfall_cases'],
+            'feedback_analytics' => $bankingBundle['feedback_analytics'],
+            'bucket_matrix' => $bucketMatrix,
             'facets' => [
                 'buckets' => $buckets,
                 'cities' => $cities,
+                'states' => $states,
                 'executives' => $executives,
                 'executive_selector_visible' => ($assignmentState === 'ASSIGNED'),
             ],
@@ -407,6 +440,214 @@ final class DashboardController
             'reconciliation' => $reconciliation,
             'generated_at_utc' => gmdate('c'),
         ]);
+    }
+
+    private static function computeBucketMatrix(
+        PDO $pdo,
+        string $whereSql,
+        array $params,
+        array $payDateClauses,
+        array $payDateParams,
+        string $isPaidCond,
+        string $isUncCond,
+        string $isUnpaidCond
+    ): array {
+        $isReleasedCond = "EXISTS (SELECT 1 FROM release_requests rr WHERE rr.case_id = c.id AND rr.organization_id = c.organization_id AND rr.status = 'APPROVED')";
+        $caseStmt = $pdo->prepare(
+            "SELECT
+               COALESCE(NULLIF(c.bucket, ''), 'UNSPECIFIED') AS bucket,
+               COALESCE(NULLIF(c.city, ''), 'Unknown') AS city,
+               MAX(c.state) AS raw_state,
+               COUNT(*) AS total_cases,
+               COALESCE(SUM(c.principal_outstanding), 0.00) AS total_pos,
+               SUM(CASE WHEN c.current_owner_id IS NOT NULL THEN 1 ELSE 0 END) AS assigned_cases,
+               COALESCE(SUM(CASE WHEN c.current_owner_id IS NOT NULL THEN c.principal_outstanding ELSE 0.00 END), 0.00) AS assigned_pos,
+               SUM(CASE WHEN c.current_owner_id IS NOT NULL AND {$isPaidCond} THEN 1 ELSE 0 END) AS assigned_paid_cases,
+               COALESCE(SUM(CASE WHEN c.current_owner_id IS NOT NULL AND {$isPaidCond} THEN c.principal_outstanding ELSE 0.00 END), 0.00) AS assigned_paid_pos,
+               SUM(CASE WHEN c.current_owner_id IS NOT NULL AND {$isUnpaidCond} THEN 1 ELSE 0 END) AS assigned_unpaid_cases,
+               COALESCE(SUM(CASE WHEN c.current_owner_id IS NOT NULL AND {$isUnpaidCond} THEN c.principal_outstanding ELSE 0.00 END), 0.00) AS assigned_unpaid_pos,
+               SUM(CASE WHEN c.current_owner_id IS NOT NULL AND {$isUncCond} THEN 1 ELSE 0 END) AS assigned_unclassified_cases,
+               SUM(CASE WHEN c.current_owner_id IS NULL THEN 1 ELSE 0 END) AS unassigned_cases,
+               COALESCE(SUM(CASE WHEN c.current_owner_id IS NULL THEN c.principal_outstanding ELSE 0.00 END), 0.00) AS unassigned_pos,
+               SUM(CASE WHEN c.current_owner_id IS NULL AND {$isPaidCond} THEN 1 ELSE 0 END) AS unassigned_paid_cases,
+               COALESCE(SUM(CASE WHEN c.current_owner_id IS NULL AND {$isPaidCond} THEN c.principal_outstanding ELSE 0.00 END), 0.00) AS unassigned_paid_pos,
+               SUM(CASE WHEN c.current_owner_id IS NULL AND {$isUnpaidCond} THEN 1 ELSE 0 END) AS unassigned_unpaid_cases,
+               COALESCE(SUM(CASE WHEN c.current_owner_id IS NULL AND {$isUnpaidCond} THEN c.principal_outstanding ELSE 0.00 END), 0.00) AS unassigned_unpaid_pos,
+               SUM(CASE WHEN c.current_owner_id IS NULL AND {$isUncCond} THEN 1 ELSE 0 END) AS unassigned_unclassified_cases,
+               SUM(CASE WHEN c.case_status = 'READY_TO_ASSIGN' THEN 1 ELSE 0 END) AS ready_to_assign_cases,
+               COALESCE(SUM(CASE WHEN c.case_status = 'READY_TO_ASSIGN' THEN c.principal_outstanding ELSE 0.00 END), 0.00) AS ready_to_assign_pos,
+               SUM(CASE WHEN {$isReleasedCond} THEN 1 ELSE 0 END) AS released_cases,
+               COALESCE(SUM(CASE WHEN {$isReleasedCond} THEN c.principal_outstanding ELSE 0.00 END), 0.00) AS released_pos
+             FROM cases c
+             WHERE {$whereSql}
+             GROUP BY COALESCE(NULLIF(c.bucket, ''), 'UNSPECIFIED'), COALESCE(NULLIF(c.city, ''), 'Unknown')"
+        );
+        $caseStmt->execute($params);
+        $caseRows = $caseStmt->fetchAll();
+
+        $payWhere = [$whereSql, "pt.decision_status = 'PAID'"];
+        $payParams = array_merge($params, $payDateParams);
+        foreach ($payDateClauses as $pc) {
+            $payWhere[] = $pc;
+        }
+        $payWhereSql = implode(' AND ', $payWhere);
+
+        $payStmt = $pdo->prepare(
+            "SELECT
+               COALESCE(NULLIF(c.bucket, ''), 'UNSPECIFIED') AS bucket,
+               COALESCE(NULLIF(c.city, ''), 'Unknown') AS city,
+               COALESCE(SUM(CASE WHEN pt.payment_type = 'DAC' THEN pt.amount ELSE 0.00 END), 0.00) AS dac_collection,
+               COALESCE(SUM(CASE WHEN pt.payment_type = 'ECS' THEN pt.amount ELSE 0.00 END), 0.00) AS ecs_collection,
+               COALESCE(SUM(CASE WHEN pt.payment_type = 'SPECIAL' THEN pt.amount ELSE 0.00 END), 0.00) AS special_collection
+             FROM payment_transactions pt
+             INNER JOIN cases c ON c.id = pt.case_id
+             WHERE {$payWhereSql}
+             GROUP BY COALESCE(NULLIF(c.bucket, ''), 'UNSPECIFIED'), COALESCE(NULLIF(c.city, ''), 'Unknown')"
+        );
+        $payStmt->execute($payParams);
+        $payByBucketCity = [];
+        foreach ($payStmt->fetchAll() as $pr) {
+            $payByBucketCity[$pr['bucket'] . "\0" . $pr['city']] = $pr;
+        }
+
+        $newAcc = static fn(): array => [
+            'total_cases' => 0,
+            'total_pos' => 0,
+            'assigned_cases' => 0,
+            'assigned_pos' => 0,
+            'assigned_paid_cases' => 0,
+            'assigned_paid_pos' => 0,
+            'assigned_unpaid_cases' => 0,
+            'assigned_unpaid_pos' => 0,
+            'assigned_unclassified_cases' => 0,
+            'unassigned_cases' => 0,
+            'unassigned_pos' => 0,
+            'unassigned_paid_cases' => 0,
+            'unassigned_paid_pos' => 0,
+            'unassigned_unpaid_cases' => 0,
+            'unassigned_unpaid_pos' => 0,
+            'unassigned_unclassified_cases' => 0,
+            'ready_to_assign_cases' => 0,
+            'ready_to_assign_pos' => 0,
+            'released_cases' => 0,
+            'released_pos' => 0,
+            'dac' => 0,
+            'ecs' => 0,
+            'spl' => 0,
+        ];
+
+        $formatAcc = static fn(array $acc): array => [
+            'total_cases' => $acc['total_cases'],
+            'total_pos' => AllocationEngine::paiseToDecimal($acc['total_pos']),
+            'assigned_cases' => $acc['assigned_cases'],
+            'assigned_pos' => AllocationEngine::paiseToDecimal($acc['assigned_pos']),
+            'assigned_paid_cases' => $acc['assigned_paid_cases'],
+            'assigned_paid_pos' => AllocationEngine::paiseToDecimal($acc['assigned_paid_pos']),
+            'assigned_unpaid_cases' => $acc['assigned_unpaid_cases'],
+            'assigned_unpaid_pos' => AllocationEngine::paiseToDecimal($acc['assigned_unpaid_pos']),
+            'assigned_unclassified_cases' => $acc['assigned_unclassified_cases'],
+            'unassigned_cases' => $acc['unassigned_cases'],
+            'unassigned_pos' => AllocationEngine::paiseToDecimal($acc['unassigned_pos']),
+            'unassigned_paid_cases' => $acc['unassigned_paid_cases'],
+            'unassigned_paid_pos' => AllocationEngine::paiseToDecimal($acc['unassigned_paid_pos']),
+            'unassigned_unpaid_cases' => $acc['unassigned_unpaid_cases'],
+            'unassigned_unpaid_pos' => AllocationEngine::paiseToDecimal($acc['unassigned_unpaid_pos']),
+            'unassigned_unclassified_cases' => $acc['unassigned_unclassified_cases'],
+            'ready_to_assign_cases' => $acc['ready_to_assign_cases'],
+            'ready_to_assign_pos' => AllocationEngine::paiseToDecimal($acc['ready_to_assign_pos']),
+            'released_cases' => $acc['released_cases'],
+            'released_pos' => AllocationEngine::paiseToDecimal($acc['released_pos']),
+            'dac_collection' => AllocationEngine::paiseToDecimal($acc['dac']),
+            'ecs_collection' => AllocationEngine::paiseToDecimal($acc['ecs']),
+            'special_collection' => AllocationEngine::paiseToDecimal($acc['spl']),
+        ];
+
+        $buckets = [];
+        foreach ($caseRows as $r) {
+            $bKey = (string)$r['bucket'];
+            $cKey = (string)$r['city'];
+            $pay = $payByBucketCity[$bKey . "\0" . $cKey] ?? null;
+
+            $rowAcc = [
+                'total_cases' => (int)$r['total_cases'],
+                'total_pos' => AllocationEngine::toPaise((string)$r['total_pos']),
+                'assigned_cases' => (int)$r['assigned_cases'],
+                'assigned_pos' => AllocationEngine::toPaise((string)$r['assigned_pos']),
+                'assigned_paid_cases' => (int)$r['assigned_paid_cases'],
+                'assigned_paid_pos' => AllocationEngine::toPaise((string)$r['assigned_paid_pos']),
+                'assigned_unpaid_cases' => (int)$r['assigned_unpaid_cases'],
+                'assigned_unpaid_pos' => AllocationEngine::toPaise((string)$r['assigned_unpaid_pos']),
+                'assigned_unclassified_cases' => (int)$r['assigned_unclassified_cases'],
+                'unassigned_cases' => (int)$r['unassigned_cases'],
+                'unassigned_pos' => AllocationEngine::toPaise((string)$r['unassigned_pos']),
+                'unassigned_paid_cases' => (int)$r['unassigned_paid_cases'],
+                'unassigned_paid_pos' => AllocationEngine::toPaise((string)$r['unassigned_paid_pos']),
+                'unassigned_unpaid_cases' => (int)$r['unassigned_unpaid_cases'],
+                'unassigned_unpaid_pos' => AllocationEngine::toPaise((string)$r['unassigned_unpaid_pos']),
+                'unassigned_unclassified_cases' => (int)$r['unassigned_unclassified_cases'],
+                'ready_to_assign_cases' => (int)$r['ready_to_assign_cases'],
+                'ready_to_assign_pos' => AllocationEngine::toPaise((string)$r['ready_to_assign_pos']),
+                'released_cases' => (int)$r['released_cases'],
+                'released_pos' => AllocationEngine::toPaise((string)$r['released_pos']),
+                'dac' => $pay ? AllocationEngine::toPaise((string)$pay['dac_collection']) : 0,
+                'ecs' => $pay ? AllocationEngine::toPaise((string)$pay['ecs_collection']) : 0,
+                'spl' => $pay ? AllocationEngine::toPaise((string)$pay['special_collection']) : 0,
+            ];
+
+            if (!isset($buckets[$bKey])) {
+                $buckets[$bKey] = [
+                    'bucket' => $bKey,
+                    'acc' => $newAcc(),
+                    'cities' => [],
+                ];
+            }
+
+            foreach ($rowAcc as $k => $v) {
+                $buckets[$bKey]['acc'][$k] += $v;
+            }
+
+            $buckets[$bKey]['cities'][] = array_merge([
+                'city' => $cKey,
+                'state' => EmiAnalyticsService::inferStateFromCity($cKey, $r['raw_state'] ?? null),
+                '_sort_pos' => $rowAcc['total_pos'],
+            ], $formatAcc($rowAcc));
+        }
+
+        $bucketOrder = ['B0', 'B1', 'B2', 'B3', 'B4', 'B5', 'B6+', 'RECOVERY', 'CROSS_SELL'];
+        $bucketRank = static function (string $b) use ($bucketOrder): int {
+            $norm = EmiAnalyticsService::normalizeBucketCode($b);
+            $idx = array_search($norm, $bucketOrder, true);
+            return $idx === false ? 99 : $idx;
+        };
+
+        $bucketList = array_values($buckets);
+        usort($bucketList, static function (array $a, array $b) use ($bucketRank): int {
+            $ra = $bucketRank($a['bucket']);
+            $rb = $bucketRank($b['bucket']);
+            if ($ra !== $rb) return $ra <=> $rb;
+            return strcmp($a['bucket'], $b['bucket']);
+        });
+
+        $out = [];
+        foreach ($bucketList as $bGrp) {
+            $cities = $bGrp['cities'];
+            usort($cities, static function (array $a, array $b): int {
+                if ($b['_sort_pos'] !== $a['_sort_pos']) {
+                    return $b['_sort_pos'] <=> $a['_sort_pos'];
+                }
+                return strcmp($a['city'], $b['city']);
+            });
+            foreach ($cities as &$cRow) {
+                unset($cRow['_sort_pos']);
+            }
+            unset($cRow);
+
+            $out[] = array_merge([
+                'bucket' => $bGrp['bucket'],
+                'cities' => $cities,
+            ], $formatAcc($bGrp['acc']));
+        }
+        return $out;
     }
 
     private static function sortHierarchyRows(array $rows, string $sortBy): array
@@ -842,6 +1083,58 @@ final class DashboardController
         $cityStmt->execute([':org_id' => $orgId, ':uid' => $userId]);
 
         $teamEmi = EmiAnalyticsService::computeEmployeeMetrics($pdo, $orgId, $userId, $ctx['authorized_client_ids']);
+        $scMap = EmiAnalyticsService::computeCallingScorecardsBatch($pdo, $orgId, [], $userId);
+        $scorecard = $scMap[$userId] ?? [
+            'calls_logged' => 0, 'calls_today_ist' => 0, 'contactable_calls' => 0,
+            'contactable_pct' => '0.00', 'rnr_nc_calls' => 0, 'ptps_logged' => 0,
+            'ptps_converted' => 0, 'ptp_conversion_pct' => '0.00',
+            'overdue_followups' => 0, 'due_today_followups' => 0, 'upcoming_followups' => 0,
+        ];
+
+        $ptStmt = $pdo->prepare(
+            'SELECT m.*, COALESCE(cl.name, "All Clients") AS client_name
+             FROM monthly_collection_targets m
+             LEFT JOIN clients cl ON cl.id = m.client_id
+             WHERE m.organization_id = :org_id AND m.executive_id = :uid AND m.is_active = 1
+             ORDER BY m.end_date ASC, m.id ASC'
+        );
+        $ptStmt->execute([':org_id' => $orgId, ':uid' => $userId]);
+        $personalTargetRows = $ptStmt->fetchAll();
+        $ownedTotPos = AllocationEngine::toPaise((string)($cRow['active_pos'] ?? '0.00')) + AllocationEngine::toPaise((string)($reasRow['pos'] ?? '0.00'));
+        $ownedTeamPaidPos = AllocationEngine::toPaise($teamEmi['team_paid_pos']);
+        $personalTargets = [];
+        foreach ($personalTargetRows as $ptRow) {
+            $evalList = EmiAnalyticsService::evaluateTargets([$ptRow], $ownedTotPos, $ownedTeamPaidPos, $ownedTeamPaidPos);
+            if (!empty($evalList[0])) {
+                $evalList[0]['executive_id'] = $userId;
+                $evalList[0]['client_name'] = $ptRow['client_name'];
+                $personalTargets[] = $evalList[0];
+            }
+        }
+
+        $istToday = (new \DateTimeImmutable('now', new \DateTimeZone('Asia/Kolkata')))->format('Y-m-d');
+        $fuStmt = $pdo->prepare(
+            "SELECT c.id AS case_id, c.agreement_id, c.customer_name, c.mobile_number, cl.name AS client_name,
+                    c.city, c.bucket, c.emi_amount, c.principal_outstanding,
+                    c.last_standard_feedback, c.last_feedback_type,
+                    (SELECT cf.next_follow_up_at FROM case_feedback cf WHERE cf.case_id = c.id ORDER BY cf.created_at DESC, cf.id DESC LIMIT 1) AS next_follow_up_at
+             FROM cases c
+             INNER JOIN clients cl ON cl.id = c.client_id
+             WHERE c.organization_id = :org_id AND c.current_owner_id = :uid AND c.case_status IN ('ACTIVE','RELEASE_REQUESTED')
+             HAVING next_follow_up_at IS NOT NULL
+             ORDER BY next_follow_up_at ASC
+             LIMIT 15"
+        );
+        $fuStmt->execute([':org_id' => $orgId, ':uid' => $userId]);
+        $fuItems = [];
+        foreach ($fuStmt->fetchAll() as $fr) {
+            $fDate = (new \DateTimeImmutable((string)$fr['next_follow_up_at'], new \DateTimeZone('UTC')))
+                ->setTimezone(new \DateTimeZone('Asia/Kolkata'))
+                ->format('Y-m-d');
+            $fr['case_id'] = (int)$fr['case_id'];
+            $fr['schedule_bucket'] = $fDate < $istToday ? 'OVERDUE' : ($fDate === $istToday ? 'TODAY' : 'UPCOMING');
+            $fuItems[] = $fr;
+        }
 
         $dacColl = (string)($pRow['dac_paid'] ?? '0.00');
         $ecsColl = (string)($pRow['ecs_paid'] ?? '0.00');
@@ -874,6 +1167,14 @@ final class DashboardController
             'team_rollback_pct' => $teamEmi['team_rollback_pct'],
             'full_emis_total' => $teamEmi['full_emis_total'],
             'shortfall_total' => $teamEmi['shortfall_total'],
+            'calling_scorecard' => $scorecard,
+            'personal_targets' => $personalTargets,
+            'ptp_followups' => [
+                'overdue_count' => $scorecard['overdue_followups'],
+                'due_today_count' => $scorecard['due_today_followups'],
+                'upcoming_count' => $scorecard['upcoming_followups'],
+                'items' => $fuItems,
+            ],
             'unpaid_payments_count' => (int)($pRow['unpaid_cnt'] ?? 0),
             'unpaid_payments_total' => (string)($pRow['unpaid_tot'] ?? '0.00'),
             'unpaid_records' => $unpaidRecords,
@@ -887,24 +1188,46 @@ final class DashboardController
     public static function notifications(PDO $pdo): never
     {
         $ctx = AuthMiddleware::requireAuth($pdo, false);
+        $orgId = (int)$ctx['organization_id'];
+        $uid = (int)$ctx['user_id'];
+
         $stmt = $pdo->prepare(
-            'SELECT * FROM notifications
+            'SELECT id, organization_id, user_id, category AS type, title, body AS message,
+                    NULL AS entity_type, NULL AS entity_id, link_route AS route,
+                    is_read, read_at, created_at
+             FROM notifications
              WHERE organization_id = :org_id AND user_id = :uid
-             ORDER BY created_at DESC LIMIT 40'
+             ORDER BY created_at DESC LIMIT 60'
         );
-        $stmt->execute([':org_id' => $ctx['organization_id'], ':uid' => $ctx['user_id']]);
+        $stmt->execute([':org_id' => $orgId, ':uid' => $uid]);
         $rows = $stmt->fetchAll();
         foreach ($rows as &$r) {
+            $r['id'] = (int)$r['id'];
+            $r['user_id'] = (int)$r['user_id'];
             $r['is_read'] = (bool)$r['is_read'];
         }
         unset($r);
-        Http::success($rows);
+
+        $unreadStmt = $pdo->prepare(
+            'SELECT COUNT(*) FROM notifications WHERE organization_id = :org_id AND user_id = :uid AND is_read = 0'
+        );
+        $unreadStmt->execute([':org_id' => $orgId, ':uid' => $uid]);
+        $unreadCount = (int)$unreadStmt->fetchColumn();
+
+        Http::success($rows, ['unread_count' => $unreadCount]);
     }
 
     public static function markNotificationRead(PDO $pdo, int $notifId): never
     {
         $ctx = AuthMiddleware::requireAuth($pdo, true);
-        $stmt = $pdo->prepare('SELECT * FROM notifications WHERE id = :id AND organization_id = :org_id AND user_id = :uid LIMIT 1');
+        $stmt = $pdo->prepare(
+            'SELECT id, organization_id, user_id, category AS type, title, body AS message,
+                    NULL AS entity_type, NULL AS entity_id, link_route AS route,
+                    is_read, read_at, created_at
+             FROM notifications
+             WHERE id = :id AND organization_id = :org_id AND user_id = :uid
+             LIMIT 1'
+        );
         $stmt->execute([':id' => $notifId, ':org_id' => $ctx['organization_id'], ':uid' => $ctx['user_id']]);
         $row = $stmt->fetch();
         if (!$row) {
@@ -912,8 +1235,25 @@ final class DashboardController
         }
         $pdo->prepare('UPDATE notifications SET is_read = 1, read_at = UTC_TIMESTAMP(6) WHERE id = :id')
             ->execute([':id' => $notifId]);
+        $row['id'] = (int)$row['id'];
+        $row['user_id'] = (int)$row['user_id'];
         $row['is_read'] = true;
         $row['read_at'] = gmdate('Y-m-d H:i:s.000000');
         Http::success($row);
+    }
+
+    public static function markAllNotificationsRead(PDO $pdo): never
+    {
+        $ctx = AuthMiddleware::requireAuth($pdo, true);
+        $upd = $pdo->prepare(
+            'UPDATE notifications
+             SET is_read = 1, read_at = UTC_TIMESTAMP(6)
+             WHERE organization_id = :org_id AND user_id = :uid AND is_read = 0'
+        );
+        $upd->execute([':org_id' => $ctx['organization_id'], ':uid' => $ctx['user_id']]);
+        Http::success([
+            'marked_count' => $upd->rowCount(),
+            'unread_count' => 0,
+        ]);
     }
 }

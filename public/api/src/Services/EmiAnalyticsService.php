@@ -21,6 +21,88 @@ final class EmiAnalyticsService
         ['bucket_code' => 'CROSS_SELL', 'display_label' => 'Cross Sell', 'required_emis' => 1],
     ];
 
+    public const POS_BANDS = [
+        ['band_key' => 'POS_LT_25K', 'label' => 'Small (< ₹25K)', 'min_p' => 0, 'max_p' => 2499999, 'min_amount' => '0', 'max_amount' => '24999.99', 'drill_params' => 'pos_min=0&pos_max=24999.99'],
+        ['band_key' => 'POS_25K_1L', 'label' => 'Lower-Mid (₹25K–₹1L)', 'min_p' => 2500000, 'max_p' => 10000000, 'min_amount' => '25000', 'max_amount' => '100000', 'drill_params' => 'pos_min=25000&pos_max=100000'],
+        ['band_key' => 'POS_1L_3L', 'label' => 'Upper-Mid (₹1L–₹3L)', 'min_p' => 10000001, 'max_p' => 30000000, 'min_amount' => '100000.01', 'max_amount' => '300000', 'drill_params' => 'pos_min=100000.01&pos_max=300000'],
+        ['band_key' => 'POS_3L_10L', 'label' => 'High (₹3L–₹10L)', 'min_p' => 30000001, 'max_p' => 100000000, 'min_amount' => '300000.01', 'max_amount' => '1000000', 'drill_params' => 'pos_min=300000.01&pos_max=1000000'],
+        ['band_key' => 'POS_GT_10L', 'label' => 'Large (> ₹10L)', 'min_p' => 100000001, 'max_p' => null, 'min_amount' => '1000000.01', 'max_amount' => null, 'drill_params' => 'pos_min=1000000.01'],
+    ];
+
+    public const EMI_BANDS = [
+        ['band_key' => 'EMI_LE_2K', 'label' => 'Micro (≤ ₹2K)', 'min_p' => 0, 'max_p' => 200000, 'min_amount' => '0', 'max_amount' => '2000', 'drill_params' => 'emi_max=2000'],
+        ['band_key' => 'EMI_2K_5K', 'label' => 'Small (₹2K–₹5K)', 'min_p' => 200001, 'max_p' => 500000, 'min_amount' => '2000.01', 'max_amount' => '5000', 'drill_params' => 'emi_min=2000.01&emi_max=5000'],
+        ['band_key' => 'EMI_5K_15K', 'label' => 'Medium (₹5K–₹15K)', 'min_p' => 500001, 'max_p' => 1500000, 'min_amount' => '5000.01', 'max_amount' => '15000', 'drill_params' => 'emi_min=5000.01&emi_max=15000'],
+        ['band_key' => 'EMI_15K_35K', 'label' => 'High (₹15K–₹35K)', 'min_p' => 1500001, 'max_p' => 3500000, 'min_amount' => '15000.01', 'max_amount' => '35000', 'drill_params' => 'emi_min=15000.01&emi_max=35000'],
+        ['band_key' => 'EMI_GT_35K', 'label' => 'Prime (> ₹35K)', 'min_p' => 3500001, 'max_p' => null, 'min_amount' => '35000.01', 'max_amount' => null, 'drill_params' => 'emi_min=35000.01'],
+    ];
+
+    public static function getPosBand(int $posPaise): array
+    {
+        foreach (self::POS_BANDS as $b) {
+            if ($posPaise >= $b['min_p'] && ($b['max_p'] === null || $posPaise <= $b['max_p'])) {
+                return $b;
+            }
+        }
+        return self::POS_BANDS[0];
+    }
+
+    public static function getEmiBand(int $emiPaise): array
+    {
+        foreach (self::EMI_BANDS as $b) {
+            if ($emiPaise >= $b['min_p'] && ($b['max_p'] === null || $emiPaise <= $b['max_p'])) {
+                return $b;
+            }
+        }
+        return self::EMI_BANDS[0];
+    }
+
+    private static function initBands(array $defs): array
+    {
+        $out = [];
+        foreach ($defs as $b) {
+            $out[$b['band_key']] = [
+                'band_key' => $b['band_key'],
+                'label' => $b['label'],
+                'min_amount' => $b['min_amount'],
+                'max_amount' => $b['max_amount'],
+                'drill_params' => $b['drill_params'],
+                'case_count' => 0,
+                'total_pos' => 0,
+                'total_emi' => 0,
+                'assigned_cases' => 0,
+                'unassigned_cases' => 0,
+                'paid_cases' => 0,
+                'unpaid_cases' => 0,
+                'total_paid' => 0,
+            ];
+        }
+        return $out;
+    }
+
+    private static function formatBands(array $bands): array
+    {
+        $out = [];
+        foreach ($bands as $b) {
+            $out[] = [
+                'band_key' => $b['band_key'],
+                'label' => $b['label'],
+                'min_amount' => $b['min_amount'],
+                'max_amount' => $b['max_amount'],
+                'case_count' => $b['case_count'],
+                'total_pos' => AllocationEngine::paiseToDecimal($b['total_pos']),
+                'total_emi' => AllocationEngine::paiseToDecimal($b['total_emi']),
+                'assigned_cases' => $b['assigned_cases'],
+                'unassigned_cases' => $b['unassigned_cases'],
+                'paid_cases' => $b['paid_cases'],
+                'unpaid_cases' => $b['unpaid_cases'],
+                'total_paid' => AllocationEngine::paiseToDecimal($b['total_paid']),
+                'drill_params' => $b['drill_params'],
+            ];
+        }
+        return $out;
+    }
+
     public static function normalizeBucketCode(string $raw): string
     {
         $u = strtoupper(trim($raw));
@@ -385,7 +467,7 @@ final class EmiAnalyticsService
     ): array {
         $rulesIndex = self::loadRulesIndex($pdo, $orgId);
 
-        // Fetch scoped targets
+        // Fetch scoped targets (portfolio-level vs executive-level)
         $tWhere = ['m.organization_id = :org_id', 'm.is_active = 1'];
         $tParams = [':org_id' => $orgId];
         $monthFilter = trim((string)($query['target_month'] ?? ''));
@@ -412,21 +494,37 @@ final class EmiAnalyticsService
         );
         $tStmt->execute($tParams);
         $activeTargets = [];
+        $execTargetsByUid = [];
         foreach ($tStmt->fetchAll() as $tr) {
             $tr['id'] = (int)$tr['id'];
             $tr['organization_id'] = (int)$tr['organization_id'];
             $tr['client_id'] = $tr['client_id'] !== null ? (int)$tr['client_id'] : null;
+            $tr['executive_id'] = isset($tr['executive_id']) && $tr['executive_id'] !== null ? (int)$tr['executive_id'] : null;
             $tr['is_active'] = (bool)$tr['is_active'];
             $tr['remaining_days'] = self::calcRemainingDaysIst((string)$tr['end_date']);
-            $activeTargets[] = $tr;
+            if ($tr['executive_id'] !== null) {
+                $execTargetsByUid[$tr['executive_id']][] = $tr;
+            } else {
+                $activeTargets[] = $tr;
+            }
         }
 
         // Fetch scoped unique cases
         $cStmt = $pdo->prepare(
             "SELECT c.id, c.client_id, c.agreement_id, c.customer_name, c.city, c.bucket,
                     c.emi_amount, c.principal_outstanding, c.bcc_pending, c.penal_pending,
-                    c.approximate_foreclosure_amount, c.current_owner_id, c.settlement_status,
-                    u.full_name AS owner_name, u.employee_code AS owner_code, u.city AS owner_city
+                    c.approximate_foreclosure_amount, c.current_owner_id, c.case_status, c.settlement_status,
+                    c.last_feedback_at, c.last_availability, c.last_standard_feedback,
+                    c.last_non_contactable_reason, c.last_feedback_type,
+                    c.last_ref1_availability, c.last_ref1_standard_feedback,
+                    c.last_ref2_availability, c.last_ref2_standard_feedback,
+                    u.full_name AS owner_name, u.employee_code AS owner_code, u.city AS owner_city,
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM payment_transactions pt_x
+                        WHERE pt_x.case_id = c.id
+                          AND (pt_x.decision_status = 'PENDING_REVIEW'
+                               OR pt_x.attribution_status IN ('EXCEPTION_NO_OWNER','EXCEPTION_AMBIGUOUS','EXCEPTION_NO_TIMESTAMP'))
+                    ) THEN 1 ELSE 0 END AS has_open_exception
              FROM cases c
              LEFT JOIN users u ON u.id = c.current_owner_id
              WHERE {$whereSql}"
@@ -484,6 +582,65 @@ final class EmiAnalyticsService
         $bucketMap = [];
         $shortfallRows = [];
 
+        $makeExecRow = static function (int $eid, string $name, string $code, ?string $city, int $maxCases = 0, string $maxPos = '0.00'): array {
+            return [
+                'executive_id' => $eid,
+                'executive_name' => $name,
+                'employee_code' => $code,
+                'city' => $city,
+                'max_active_cases' => $maxCases,
+                'max_active_pos' => $maxPos,
+                'case_count' => 0, 'paid_cases' => 0, 'unpaid_cases' => 0, 'unclassified_cases' => 0,
+                'total_pos' => 0, 'dac' => 0, 'ecs' => 0, 'spl' => 0,
+                'total_paid' => 0, 'rem_pos' => 0, 'rem_fc' => 0, 'total_emis_h' => 0,
+                'full_emis_count' => 0, 'team_paid_cases' => 0, 'team_paid_pos' => 0,
+                'team_rb_cases' => 0, 'team_rb_pos' => 0,
+                's1' => 0, 's2' => 0, 's3' => 0, 's4' => 0, 's5' => 0,
+            ];
+        };
+
+        // Pre-seed ALL active EMPLOYEE staff authorized in scope (including 0-case staff)
+        $uWhere = ["u.organization_id = :u_org_id", "r.code = 'EMPLOYEE'", "u.status = 'ACTIVE'"];
+        $uParams = [':u_org_id' => $orgId];
+        if ($clientFilter > 0) {
+            $uWhere[] = "EXISTS (SELECT 1 FROM user_client_access uca WHERE uca.user_id = u.id AND uca.client_id = :u_cid)";
+            $uParams[':u_cid'] = $clientFilter;
+        }
+        $execFilter = (int)($query['executive_id'] ?? 0);
+        if ($execFilter > 0) {
+            $uWhere[] = "u.id = :u_eid";
+            $uParams[':u_eid'] = $execFilter;
+        }
+        $cityFilter = trim((string)($query['city'] ?? ''));
+        if ($cityFilter !== '') {
+            $uWhere[] = "(u.city IS NULL OR u.city = '' OR u.city = :u_city)";
+            $uParams[':u_city'] = $cityFilter;
+        }
+        $uStmt = $pdo->prepare(
+            "SELECT u.id, u.full_name, u.employee_code, u.city,
+                    COALESCE(ecs.max_active_cases, 0) AS max_active_cases,
+                    COALESCE(ecs.max_active_pos, '0.00') AS max_active_pos
+             FROM users u
+             INNER JOIN roles r ON r.id = u.role_id
+             LEFT JOIN executive_capacity_settings ecs ON ecs.user_id = u.id AND ecs.organization_id = u.organization_id
+             WHERE " . implode(' AND ', $uWhere) . "
+             ORDER BY u.full_name ASC"
+        );
+        $uStmt->execute($uParams);
+        $execMetaMap = [];
+        foreach ($uStmt->fetchAll() as $ur) {
+            $eid = (int)$ur['id'];
+            $execMetaMap[$eid] = $ur;
+            $execMap[$eid] = $makeExecRow(
+                $eid,
+                (string)$ur['full_name'],
+                (string)$ur['employee_code'],
+                $ur['city'] !== null ? (string)$ur['city'] : null,
+                (int)$ur['max_active_cases'],
+                (string)$ur['max_active_pos']
+            );
+        }
+
         foreach ($cases as $c) {
             $cid = (int)$c['id'];
             $eval = self::evaluateCase($c, $txsByCase[$cid] ?? [], $rulesIndex);
@@ -532,17 +689,32 @@ final class EmiAnalyticsService
             $totShort += $sTot;
             if ($sTot > 0) $shortCasesCnt++;
 
+            $isAssigned = $c['current_owner_id'] !== null;
+            $isPaid = ((string)($c['case_status'] ?? '') === 'ALREADY_PAID' || (string)($c['settlement_status'] ?? '') === 'CONFIRMED_SETTLED');
+            $isUnc = !$isPaid && ((string)($c['case_status'] ?? '') === 'RESTRICTED' || !empty($c['has_open_exception']));
+            $isUnpaid = !$isPaid && !$isUnc;
+
             $cityKey = (string)($c['city'] ?: 'Unknown');
             if (!isset($cityMap[$cityKey])) {
                 $cityMap[$cityKey] = [
-                    'city' => $cityKey, 'case_count' => 0, 'total_pos' => 0, 'total_fc' => 0,
+                    'city' => $cityKey, 'case_count' => 0,
+                    'assigned_cases' => 0, 'unassigned_cases' => 0,
+                    'paid_cases' => 0, 'unpaid_cases' => 0, 'unclassified_cases' => 0,
+                    'total_pos' => 0, 'total_fc' => 0,
                     'dac' => 0, 'ecs' => 0, 'spl' => 0, 'total_paid' => 0, 'rem_pos' => 0, 'rem_fc' => 0, 'total_emis_h' => 0,
                     'main_paid_cases' => 0, 'main_paid_pos' => 0, 'team_paid_cases' => 0, 'team_paid_pos' => 0,
                     'main_rb_cases' => 0, 'main_rb_pos' => 0, 'team_rb_cases' => 0, 'team_rb_pos' => 0,
                     's1' => 0, 's2' => 0, 's3' => 0, 's4' => 0, 's5' => 0,
+                    'pos_bands' => self::initBands(self::POS_BANDS),
+                    'emi_bands' => self::initBands(self::EMI_BANDS),
                 ];
             }
             $cityMap[$cityKey]['case_count']++;
+            if ($isAssigned) $cityMap[$cityKey]['assigned_cases']++; else $cityMap[$cityKey]['unassigned_cases']++;
+            if ($isPaid) $cityMap[$cityKey]['paid_cases']++;
+            elseif ($isUnc) $cityMap[$cityKey]['unclassified_cases']++;
+            else $cityMap[$cityKey]['unpaid_cases']++;
+
             $cityMap[$cityKey]['total_pos'] += $posP;
             $cityMap[$cityKey]['total_fc'] += $fcP;
             $cityMap[$cityKey]['dac'] += $dacP;
@@ -561,6 +733,22 @@ final class EmiAnalyticsService
             $cityMap[$cityKey]['s3'] += $s3;
             $cityMap[$cityKey]['s4'] += $s4;
             $cityMap[$cityKey]['s5'] += $s5;
+
+            $pbKey = self::getPosBand($posP)['band_key'];
+            $cityMap[$cityKey]['pos_bands'][$pbKey]['case_count']++;
+            $cityMap[$cityKey]['pos_bands'][$pbKey]['total_pos'] += $posP;
+            $cityMap[$cityKey]['pos_bands'][$pbKey]['total_emi'] += $emiP;
+            if ($isAssigned) $cityMap[$cityKey]['pos_bands'][$pbKey]['assigned_cases']++; else $cityMap[$cityKey]['pos_bands'][$pbKey]['unassigned_cases']++;
+            if ($isPaid) $cityMap[$cityKey]['pos_bands'][$pbKey]['paid_cases']++; elseif ($isUnpaid) $cityMap[$cityKey]['pos_bands'][$pbKey]['unpaid_cases']++;
+            $cityMap[$cityKey]['pos_bands'][$pbKey]['total_paid'] += $totalPaidP;
+
+            $ebKey = self::getEmiBand($emiP)['band_key'];
+            $cityMap[$cityKey]['emi_bands'][$ebKey]['case_count']++;
+            $cityMap[$cityKey]['emi_bands'][$ebKey]['total_pos'] += $posP;
+            $cityMap[$cityKey]['emi_bands'][$ebKey]['total_emi'] += $emiP;
+            if ($isAssigned) $cityMap[$cityKey]['emi_bands'][$ebKey]['assigned_cases']++; else $cityMap[$cityKey]['emi_bands'][$ebKey]['unassigned_cases']++;
+            if ($isPaid) $cityMap[$cityKey]['emi_bands'][$ebKey]['paid_cases']++; elseif ($isUnpaid) $cityMap[$cityKey]['emi_bands'][$ebKey]['unpaid_cases']++;
+            $cityMap[$cityKey]['emi_bands'][$ebKey]['total_paid'] += $totalPaidP;
 
             $normBkt = self::normalizeBucketCode((string)$c['bucket']);
             if (!isset($bucketMap[$normBkt])) {
@@ -581,19 +769,20 @@ final class EmiAnalyticsService
             if ($c['current_owner_id'] !== null) {
                 $oid = (int)$c['current_owner_id'];
                 if (!isset($execMap[$oid])) {
-                    $execMap[$oid] = [
-                        'executive_id' => $oid,
-                        'executive_name' => (string)($c['owner_name'] ?: "User #{$oid}"),
-                        'employee_code' => (string)($c['owner_code'] ?: ''),
-                        'city' => $c['owner_city'] ?? null,
-                        'case_count' => 0, 'total_pos' => 0, 'dac' => 0, 'ecs' => 0, 'spl' => 0,
-                        'total_paid' => 0, 'rem_pos' => 0, 'rem_fc' => 0, 'total_emis_h' => 0,
-                        'full_emis_count' => 0, 'team_paid_cases' => 0, 'team_paid_pos' => 0,
-                        'team_rb_cases' => 0, 'team_rb_pos' => 0,
-                        's1' => 0, 's2' => 0, 's3' => 0, 's4' => 0, 's5' => 0,
-                    ];
+                    $metaU = $execMetaMap[$oid] ?? null;
+                    $execMap[$oid] = $makeExecRow(
+                        $oid,
+                        (string)($c['owner_name'] ?: ($metaU['full_name'] ?? "User #{$oid}")),
+                        (string)($c['owner_code'] ?: ($metaU['employee_code'] ?? '')),
+                        $c['owner_city'] ?? ($metaU['city'] ?? null),
+                        (int)($metaU['max_active_cases'] ?? 0),
+                        (string)($metaU['max_active_pos'] ?? '0.00')
+                    );
                 }
                 $execMap[$oid]['case_count']++;
+                if ($isPaid) $execMap[$oid]['paid_cases']++;
+                elseif ($isUnc) $execMap[$oid]['unclassified_cases']++;
+                else $execMap[$oid]['unpaid_cases']++;
                 $execMap[$oid]['total_pos'] += $posP;
                 $execMap[$oid]['dac'] += $dacP;
                 $execMap[$oid]['ecs'] += $ecsP;
@@ -660,10 +849,20 @@ final class EmiAnalyticsService
 
         $cityPerf = [];
         foreach ($cityList as $idx => $ca) {
+            $denCnt = max(1, (int)$ca['case_count']);
             $cityPerf[] = [
                 'priority_rank' => $idx + 1,
                 'city' => $ca['city'],
                 'case_count' => $ca['case_count'],
+                'assigned_cases' => $ca['assigned_cases'],
+                'assigned_pct' => self::pctOfPaise($ca['assigned_cases'], $denCnt),
+                'unassigned_cases' => $ca['unassigned_cases'],
+                'unassigned_pct' => self::pctOfPaise($ca['unassigned_cases'], $denCnt),
+                'paid_cases' => $ca['paid_cases'],
+                'paid_pct' => self::pctOfPaise($ca['paid_cases'], $denCnt),
+                'unpaid_cases' => $ca['unpaid_cases'],
+                'unpaid_pct' => self::pctOfPaise($ca['unpaid_cases'], $denCnt),
+                'unclassified_cases' => $ca['unclassified_cases'],
                 'total_pos' => AllocationEngine::paiseToDecimal($ca['total_pos']),
                 'total_approx_foreclosure' => AllocationEngine::paiseToDecimal($ca['total_fc']),
                 'dac_collection' => AllocationEngine::paiseToDecimal($ca['dac']),
@@ -691,38 +890,80 @@ final class EmiAnalyticsService
                 'emi_4_short_total' => AllocationEngine::paiseToDecimal($ca['s4']),
                 'emi_5_short_total' => AllocationEngine::paiseToDecimal($ca['s5']),
                 'target_evaluations' => self::evaluateTargets($activeTargets, $ca['total_pos'], $ca['main_paid_pos'], $ca['team_paid_pos']),
+                'pos_ranges' => self::formatBands($ca['pos_bands']),
+                'emi_ranges' => self::formatBands($ca['emi_bands']),
             ];
         }
 
+        $scorecardByExec = self::computeCallingScorecardsBatch($pdo, $orgId, array_column($cases, 'id'));
+
         $execList = array_values($execMap);
-        usort($execList, static fn(array $a, array $b): int => $b['team_paid_pos'] <=> $a['team_paid_pos'] ?: $b['case_count'] <=> $a['case_count']);
-        $teamPerf = array_map(static fn(array $ea): array => [
-            'executive_id' => $ea['executive_id'],
-            'executive_name' => $ea['executive_name'],
-            'employee_code' => $ea['employee_code'],
-            'city' => $ea['city'],
-            'case_count' => $ea['case_count'],
-            'total_pos' => AllocationEngine::paiseToDecimal($ea['total_pos']),
-            'dac_collection' => AllocationEngine::paiseToDecimal($ea['dac']),
-            'ecs_collection' => AllocationEngine::paiseToDecimal($ea['ecs']),
-            'special_collection' => AllocationEngine::paiseToDecimal($ea['spl']),
-            'total_paid_collection' => AllocationEngine::paiseToDecimal($ea['total_paid']),
-            'total_remaining_pos' => AllocationEngine::paiseToDecimal($ea['rem_pos']),
-            'total_remaining_foreclosure' => AllocationEngine::paiseToDecimal($ea['rem_fc']),
-            'total_emis_sum' => AllocationEngine::paiseToDecimal($ea['total_emis_h']),
-            'full_emis_count' => $ea['full_emis_count'],
-            'team_paid_cases' => $ea['team_paid_cases'],
-            'team_paid_pos' => AllocationEngine::paiseToDecimal($ea['team_paid_pos']),
-            'team_paid_pct' => self::pctOfPaise($ea['team_paid_pos'], $ea['total_pos']),
-            'team_rollback_cases' => $ea['team_rb_cases'],
-            'team_rollback_pos' => AllocationEngine::paiseToDecimal($ea['team_rb_pos']),
-            'team_rollback_pct' => self::pctOfPaise($ea['team_rb_pos'], $ea['total_pos']),
-            'emi_1_short_total' => AllocationEngine::paiseToDecimal($ea['s1']),
-            'emi_2_short_total' => AllocationEngine::paiseToDecimal($ea['s2']),
-            'emi_3_short_total' => AllocationEngine::paiseToDecimal($ea['s3']),
-            'emi_4_short_total' => AllocationEngine::paiseToDecimal($ea['s4']),
-            'emi_5_short_total' => AllocationEngine::paiseToDecimal($ea['s5']),
-        ], $execList);
+        usort($execList, static function (array $a, array $b): int {
+            $aHas = $a['case_count'] > 0 ? 1 : 0;
+            $bHas = $b['case_count'] > 0 ? 1 : 0;
+            if ($bHas !== $aHas) return $bHas <=> $aHas;
+            if ($b['team_paid_pos'] !== $a['team_paid_pos']) return $b['team_paid_pos'] <=> $a['team_paid_pos'];
+            if ($b['case_count'] !== $a['case_count']) return $b['case_count'] <=> $a['case_count'];
+            return strcmp((string)$a['executive_name'], (string)$b['executive_name']);
+        });
+        $teamPerf = array_map(static function (array $ea) use ($scorecardByExec, $execTargetsByUid): array {
+            $eid = (int)$ea['executive_id'];
+            $sc = $scorecardByExec[$eid] ?? [
+                'calls_logged' => 0,
+                'calls_today_ist' => 0,
+                'contactable_calls' => 0,
+                'contactable_pct' => '0.00',
+                'rnr_nc_calls' => 0,
+                'ptps_logged' => 0,
+                'ptps_converted' => 0,
+                'ptp_conversion_pct' => '0.00',
+                'overdue_followups' => 0,
+            ];
+            $pTargets = $execTargetsByUid[$eid] ?? [];
+            return [
+                'executive_id' => $eid,
+                'executive_name' => $ea['executive_name'],
+                'employee_code' => $ea['employee_code'],
+                'city' => $ea['city'],
+                'is_assigned' => $ea['case_count'] > 0,
+                'max_active_cases' => $ea['max_active_cases'],
+                'max_active_pos' => $ea['max_active_pos'],
+                'case_count' => $ea['case_count'],
+                'paid_cases' => $ea['paid_cases'],
+                'unpaid_cases' => $ea['unpaid_cases'],
+                'unclassified_cases' => $ea['unclassified_cases'],
+                'total_pos' => AllocationEngine::paiseToDecimal($ea['total_pos']),
+                'dac_collection' => AllocationEngine::paiseToDecimal($ea['dac']),
+                'ecs_collection' => AllocationEngine::paiseToDecimal($ea['ecs']),
+                'special_collection' => AllocationEngine::paiseToDecimal($ea['spl']),
+                'total_paid_collection' => AllocationEngine::paiseToDecimal($ea['total_paid']),
+                'total_remaining_pos' => AllocationEngine::paiseToDecimal($ea['rem_pos']),
+                'total_remaining_foreclosure' => AllocationEngine::paiseToDecimal($ea['rem_fc']),
+                'total_emis_sum' => AllocationEngine::paiseToDecimal($ea['total_emis_h']),
+                'full_emis_count' => $ea['full_emis_count'],
+                'team_paid_cases' => $ea['team_paid_cases'],
+                'team_paid_pos' => AllocationEngine::paiseToDecimal($ea['team_paid_pos']),
+                'team_paid_pct' => self::pctOfPaise($ea['team_paid_pos'], $ea['total_pos']),
+                'team_rollback_cases' => $ea['team_rb_cases'],
+                'team_rollback_pos' => AllocationEngine::paiseToDecimal($ea['team_rb_pos']),
+                'team_rollback_pct' => self::pctOfPaise($ea['team_rb_pos'], $ea['total_pos']),
+                'emi_1_short_total' => AllocationEngine::paiseToDecimal($ea['s1']),
+                'emi_2_short_total' => AllocationEngine::paiseToDecimal($ea['s2']),
+                'emi_3_short_total' => AllocationEngine::paiseToDecimal($ea['s3']),
+                'emi_4_short_total' => AllocationEngine::paiseToDecimal($ea['s4']),
+                'emi_5_short_total' => AllocationEngine::paiseToDecimal($ea['s5']),
+                'calls_logged' => $sc['calls_logged'],
+                'calls_today_ist' => $sc['calls_today_ist'],
+                'contactable_calls' => $sc['contactable_calls'],
+                'contactable_pct' => $sc['contactable_pct'],
+                'rnr_nc_calls' => $sc['rnr_nc_calls'],
+                'ptps_logged' => $sc['ptps_logged'],
+                'ptps_converted' => $sc['ptps_converted'],
+                'ptp_conversion_pct' => $sc['ptp_conversion_pct'],
+                'overdue_followups' => $sc['overdue_followups'],
+                'personal_target_evaluations' => self::evaluateTargets($pTargets, $ea['total_pos'], $ea['team_paid_pos'], $ea['team_paid_pos']),
+            ];
+        }, $execList);
 
         $order = array_flip(array_column(self::IDFC_DEFAULT_BUCKETS, 'bucket_code'));
         $bktList = array_values($bucketMap);
@@ -790,7 +1031,260 @@ final class EmiAnalyticsService
             'team_performance' => $teamPerf,
             'bucket_performance' => $bucketPerf,
             'shortfall_cases' => $shortfallRows,
+            'feedback_analytics' => self::computeFeedbackAnalytics($cases),
         ];
+    }
+
+    public static function computeFeedbackAnalytics(array $cases): array
+    {
+        $totalPosP = 0;
+        $calledCases = 0;
+        $neverCalledCases = 0;
+        $neverCalledPosP = 0;
+        $contactableCases = 0;
+        $ptpCases = 0;
+        $ptpPosP = 0;
+        $unreachableCases = 0;
+        $unreachablePosP = 0;
+        $holdCases = 0;
+        $releaseTaggedCases = 0;
+        $paidTaggedCases = 0;
+        $refVerifiedOnUnreachable = 0;
+
+        $makeAcc = static fn(string $key, string $label, string $drill): array => [
+            'category_key' => $key,
+            'label' => $label,
+            'case_count' => 0,
+            'total_pos' => 0,
+            'paid_cases' => 0,
+            'paid_pos' => 0,
+            'unpaid_cases' => 0,
+            'unpaid_pos' => 0,
+            'drill_params' => $drill,
+        ];
+
+        $mainMap = [];
+        foreach (FeedbackTaxonomy::STANDARD_FEEDBACK_OPTIONS as $opt) {
+            $mainMap[$opt] = $makeAcc($opt, $opt, 'standard_feedback=' . rawurlencode($opt));
+        }
+        $mainMap['NO_FEEDBACK'] = $makeAcc('NO_FEEDBACK', 'Never Called / No Feedback', 'standard_feedback=NO_FEEDBACK');
+
+        $ref1Map = [];
+        foreach (FeedbackTaxonomy::STANDARD_FEEDBACK_OPTIONS as $opt) {
+            $ref1Map[$opt] = $makeAcc($opt, $opt, 'ref1_standard_feedback=' . rawurlencode($opt));
+        }
+        $ref1Map['NO_REF1_FEEDBACK'] = $makeAcc('NO_REF1_FEEDBACK', 'No REF 1 Feedback Logged', 'ref1_standard_feedback=NO_FEEDBACK');
+
+        $ref2Map = [];
+        foreach (FeedbackTaxonomy::STANDARD_FEEDBACK_OPTIONS as $opt) {
+            $ref2Map[$opt] = $makeAcc($opt, $opt, 'ref2_standard_feedback=' . rawurlencode($opt));
+        }
+        $ref2Map['NO_REF2_FEEDBACK'] = $makeAcc('NO_REF2_FEEDBACK', 'No REF 2 Feedback Logged', 'ref2_standard_feedback=NO_FEEDBACK');
+
+        $ncMap = [];
+        foreach (FeedbackTaxonomy::NON_CONTACTABLE_REASONS as $r) {
+            $ncMap[$r] = $makeAcc($r, $r, 'non_contactable_reason=' . rawurlencode($r));
+        }
+
+        $typeMap = [];
+        foreach (FeedbackTaxonomy::FEEDBACK_TYPE_OPTIONS as $t) {
+            $typeMap[$t] = $makeAcc($t, $t, 'feedback_type=' . rawurlencode($t));
+        }
+        $typeMap['UNTAGGED'] = $makeAcc('UNTAGGED', 'Untagged / No Feedback', 'standard_feedback=NO_FEEDBACK');
+
+        $availMap = [];
+        foreach (FeedbackTaxonomy::AVAILABILITY_OPTIONS as $a) {
+            $availMap[$a] = $makeAcc($a, $a, 'availability=' . rawurlencode($a));
+        }
+        $availMap['NOT_CALLED'] = $makeAcc('NOT_CALLED', 'Not Called Yet', 'standard_feedback=NO_FEEDBACK');
+
+        $addTo = static function (array &$map, string $key, int $posP, bool $isPaid): void {
+            if (!isset($map[$key])) {
+                return;
+            }
+            $map[$key]['case_count']++;
+            $map[$key]['total_pos'] += $posP;
+            if ($isPaid) {
+                $map[$key]['paid_cases']++;
+                $map[$key]['paid_pos'] += $posP;
+            } else {
+                $map[$key]['unpaid_cases']++;
+                $map[$key]['unpaid_pos'] += $posP;
+            }
+        };
+
+        foreach ($cases as $c) {
+            $posP = AllocationEngine::toPaise((string)$c['principal_outstanding']);
+            $isPaid = ((string)($c['case_status'] ?? '') === 'ALREADY_PAID' || (string)($c['settlement_status'] ?? '') === 'CONFIRMED_SETTLED');
+            $totalPosP += $posP;
+
+            $mainStd = (string)($c['last_standard_feedback'] ?? '');
+            $mainAvail = (string)($c['last_availability'] ?? '');
+            $ncReason = (string)($c['last_non_contactable_reason'] ?? '');
+            $fbType = (string)($c['last_feedback_type'] ?? '');
+            $ref1Std = (string)($c['last_ref1_standard_feedback'] ?? '');
+            $ref2Std = (string)($c['last_ref2_standard_feedback'] ?? '');
+
+            if ($mainStd === '' && empty($c['last_feedback_at'])) {
+                $neverCalledCases++;
+                $neverCalledPosP += $posP;
+                $addTo($mainMap, 'NO_FEEDBACK', $posP, $isPaid);
+                $addTo($availMap, 'NOT_CALLED', $posP, $isPaid);
+                $addTo($typeMap, 'UNTAGGED', $posP, $isPaid);
+            } else {
+                $calledCases++;
+                $addTo($mainMap, isset($mainMap[$mainStd]) ? $mainStd : 'NO_FEEDBACK', $posP, $isPaid);
+                $addTo($availMap, isset($availMap[$mainAvail]) ? $mainAvail : 'NOT_CALLED', $posP, $isPaid);
+                $addTo($typeMap, isset($typeMap[$fbType]) ? $fbType : 'UNTAGGED', $posP, $isPaid);
+            }
+
+            $addTo($ref1Map, isset($ref1Map[$ref1Std]) ? $ref1Std : 'NO_REF1_FEEDBACK', $posP, $isPaid);
+            $addTo($ref2Map, isset($ref2Map[$ref2Std]) ? $ref2Std : 'NO_REF2_FEEDBACK', $posP, $isPaid);
+
+            if ($mainAvail === 'Yes' || $mainAvail === 'Third Party') {
+                $contactableCases++;
+            }
+            if ($mainStd === 'PTP' || $mainStd === 'Multiple PTP') {
+                $ptpCases++;
+                $ptpPosP += $posP;
+            }
+            if ($mainStd === 'RNR' || $mainStd === 'Non Contactable') {
+                $unreachableCases++;
+                $unreachablePosP += $posP;
+                if ($ref1Std !== '' && $ref2Std !== '') {
+                    $refVerifiedOnUnreachable++;
+                }
+                if ($mainStd === 'Non Contactable' && $ncReason !== '') {
+                    $addTo($ncMap, $ncReason, $posP, $isPaid);
+                }
+            }
+            if ($fbType === 'Hold') $holdCases++;
+            elseif ($fbType === 'Release') $releaseTaggedCases++;
+            elseif ($fbType === 'Paid') $paidTaggedCases++;
+        }
+
+        $totalCount = count($cases);
+        $denCount = max(1, $totalCount);
+
+        $comboMap = [
+            'ALL_3_UNREACHABLE' => $makeAcc('ALL_3_UNREACHABLE', 'All 3 Unreachable (Main + REF 1 + REF 2 NC/No)', 'reachability_combo=ALL_3_UNREACHABLE'),
+            'MAIN_NC_REF_REACHABLE' => $makeAcc('MAIN_NC_REF_REACHABLE', 'Main Unreachable · REF 1 or REF 2 Reachable', 'reachability_combo=MAIN_NC_REF_REACHABLE'),
+            'MAIN_NC_REF_PENDING' => $makeAcc('MAIN_NC_REF_PENDING', 'Main Unreachable · REF Partial / Pending', 'reachability_combo=MAIN_NC_REF_PENDING'),
+            'MAIN_REACHABLE' => $makeAcc('MAIN_REACHABLE', 'Main Contactable / Disputed', 'reachability_combo=MAIN_REACHABLE'),
+            'NEVER_CALLED' => $makeAcc('NEVER_CALLED', 'Never Called (All 3 Pending)', 'reachability_combo=NEVER_CALLED'),
+        ];
+        $all3UnreachableCases = 0;
+        $all3UnreachablePosP = 0;
+        $mainNcRefReachableCases = 0;
+        $mainNcRefReachablePosP = 0;
+
+        foreach ($cases as $c) {
+            $posP = AllocationEngine::toPaise((string)$c['principal_outstanding']);
+            $isPaid = ((string)($c['case_status'] ?? '') === 'ALREADY_PAID' || (string)($c['settlement_status'] ?? '') === 'CONFIRMED_SETTLED');
+            $combo = self::classifyCaseReachability($c);
+            $addTo($comboMap, $combo, $posP, $isPaid);
+            if ($combo === 'ALL_3_UNREACHABLE') {
+                $all3UnreachableCases++;
+                $all3UnreachablePosP += $posP;
+            } elseif ($combo === 'MAIN_NC_REF_REACHABLE') {
+                $mainNcRefReachableCases++;
+                $mainNcRefReachablePosP += $posP;
+            }
+        }
+
+        $formatList = static function (array $map, bool $keepZero) use ($denCount, $totalPosP): array {
+            $out = [];
+            foreach ($map as $r) {
+                if (!$keepZero && $r['case_count'] <= 0) {
+                    continue;
+                }
+                $out[] = [
+                    'category_key' => $r['category_key'],
+                    'label' => $r['label'],
+                    'case_count' => $r['case_count'],
+                    'case_pct' => self::pctOfPaise($r['case_count'], $denCount),
+                    'total_pos' => AllocationEngine::paiseToDecimal($r['total_pos']),
+                    'pos_pct' => self::pctOfPaise($r['total_pos'], $totalPosP),
+                    'paid_cases' => $r['paid_cases'],
+                    'paid_pos' => AllocationEngine::paiseToDecimal($r['paid_pos']),
+                    'unpaid_cases' => $r['unpaid_cases'],
+                    'unpaid_pos' => AllocationEngine::paiseToDecimal($r['unpaid_pos']),
+                    'drill_params' => $r['drill_params'],
+                ];
+            }
+            usort($out, static function (array $a, array $b): int {
+                if ($b['case_count'] !== $a['case_count']) {
+                    return $b['case_count'] <=> $a['case_count'];
+                }
+                return AllocationEngine::toPaise($b['total_pos']) <=> AllocationEngine::toPaise($a['total_pos']);
+            });
+            return $out;
+        };
+
+        return [
+            'total_filtered_cases' => $totalCount,
+            'total_filtered_pos' => AllocationEngine::paiseToDecimal($totalPosP),
+            'called_cases' => $calledCases,
+            'never_called_cases' => $neverCalledCases,
+            'never_called_pos' => AllocationEngine::paiseToDecimal($neverCalledPosP),
+            'contactable_cases' => $contactableCases,
+            'ptp_pipeline_cases' => $ptpCases,
+            'ptp_pipeline_pos' => AllocationEngine::paiseToDecimal($ptpPosP),
+            'unreachable_cases' => $unreachableCases,
+            'unreachable_pos' => AllocationEngine::paiseToDecimal($unreachablePosP),
+            'hold_cases' => $holdCases,
+            'release_tagged_cases' => $releaseTaggedCases,
+            'paid_tagged_cases' => $paidTaggedCases,
+            'ref_verified_on_unreachable' => $refVerifiedOnUnreachable,
+            'all_3_unreachable_cases' => $all3UnreachableCases,
+            'all_3_unreachable_pos' => AllocationEngine::paiseToDecimal($all3UnreachablePosP),
+            'main_nc_ref_reachable_cases' => $mainNcRefReachableCases,
+            'main_nc_ref_reachable_pos' => AllocationEngine::paiseToDecimal($mainNcRefReachablePosP),
+            'by_main_standard' => $formatList($mainMap, false),
+            'by_ref1_standard' => $formatList($ref1Map, false),
+            'by_ref2_standard' => $formatList($ref2Map, false),
+            'by_non_contactable_reason' => $formatList($ncMap, true),
+            'by_feedback_type' => $formatList($typeMap, true),
+            'by_availability' => $formatList($availMap, true),
+            'by_reachability_combo' => $formatList($comboMap, true),
+        ];
+    }
+
+    public static function isContactSlotUnreachable(?string $avail, ?string $stdFb): bool
+    {
+        return $avail === 'No' || $stdFb === 'RNR' || $stdFb === 'Non Contactable';
+    }
+
+    public static function isContactSlotReachable(?string $avail, ?string $stdFb): bool
+    {
+        if ($avail === 'Yes' || $avail === 'Third Party') {
+            return true;
+        }
+        return ($avail === null || $avail === '') && ($stdFb !== null && $stdFb !== '') && $stdFb !== 'RNR' && $stdFb !== 'Non Contactable';
+    }
+
+    public static function classifyCaseReachability(array $c): string
+    {
+        $mainStd = $c['last_standard_feedback'] ?? null;
+        if (($mainStd === null || $mainStd === '') && empty($c['last_feedback_at'])) {
+            return 'NEVER_CALLED';
+        }
+        $mainAvail = $c['last_availability'] ?? null;
+        if (!self::isContactSlotUnreachable($mainAvail !== null ? (string)$mainAvail : null, $mainStd !== null ? (string)$mainStd : null)) {
+            return 'MAIN_REACHABLE';
+        }
+        $r1Avail = isset($c['last_ref1_availability']) ? (string)$c['last_ref1_availability'] : null;
+        $r1Std = isset($c['last_ref1_standard_feedback']) ? (string)$c['last_ref1_standard_feedback'] : null;
+        $r2Avail = isset($c['last_ref2_availability']) ? (string)$c['last_ref2_availability'] : null;
+        $r2Std = isset($c['last_ref2_standard_feedback']) ? (string)$c['last_ref2_standard_feedback'] : null;
+
+        if (self::isContactSlotUnreachable($r1Avail, $r1Std) && self::isContactSlotUnreachable($r2Avail, $r2Std)) {
+            return 'ALL_3_UNREACHABLE';
+        }
+        if (self::isContactSlotReachable($r1Avail, $r1Std) || self::isContactSlotReachable($r2Avail, $r2Std)) {
+            return 'MAIN_NC_REF_REACHABLE';
+        }
+        return 'MAIN_NC_REF_PENDING';
     }
 
     public static function computeEmployeeMetrics(PDO $pdo, int $orgId, int $userId, array $authorizedClientIds): array
@@ -856,5 +1350,189 @@ final class EmiAnalyticsService
             'total_emis_sum' => AllocationEngine::paiseToDecimal($totalEmisH),
             'shortfall_total' => AllocationEngine::paiseToDecimal($shortTot),
         ];
+    }
+
+    public static function computeCallingScorecardsBatch(PDO $pdo, int $orgId, array $scopedCaseIds = [], ?int $onlyUserId = null): array
+    {
+        $istToday = (new \DateTimeImmutable('now', new \DateTimeZone('Asia/Kolkata')))->format('Y-m-d');
+        $where = ['organization_id = :org_id'];
+        $params = [':org_id' => $orgId];
+        if ($onlyUserId !== null) {
+            $where[] = 'user_id = :uid';
+            $params[':uid'] = $onlyUserId;
+        }
+        $fStmt = $pdo->prepare(
+            'SELECT case_id, user_id, availability, standard_feedback, created_at
+             FROM case_feedback
+             WHERE ' . implode(' AND ', $where)
+        );
+        $fStmt->execute($params);
+        $caseIdAllow = $scopedCaseIds !== [] ? array_flip(array_map('intval', $scopedCaseIds)) : null;
+
+        $byUser = [];
+        $ptpCasesByUser = [];
+        foreach ($fStmt->fetchAll() as $f) {
+            $cid = (int)$f['case_id'];
+            if ($caseIdAllow !== null && !isset($caseIdAllow[$cid])) continue;
+            $uid = (int)$f['user_id'];
+            if (!isset($byUser[$uid])) {
+                $byUser[$uid] = [
+                    'calls_logged' => 0,
+                    'calls_today_ist' => 0,
+                    'contactable_calls' => 0,
+                    'rnr_nc_calls' => 0,
+                ];
+            }
+            $byUser[$uid]['calls_logged']++;
+            $dt = (new \DateTimeImmutable((string)$f['created_at'], new \DateTimeZone('UTC')))
+                ->setTimezone(new \DateTimeZone('Asia/Kolkata'))
+                ->format('Y-m-d');
+            if ($dt === $istToday) $byUser[$uid]['calls_today_ist']++;
+            if ($f['availability'] === 'Yes' || $f['availability'] === 'Third Party') {
+                $byUser[$uid]['contactable_calls']++;
+            }
+            if ($f['standard_feedback'] === 'RNR' || $f['standard_feedback'] === 'Non Contactable') {
+                $byUser[$uid]['rnr_nc_calls']++;
+            }
+            if ($f['standard_feedback'] === 'PTP' || $f['standard_feedback'] === 'Multiple PTP') {
+                $ptpCasesByUser[$uid][$cid] = true;
+            }
+        }
+
+        $paidCasesByOwner = [];
+        $pStmt = $pdo->prepare(
+            "SELECT DISTINCT attributed_owner_id, case_id FROM payment_transactions
+             WHERE organization_id = :org_id AND decision_status = 'PAID' AND attributed_owner_id IS NOT NULL"
+        );
+        $pStmt->execute([':org_id' => $orgId]);
+        foreach ($pStmt->fetchAll() as $pr) {
+            $paidCasesByOwner[(int)$pr['attributed_owner_id']][(int)$pr['case_id']] = true;
+        }
+
+        $fuWhere = ["c.organization_id = :org_id", "c.current_owner_id IS NOT NULL", "c.case_status IN ('ACTIVE','RELEASE_REQUESTED')"];
+        $fuParams = [':org_id' => $orgId];
+        if ($onlyUserId !== null) {
+            $fuWhere[] = 'c.current_owner_id = :fuid';
+            $fuParams[':fuid'] = $onlyUserId;
+        }
+        $fuStmt = $pdo->prepare(
+            "SELECT c.id AS case_id, c.current_owner_id,
+                    (SELECT cf.next_follow_up_at FROM case_feedback cf WHERE cf.case_id = c.id ORDER BY cf.created_at DESC, cf.id DESC LIMIT 1) AS next_follow_up_at
+             FROM cases c
+             WHERE " . implode(' AND ', $fuWhere)
+        );
+        $fuStmt->execute($fuParams);
+        $followCounts = [];
+        foreach ($fuStmt->fetchAll() as $fr) {
+            $uid = (int)$fr['current_owner_id'];
+            if (empty($fr['next_follow_up_at'])) continue;
+            if ($caseIdAllow !== null && !isset($caseIdAllow[(int)$fr['case_id']])) continue;
+            $fDate = (new \DateTimeImmutable((string)$fr['next_follow_up_at'], new \DateTimeZone('UTC')))
+                ->setTimezone(new \DateTimeZone('Asia/Kolkata'))
+                ->format('Y-m-d');
+            if (!isset($followCounts[$uid])) $followCounts[$uid] = ['overdue' => 0, 'today' => 0, 'upcoming' => 0];
+            if ($fDate < $istToday) $followCounts[$uid]['overdue']++;
+            elseif ($fDate === $istToday) $followCounts[$uid]['today']++;
+            else $followCounts[$uid]['upcoming']++;
+        }
+
+        $out = [];
+        $allUids = array_unique(array_merge(array_keys($byUser), array_keys($followCounts)));
+        foreach ($allUids as $uid) {
+            $uStats = $byUser[$uid] ?? ['calls_logged' => 0, 'calls_today_ist' => 0, 'contactable_calls' => 0, 'rnr_nc_calls' => 0];
+            $ptpCases = array_keys($ptpCasesByUser[$uid] ?? []);
+            $ptpsLogged = count($ptpCases);
+            $ptpsConv = 0;
+            foreach ($ptpCases as $cid) {
+                if (isset($paidCasesByOwner[$uid][$cid])) $ptpsConv++;
+            }
+            $totalCalls = $uStats['calls_logged'];
+            $fu = $followCounts[$uid] ?? ['overdue' => 0, 'today' => 0, 'upcoming' => 0];
+            $out[$uid] = [
+                'calls_logged' => $totalCalls,
+                'calls_today_ist' => $uStats['calls_today_ist'],
+                'contactable_calls' => $uStats['contactable_calls'],
+                'contactable_pct' => $totalCalls > 0 ? number_format(($uStats['contactable_calls'] / $totalCalls) * 100, 2, '.', '') : '0.00',
+                'rnr_nc_calls' => $uStats['rnr_nc_calls'],
+                'ptps_logged' => $ptpsLogged,
+                'ptps_converted' => $ptpsConv,
+                'ptp_conversion_pct' => $ptpsLogged > 0 ? number_format(($ptpsConv / $ptpsLogged) * 100, 2, '.', '') : '0.00',
+                'overdue_followups' => $fu['overdue'],
+                'due_today_followups' => $fu['today'],
+                'upcoming_followups' => $fu['upcoming'],
+            ];
+        }
+        return $out;
+    }
+
+    public const CITY_TO_STATE_MAP = [
+        'indore' => 'Madhya Pradesh',
+        'bhopal' => 'Madhya Pradesh',
+        'ujjain' => 'Madhya Pradesh',
+        'jabalpur' => 'Madhya Pradesh',
+        'gwalior' => 'Madhya Pradesh',
+        'dewas' => 'Madhya Pradesh',
+        'ratlam' => 'Madhya Pradesh',
+        'sagar' => 'Madhya Pradesh',
+        'satna' => 'Madhya Pradesh',
+        'rewa' => 'Madhya Pradesh',
+        'jaipur' => 'Rajasthan',
+        'udaipur' => 'Rajasthan',
+        'jodhpur' => 'Rajasthan',
+        'kota' => 'Rajasthan',
+        'ajmer' => 'Rajasthan',
+        'bikaner' => 'Rajasthan',
+        'mumbai' => 'Maharashtra',
+        'pune' => 'Maharashtra',
+        'nagpur' => 'Maharashtra',
+        'nashik' => 'Maharashtra',
+        'thane' => 'Maharashtra',
+        'aurangabad' => 'Maharashtra',
+        'ahmedabad' => 'Gujarat',
+        'surat' => 'Gujarat',
+        'vadodara' => 'Gujarat',
+        'rajkot' => 'Gujarat',
+        'delhi' => 'Delhi',
+        'new delhi' => 'Delhi',
+        'noida' => 'Uttar Pradesh',
+        'lucknow' => 'Uttar Pradesh',
+        'kanpur' => 'Uttar Pradesh',
+        'agra' => 'Uttar Pradesh',
+        'varanasi' => 'Uttar Pradesh',
+        'meerut' => 'Uttar Pradesh',
+        'ghaziabad' => 'Uttar Pradesh',
+        'gurugram' => 'Haryana',
+        'faridabad' => 'Haryana',
+        'chandigarh' => 'Chandigarh',
+        'ludhiana' => 'Punjab',
+        'amritsar' => 'Punjab',
+        'jalandhar' => 'Punjab',
+        'bengaluru' => 'Karnataka',
+        'bangalore' => 'Karnataka',
+        'mysuru' => 'Karnataka',
+        'hyderabad' => 'Telangana',
+        'chennai' => 'Tamil Nadu',
+        'coimbatore' => 'Tamil Nadu',
+        'kolkata' => 'West Bengal',
+        'patna' => 'Bihar',
+        'ranchi' => 'Jharkhand',
+        'raipur' => 'Chhattisgarh',
+        'bhubaneswar' => 'Odisha',
+        'kochi' => 'Kerala',
+        'visakhapatnam' => 'Andhra Pradesh',
+        'dehradun' => 'Uttarakhand',
+    ];
+
+    public static function inferStateFromCity(?string $city, ?string $explicitState = null): ?string
+    {
+        $cleanExplicit = trim((string)($explicitState ?? ''));
+        if ($cleanExplicit !== '') {
+            return $cleanExplicit;
+        }
+        $key = strtolower(trim((string)($city ?? '')));
+        if ($key === '') {
+            return null;
+        }
+        return self::CITY_TO_STATE_MAP[$key] ?? null;
     }
 }

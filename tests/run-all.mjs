@@ -749,6 +749,9 @@ async function main() {
       ['POST', '/targets'],
       ['GET', '/clients/1/bucket-rules'],
       ['PUT', '/clients/1/bucket-rules'],
+      ['GET', '/ownership/ledger'],
+      ['GET', '/ownership/ledger/export'],
+      ['GET', '/exports/pivot-master.csv'],
     ]) {
       const res = await api(endpoint, {
         method,
@@ -794,10 +797,10 @@ async function main() {
     assert.equal(recPost.json.data.is_reconciled, true);
   });
 
-  await test('Reporting', 'REP-02', 'All 28 Collection Reports return 200, legacy rollback report removed, CSV separates DAC/ECS/SPECIAL', async () => {
+  await test('Reporting', 'REP-02', 'All 29 Collection Reports return 200, legacy rollback report removed, CSV separates DAC/ECS/SPECIAL', async () => {
     const cat = await api('/reports/catalog', { headers: mgmtHeaders });
     assert.equal(cat.status, 200);
-    assert.equal(cat.json.data.length, 28);
+    assert.equal(cat.json.data.length, 29);
     for (const key of [
       'reassigned_paid_cases',
       'reassignment_history',
@@ -806,6 +809,7 @@ async function main() {
       'city_emi_performance',
       'emi_shortfall_analysis',
       'target_drr_tracker',
+      'pivot_master_portfolio',
     ]) {
       assert.ok(cat.json.data.some((r) => r.key === key), `Missing required report ${key}`);
     }
@@ -1236,6 +1240,775 @@ async function main() {
     for (const reqKey of ['dac_paid', 'ecs_paid', 'special_paid', 'total_paid']) {
       assert.ok(bktKeys.has(reqKey), `city_bucket_collection missing column ${reqKey}`);
     }
+  });
+
+  await test('Ownership', 'OWN-04', 'Ownership Ledger tracks Never-Assigned, Single-Owner, Multi-Owner handovers, IST intervals & CSV export', async () => {
+    const [casesLedger, intervalsLedger, multiLedger, neverLedger, csvRes] = await Promise.all([
+      api('/ownership/ledger?view=cases&per_page=200', { headers: mgmtHeaders }),
+      api('/ownership/ledger?view=intervals&per_page=200', { headers: mgmtHeaders }),
+      api('/ownership/ledger?view=cases&ownership_filter=MULTI_OWNER&per_page=200', { headers: mgmtHeaders }),
+      api('/ownership/ledger?view=cases&ownership_filter=NEVER_ASSIGNED&per_page=200', { headers: mgmtHeaders }),
+      api('/ownership/ledger/export?view=intervals', { headers: mgmtHeaders }),
+    ]);
+    assert.equal(casesLedger.status, 200);
+    assert.equal(intervalsLedger.status, 200);
+    assert.equal(multiLedger.status, 200);
+    assert.equal(neverLedger.status, 200);
+    assert.equal(csvRes.status, 200);
+
+    const s = casesLedger.json.data.summary;
+    assert.equal(
+      s.never_assigned_cases + s.single_owner_cases + s.multi_owner_cases,
+      s.total_cases,
+      'Ownership depth buckets must sum exactly to total_cases'
+    );
+    assert.equal(s.open_intervals + s.closed_intervals, s.total_intervals);
+    assert.ok(s.multi_owner_cases >= 1, 'Expected at least 1 multi-owner handover case');
+
+    for (const row of multiLedger.json.data.rows) {
+      assert.ok(row.owner_count >= 2, `MULTI_OWNER filter returned owner_count=${row.owner_count}`);
+      assert.ok(Array.isArray(row.intervals) && row.intervals.length === row.owner_count);
+    }
+    for (const row of neverLedger.json.data.rows) {
+      assert.equal(row.owner_count, 0);
+      assert.equal(row.never_assigned, true);
+    }
+    for (const iv of intervalsLedger.json.data.rows.slice(0, 10)) {
+      assert.ok(iv.assigned_ist.endsWith('IST'), `Expected IST formatted assigned_ist, got ${iv.assigned_ist}`);
+      assert.ok(iv.released_ist === 'Active Now' || iv.released_ist.endsWith('IST'));
+      assert.ok(typeof iv.duration_days === 'number' && iv.duration_days >= 0);
+    }
+    assert.ok(
+      csvRes.text.includes('Interval Ref') &&
+        csvRes.text.includes('Held From (IST)') &&
+        csvRes.text.includes('Held To (IST)')
+    );
+  });
+
+  await test('EMI & DRR', 'EMI-06', 'City expandable POS/EMI size ranges, 0-case active staff coverage, Cases ownership filter & Pivot CSV', async () => {
+    const clientsRes = await api('/clients?per_page=10', { headers: mgmtHeaders });
+    const cid = clientsRes.json.data[0].id;
+    const uniq = Date.now();
+    const idleCode = `EMP-IDLE-${String(uniq).slice(-4)}`;
+    const createEmp = await api('/users', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        employee_code: idleCode,
+        full_name: 'QA Unassigned Executive',
+        email: `idle.${uniq}@mahavtaar.local`,
+        mobile_number: `981${String(uniq).slice(-7)}`,
+        password: 'Mahavtaar#2026',
+        city: 'Pune',
+        role: 'EMPLOYEE',
+        client_ids: [cid],
+        max_active_cases: 50,
+        max_active_pos: '2500000.00',
+      }),
+    });
+    assert.equal(createEmp.status, 201, `Create idle employee failed: ${createEmp.text}`);
+    const idleEmpId = createEmp.json.data.id;
+
+    const dash = await api('/dashboard/management', { headers: mgmtHeaders });
+    assert.equal(dash.status, 200);
+
+    // Check every City row reconciles assignment, payment splits, POS ranges & EMI ranges
+    for (const cityRow of dash.json.data.city_performance) {
+      assert.equal(
+        cityRow.assigned_cases + cityRow.unassigned_cases,
+        cityRow.case_count,
+        `City ${cityRow.city} assigned + unassigned must equal case_count`
+      );
+      assert.equal(
+        cityRow.paid_cases + cityRow.unpaid_cases + cityRow.unclassified_cases,
+        cityRow.case_count,
+        `City ${cityRow.city} paid + unpaid + unclassified must equal case_count`
+      );
+      assert.equal(cityRow.pos_ranges.length, 5, 'Expected 5 POS size range bands');
+      assert.equal(cityRow.emi_ranges.length, 5, 'Expected 5 EMI size range bands');
+      const posBandSum = cityRow.pos_ranges.reduce((acc, b) => acc + b.case_count, 0);
+      const emiBandSum = cityRow.emi_ranges.reduce((acc, b) => acc + b.case_count, 0);
+      assert.equal(posBandSum, cityRow.case_count, `City ${cityRow.city} POS band sum mismatch`);
+      assert.equal(emiBandSum, cityRow.case_count, `City ${cityRow.city} EMI band sum mismatch`);
+    }
+
+    // Check 0-case active executive appears in team_performance
+    const idleRow = dash.json.data.team_performance.find((t) => t.executive_id === idleEmpId);
+    assert.ok(idleRow, 'All active executives (even 0 cases) must appear in team_performance');
+    assert.equal(idleRow.is_assigned, false);
+    assert.equal(idleRow.case_count, 0);
+    assert.equal(idleRow.total_pos, '0.00');
+
+    // Clean up newly created test employee back to inactive
+    await api(`/users/${idleEmpId}/deactivate`, { method: 'POST', headers: mgmtHeaders, body: '{}' });
+
+    // Check Cases ownership_depth filter & hydration
+    const multiCases = await api('/cases?ownership_depth=MULTI_OWNER&per_page=50', { headers: mgmtHeaders });
+    assert.equal(multiCases.status, 200);
+    for (const c of multiCases.json.data) {
+      assert.ok((c.owner_count ?? 0) >= 2, 'MULTI_OWNER cases filter must return owner_count >= 2');
+    }
+
+    // Check Pivot Master CSV is flat, plain-numeric, and matches total unique cases
+    const pivotCsv = await api('/exports/pivot-master.csv', { headers: mgmtHeaders });
+    assert.equal(pivotCsv.status, 200);
+    const cleanCsv = pivotCsv.text.replace(/^\uFEFF/, '').trim();
+    const lines = cleanCsv.split(/\r?\n/);
+    assert.ok(lines[0].includes('pos_range_band') && lines[0].includes('owner_count') && lines[0].includes('dac_paid'));
+    assert.equal(lines.length - 1, dash.json.data.kpis.total_cases, 'Pivot CSV rows must equal total unique cases');
+    assert.ok(!lines[1].includes('₹'), 'Pivot CSV data cells must stay plain numbers without currency symbols');
+  });
+
+  // -------------------------------------------------------------------------
+  // 8. 3-CONTACT TELECALLING FEEDBACK & FILTERED CATEGORIZATION TESTS
+  // -------------------------------------------------------------------------
+  console.log('8. 3-Contact Telecalling Feedback & Categorization Tests');
+
+  let fbCaseId = 0;
+  let fbClientId = 0;
+
+  await test('Feedback', 'FB-01', 'Master Import optional REF 1/REF 2 columns & PATCH /cases/:id/contacts validation + audit', async () => {
+    const clientsRes = await api('/clients?per_page=10', { headers: mgmtHeaders });
+    fbClientId = clientsRes.json.data[0].id;
+    const uniq = Date.now();
+    const agrId = `TEST-REF-${uniq}`;
+
+    const tpl = await api('/imports/template', { headers: mgmtHeaders });
+    assert.equal(tpl.status, 200);
+    assert.ok(tpl.text.includes('ref1_name') && tpl.text.includes('ref2_mobile'));
+
+    const up = await api('/imports/master/upload', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        client_id: fbClientId,
+        file_name: `fb_ref_${uniq}.csv`,
+        rows: [
+          {
+            agreement_id: agrId,
+            customer_name: 'Kiran Deshpande',
+            mobile_number: '9820011223',
+            city: 'Indore',
+            bucket: 'B1',
+            emi_amount: '3500.00',
+            principal_outstanding: '21000.00',
+            bcc_pending: '0.00',
+            penal_pending: '0.00',
+            approximate_foreclosure_amount: '21000.00',
+            ref1_name: 'Suresh Deshpande',
+            ref1_mobile: '9820011224',
+            ref2_name: '',
+            ref2_mobile: '',
+          },
+        ],
+      }),
+    });
+    assert.equal(up.status, 201);
+    const val = await api(`/imports/${up.json.data.batch_id}/validate`, {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ mapping: {} }),
+    });
+    assert.equal(val.status, 200);
+    assert.equal(val.json.data.batch.new_cases_count, 1);
+
+    const com = await api(`/imports/${up.json.data.batch_id}/commit`, {
+      method: 'POST',
+      headers: { ...mgmtHeaders, 'Idempotency-Key': `fb01-${uniq}` },
+      body: JSON.stringify({ skip_invalid_rows: false }),
+    });
+    assert.equal(com.status, 200);
+
+    const search = await api(`/cases?q=${encodeURIComponent(agrId)}`, { headers: mgmtHeaders });
+    const created = search.json.data.find((c) => c.agreement_id === agrId);
+    assert.ok(created, 'Imported REF case must exist');
+    assert.equal(created.ref1_name, 'Suresh Deshpande');
+    assert.equal(created.ref1_mobile, '9820011224');
+    assert.equal(created.ref2_mobile, null);
+    fbCaseId = created.id;
+
+    // Invalid 10-digit REF 2 mobile must reject with 422
+    const badPatch = await api(`/cases/${fbCaseId}/contacts`, {
+      method: 'PATCH',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ ref2_name: 'Brother', ref2_mobile: '12345' }),
+    });
+    assert.equal(badPatch.status, 422);
+
+    // Valid inline contact update records attribute history
+    const okPatch = await api(`/cases/${fbCaseId}/contacts`, {
+      method: 'PATCH',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        ref1_name: 'Suresh Deshpande',
+        ref1_mobile: '9820011224',
+        ref2_name: 'Manish Kulkarni',
+        ref2_mobile: '',
+      }),
+    });
+    assert.equal(okPatch.status, 200);
+    assert.equal(okPatch.json.data.ref2_name, 'Manish Kulkarni');
+    assert.equal(okPatch.json.data.ref2_mobile, null);
+  });
+
+  await test('Feedback', 'FB-02', 'Enforces Non Contactable sub-reason & mandatory REF 1 + REF 2 on RNR / Non Contactable even if REF mobile missing', async () => {
+    assert.ok(fbCaseId > 0, 'FB-01 case required');
+
+    // Missing NC reason -> 422
+    const missingNc = await api(`/cases/${fbCaseId}/feedback`, {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        availability: 'No',
+        standard_feedback: 'Non Contactable',
+        detailed_feedback: 'Main unreachable',
+        feedback_type: 'Hold',
+      }),
+    });
+    assert.equal(missingNc.status, 422);
+
+    // RNR without REF 1 and REF 2 -> 422
+    const missingRefs = await api(`/cases/${fbCaseId}/feedback`, {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        availability: 'No',
+        standard_feedback: 'RNR',
+        detailed_feedback: 'Main ringing no response',
+        feedback_type: 'Hold',
+        ref1_availability: 'Yes',
+        ref1_standard_feedback: 'CB',
+        ref1_detailed_feedback: 'Spoke to REF 1',
+      }),
+    });
+    assert.equal(missingRefs.status, 422);
+
+    // Complete 3-contact Non Contactable submission succeeds even with blank REF 2 mobile
+    const validNc = await api(`/cases/${fbCaseId}/feedback`, {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        availability: 'No',
+        standard_feedback: 'Non Contactable',
+        non_contactable_reason: 'Switch off',
+        detailed_feedback: 'Main mobile switched off during morning shift',
+        feedback_type: 'Hold',
+        ref1_availability: 'Third Party',
+        ref1_standard_feedback: 'CB',
+        ref1_detailed_feedback: 'Brother confirmed callback at 6 PM',
+        ref2_availability: 'No',
+        ref2_standard_feedback: 'Non Contactable',
+        ref2_non_contactable_reason: 'Out of Reach',
+        ref2_detailed_feedback: 'REF 2 number missing / unreachable',
+      }),
+    });
+    assert.equal(validNc.status, 201, `Valid 3-contact feedback failed: ${validNc.text}`);
+    assert.equal(validNc.json.data.standard_feedback, 'Non Contactable');
+    assert.equal(validNc.json.data.non_contactable_reason, 'Switch off');
+    assert.equal(validNc.json.data.ref1_standard_feedback, 'CB');
+    assert.equal(validNc.json.data.ref2_non_contactable_reason, 'Out of Reach');
+    assert.equal(validNc.json.data.feedback_type, 'Hold');
+
+    const det = await api(`/cases/${fbCaseId}`, { headers: mgmtHeaders });
+    assert.equal(det.json.data.case.last_standard_feedback, 'Non Contactable');
+    assert.equal(det.json.data.case.last_non_contactable_reason, 'Switch off');
+    assert.equal(det.json.data.case.last_feedback_type, 'Hold');
+    assert.equal(det.json.data.case.last_ref1_standard_feedback, 'CB');
+    assert.equal(det.json.data.case.last_ref2_standard_feedback, 'Non Contactable');
+    // Tagging Hold or Paid must never mutate POS or settlement status
+    assert.equal(det.json.data.case.settlement_status, 'UNSETTLED');
+    assert.equal(det.json.data.case.principal_outstanding, '21000.00');
+  });
+
+  await test('Feedback', 'FB-03', 'Type = Release auto-opens PENDING Release Request on eligible ACTIVE assigned case', async () => {
+    const myCasesRes = await api('/cases?per_page=50', { headers: empHeaders });
+    assert.equal(myCasesRes.status, 200);
+    const activeOwned = myCasesRes.json.data.find(
+      (c) => c.case_status === 'ACTIVE' && !c.is_locked && c.settlement_status !== 'CONFIRMED_SETTLED'
+    );
+    assert.ok(activeOwned, 'Expected an unlocked ACTIVE case owned by demo employee');
+
+    const relFb = await api(`/cases/${activeOwned.id}/feedback`, {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({
+        availability: 'No',
+        standard_feedback: 'Non Contactable',
+        non_contactable_reason: 'Not in Service',
+        detailed_feedback: 'All three numbers disconnected / not in service',
+        feedback_type: 'Release',
+        ref1_availability: 'No',
+        ref1_standard_feedback: 'RNR',
+        ref1_detailed_feedback: 'No answer after 3 rings',
+        ref2_availability: 'No',
+        ref2_standard_feedback: 'Non Contactable',
+        ref2_non_contactable_reason: 'Wrong No.',
+        ref2_detailed_feedback: 'Wrong contact person',
+      }),
+    });
+    assert.equal(relFb.status, 201, `Auto-release feedback failed: ${relFb.text}`);
+    assert.equal(relFb.json.data.auto_release_status, 'OPENED');
+    assert.ok(relFb.json.data.auto_release_request_id, 'Expected auto_release_request_id');
+
+    const det = await api(`/cases/${activeOwned.id}`, { headers: mgmtHeaders });
+    assert.equal(det.json.data.case.case_status, 'RELEASE_REQUESTED');
+    assert.ok(
+      det.json.data.release_requests.some(
+        (rr) => rr.id === relFb.json.data.auto_release_request_id && rr.status === 'PENDING'
+      )
+    );
+  });
+
+  await test('Feedback', 'FB-04', 'Telecalling queue, filtered feedback_analytics reconciliation, Cases filters & Pivot CSV columns', async () => {
+    const [queueRes, dashRes, ncCasesRes, pivotRes] = await Promise.all([
+      api('/telecalling/queue?feedback_filter=NON_CONTACTABLE&per_page=50', { headers: mgmtHeaders }),
+      api('/dashboard/management', { headers: mgmtHeaders }),
+      api('/cases?standard_feedback=Non%20Contactable&per_page=50', { headers: mgmtHeaders }),
+      api('/exports/pivot-master.csv', { headers: mgmtHeaders }),
+    ]);
+    assert.equal(queueRes.status, 200);
+    assert.equal(dashRes.status, 200);
+    assert.equal(ncCasesRes.status, 200);
+    assert.equal(pivotRes.status, 200);
+
+    assert.ok(queueRes.json.data.summary.total_scoped >= 1);
+    assert.ok(
+      queueRes.json.data.rows.every((r) => r.last_standard_feedback === 'Non Contactable'),
+      'Telecalling NON_CONTACTABLE filter must return only Non Contactable cases'
+    );
+    assert.ok(
+      ncCasesRes.json.data.every((r) => r.last_standard_feedback === 'Non Contactable'),
+      'Case Register standard_feedback filter must match accurately'
+    );
+
+    const fa = dashRes.json.data.feedback_analytics;
+    assert.ok(fa, 'Expected feedback_analytics on management dashboard');
+    assert.equal(fa.total_filtered_cases, dashRes.json.data.kpis.total_cases);
+    const mainSum = fa.by_main_standard.reduce((acc, r) => acc + r.case_count, 0);
+    assert.equal(mainSum, fa.total_filtered_cases, 'Main feedback categories (incl. Never Called) must sum to total filtered cases');
+
+    const cleanCsv = pivotRes.text.replace(/^\uFEFF/, '').trim();
+    const lines = cleanCsv.split(/\r?\n/);
+    assert.ok(
+      lines[0].includes('standard_feedback') &&
+        lines[0].includes('ref1_standard_feedback') &&
+        lines[0].includes('ref2_standard_feedback') &&
+        lines[0].includes('feedback_type'),
+      'Pivot Master CSV must include structured 3-contact feedback columns'
+    );
+    assert.ok(!lines[1].includes('₹'), 'Pivot CSV data cells must remain plain numbers without currency symbols');
+  });
+
+  // -------------------------------------------------------------------------
+  // 9. OPERATIONAL IMPROVEMENTS (Bulk Actions, Scorecard/Targets, XLSX MIS)
+  // -------------------------------------------------------------------------
+  console.log('\n9. Bulk Actions, Scorecard, Executive Targets & XLSX Tests');
+
+  let bulkTestCaseId = 0;
+
+  await test('Improvements', 'IMP-01', 'Bulk release dry-run preview, mandatory reason guard, commit & immutable interval close', async () => {
+    const freshCasesRes = await api('/cases?per_page=200', { headers: mgmtHeaders });
+    assert.equal(freshCasesRes.status, 200);
+    const activeUnlocked = freshCasesRes.json.data.find(
+      (c) =>
+        c.case_status === 'ACTIVE' &&
+        !c.is_locked &&
+        c.current_owner_id &&
+        c.settlement_status !== 'CONFIRMED_SETTLED'
+    );
+    const lockedCase =
+      freshCasesRes.json.data.find((c) => c.is_locked && c.current_owner_id) ??
+      freshCasesRes.json.data.find((c) => c.is_locked);
+    const unassignedCase = freshCasesRes.json.data.find((c) => !c.current_owner_id && c.case_status === 'UNASSIGNED');
+    assert.ok(activeUnlocked, 'Need at least one unlocked ACTIVE assigned case');
+    bulkTestCaseId = activeUnlocked.id;
+
+    const candidateIds = [activeUnlocked.id];
+    if (lockedCase) candidateIds.push(lockedCase.id);
+    if (unassignedCase) candidateIds.push(unassignedCase.id);
+
+    // Dry-run preview must skip ineligible cases without mutating
+    const preview = await api('/cases/bulk-release', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ case_ids: candidateIds, dry_run: true }),
+    });
+    assert.equal(preview.status, 200, `bulk-release dry_run failed: ${preview.text}`);
+    assert.equal(preview.json.data.dry_run, true);
+    assert.ok(preview.json.data.eligible_count >= 1);
+    assert.ok(preview.json.data.eligible_case_ids.includes(activeUnlocked.id));
+    if (lockedCase) {
+      assert.ok(
+        !preview.json.data.eligible_case_ids.includes(lockedCase.id),
+        'Locked case must never be eligible for bulk release'
+      );
+      if (lockedCase.current_owner_id) {
+        assert.ok((preview.json.data.skipped_reasons.LOCKED ?? 0) >= 1, 'Assigned locked case must be skipped as LOCKED');
+      }
+    }
+
+    // Missing audit reason must be rejected on commit
+    const noReason = await api('/cases/bulk-release', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ case_ids: [activeUnlocked.id], dry_run: false, reason: '   ' }),
+    });
+    assert.equal(noReason.status, 422);
+
+    // Commit bulk release
+    const commit = await api('/cases/bulk-release', {
+      method: 'POST',
+      headers: { ...mgmtHeaders, 'Idempotency-Key': `imp01-rel-${Date.now()}` },
+      body: JSON.stringify({
+        case_ids: candidateIds,
+        dry_run: false,
+        reason: 'Automated test bulk release to Ready Pool',
+      }),
+    });
+    assert.equal(commit.status, 200, `bulk-release commit failed: ${commit.text}`);
+    assert.equal(commit.json.data.dry_run, false);
+    assert.ok(commit.json.data.released_count >= 1);
+
+    const det = await api(`/cases/${activeUnlocked.id}`, { headers: mgmtHeaders });
+    assert.equal(det.json.data.case.case_status, 'READY_TO_ASSIGN');
+    assert.equal(det.json.data.case.current_owner_id, null);
+    const openIvs = det.json.data.ownership_history.filter((o) => o.released_at === null);
+    assert.equal(openIvs.length, 0, 'Open ownership interval must be closed on bulk release');
+
+    // Employee must be blocked from bulk release
+    const empAttempt = await api('/cases/bulk-release', {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({ case_ids: [activeUnlocked.id], dry_run: true }),
+    });
+    assert.equal(empAttempt.status, 403);
+  });
+
+  await test('Improvements', 'IMP-02', 'Bulk quick-assign preview, capacity override guard, commit & new ownership interval', async () => {
+    assert.ok(bulkTestCaseId > 0, 'IMP-01 must release a case first');
+    const detBefore = await api(`/cases/${bulkTestCaseId}`, { headers: mgmtHeaders });
+    const clientId = detBefore.json.data.case.client_id;
+    const targetEmp = activeEmps.find((e) => e.authorized_clients?.some((cl) => cl.id === clientId));
+    assert.ok(targetEmp, 'Need an active executive authorized for the released case client');
+
+    const preview = await api('/cases/bulk-quick-assign', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        target_executive_id: targetEmp.id,
+        case_ids: [bulkTestCaseId],
+        dry_run: true,
+      }),
+    });
+    assert.equal(preview.status, 200, `bulk-quick-assign dry_run failed: ${preview.text}`);
+    assert.equal(preview.json.data.eligible_count, 1);
+    assert.equal(preview.json.data.target_executive.id, targetEmp.id);
+
+    const commit = await api('/cases/bulk-quick-assign', {
+      method: 'POST',
+      headers: { ...mgmtHeaders, 'Idempotency-Key': `imp02-qa-${Date.now()}` },
+      body: JSON.stringify({
+        target_executive_id: targetEmp.id,
+        case_ids: [bulkTestCaseId],
+        override_capacity: true,
+        reason: 'Automated test quick-assign back from Ready Pool',
+        dry_run: false,
+      }),
+    });
+    assert.equal(commit.status, 200, `bulk-quick-assign commit failed: ${commit.text}`);
+    assert.equal(commit.json.data.assigned_count, 1);
+    assert.ok(commit.json.data.batch_id > 0);
+
+    const detAfter = await api(`/cases/${bulkTestCaseId}`, { headers: mgmtHeaders });
+    assert.equal(detAfter.json.data.case.case_status, 'ACTIVE');
+    assert.equal(detAfter.json.data.case.current_owner_id, targetEmp.id);
+    const openIvs = detAfter.json.data.ownership_history.filter((o) => o.released_at === null);
+    assert.equal(openIvs.length, 1, 'Quick-assign must open exactly one active ownership interval');
+  });
+
+  await test('Improvements', 'IMP-03', 'Per-executive monthly targets, calling scorecard & strict employee privacy', async () => {
+    const todayIst = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+    const ym = todayIst.slice(0, 7);
+    const createRes = await api('/targets', {
+      method: 'POST',
+      headers: { ...mgmtHeaders, 'Idempotency-Key': `imp03-tgt-${Date.now()}` },
+      body: JSON.stringify({
+        target_name: `IMP-03 Personal Target ${Date.now()}`,
+        target_month: ym,
+        target_percentage: 68.5,
+        start_date: `${ym}-01`,
+        end_date: `${ym}-28`,
+        target_scope: 'TEAM',
+        executive_id: empUser.id,
+      }),
+    });
+    assert.equal(createRes.status, 201, `Personal target create failed: ${createRes.text}`);
+    const createdTargetId = createRes.json.data.id;
+    assert.equal(createRes.json.data.executive_id, empUser.id);
+
+    try {
+      const [mgmtDash, empDash] = await Promise.all([
+        api(`/dashboard/management?target_month=${ym}`, { headers: mgmtHeaders }),
+        api('/dashboard/employee', { headers: empHeaders }),
+      ]);
+      assert.equal(mgmtDash.status, 200);
+      assert.equal(empDash.status, 200);
+
+      const mgmtExecRow = mgmtDash.json.data.team_performance.find((r) => r.executive_id === empUser.id);
+      assert.ok(mgmtExecRow, 'Management dashboard must include executive row');
+      assert.equal(typeof mgmtExecRow.calls_logged, 'number');
+      assert.ok(
+        (mgmtExecRow.personal_target_evaluations ?? []).some((t) => t.target_id === createdTargetId),
+        'Management team_performance must include executive personal target evaluation'
+      );
+
+      // Employee sees ONLY own scorecard, personal targets, and PTP follow-ups (no peer arrays)
+      assert.ok(empDash.json.data.calling_scorecard, 'Employee dashboard must include calling_scorecard');
+      assert.ok(
+        Array.isArray(empDash.json.data.personal_targets) &&
+          empDash.json.data.personal_targets.some((t) => t.target_id === createdTargetId),
+        'Employee dashboard must include own personal target'
+      );
+      assert.ok(empDash.json.data.ptp_followups, 'Employee dashboard must include ptp_followups');
+      assert.equal(empDash.json.data.team_performance, undefined, 'Employee must never receive team_performance');
+    } finally {
+      await api(`/targets/${createdTargetId}`, { method: 'DELETE', headers: mgmtHeaders });
+    }
+  });
+
+  await test('Improvements', 'IMP-04', 'Multi-sheet Excel (.xlsx) MIS workbook contains all 5 worksheets & denies employees', async () => {
+    const empDenied = await fetch(`${BASE}/exports/mis-workbook.xlsx`, { headers: empHeaders });
+    assert.equal(empDenied.status, 403, 'Employee must be denied MIS workbook export');
+
+    const okRes = await fetch(`${BASE}/exports/mis-workbook.xlsx`, { headers: mgmtHeaders });
+    assert.equal(okRes.status, 200, 'Management MIS workbook export failed');
+    const ctype = okRes.headers.get('content-type') || '';
+    assert.ok(ctype.includes('spreadsheetml.sheet'), `Expected xlsx content-type, got ${ctype}`);
+
+    const buf = Buffer.from(await okRes.arrayBuffer());
+    assert.equal(buf[0], 0x50, 'XLSX must begin with ZIP magic P');
+    assert.equal(buf[1], 0x4b, 'XLSX must begin with ZIP magic K');
+
+    const XLSX = await import('xlsx');
+    const wb = XLSX.read(buf, { type: 'buffer' });
+    const expectedSheets = [
+      'Summary & KPIs',
+      'City Performance',
+      'Executive Scorecard',
+      'Feedback Categories',
+      'Master Case Data',
+    ];
+    for (const s of expectedSheets) {
+      assert.ok(wb.SheetNames.includes(s), `Missing worksheet: ${s} (found: ${wb.SheetNames.join(', ')})`);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // 10. WORKFLOW HIERARCHY, PAID GUARD, 4-TAB HUB, NOTIFICATIONS & DATE LEDGER
+  // -------------------------------------------------------------------------
+  console.log('\n10. Workflow Hierarchy, Paid-Skip Guard, 4-Tab Release Hub, 3-Contact Reachability & Date Ledger Tests');
+
+  await test('WorkflowHierarchy', 'WF-01', 'Bucket-City matrix reconciles to KPIs, state filter works & Allocation Paid-Skip Guard blocks paid unassigned cases', async () => {
+    const dashRes = await api('/dashboard/management', { headers: mgmtHeaders });
+    assert.equal(dashRes.status, 200);
+    const bm = dashRes.json.data.bucket_matrix;
+    assert.ok(Array.isArray(bm) && bm.length > 0, 'Expected non-empty bucket_matrix');
+
+    const matrixCases = bm.reduce((s, r) => s + r.total_cases, 0);
+    assert.equal(matrixCases, dashRes.json.data.kpis.total_cases, 'bucket_matrix total_cases must equal kpis.total_cases');
+
+    const firstExpandable = bm.find((b) => Array.isArray(b.cities) && b.cities.length > 0);
+    assert.ok(firstExpandable, 'Expected bucket row with nested cities breakdown');
+    const nestedCases = firstExpandable.cities.reduce((s, c) => s + c.total_cases, 0);
+    assert.equal(nestedCases, firstExpandable.total_cases, 'Nested city counts must reconcile to parent bucket total');
+
+    // Verify state enrichment & filter on Cases
+    const statesList = dashRes.json.data.facets?.states ?? [];
+    if (statesList.length > 0) {
+      const targetState = statesList[0];
+      const stCases = await api(`/cases?state=${encodeURIComponent(targetState)}&per_page=20`, { headers: mgmtHeaders });
+      assert.equal(stCases.status, 200);
+      assert.ok(stCases.json.data.length > 0, `Expected cases for state ${targetState}`);
+    }
+
+    // Paid-Skip Guard in Allocation Engine Preview & Bulk Quick-Assign Dry Run
+    const casesRes = await api('/cases?per_page=250', { headers: mgmtHeaders });
+    assert.equal(casesRes.status, 200);
+    const paidUnassigned = casesRes.json.data.find(
+      (c) =>
+        !c.current_owner_id &&
+        (c.case_status === 'ALREADY_PAID' || c.settlement_status === 'CONFIRMED_SETTLED' || c.payment_state === 'PAID')
+    );
+    const unpaidUnassigned = casesRes.json.data.find(
+      (c) =>
+        !c.current_owner_id &&
+        (c.case_status === 'UNASSIGNED' || c.case_status === 'READY_TO_ASSIGN') &&
+        c.settlement_status !== 'CONFIRMED_SETTLED'
+    );
+    assert.ok(paidUnassigned && unpaidUnassigned, 'Need both a paid unassigned and an unpaid unassigned case to test Paid-Skip Guard');
+
+    const targetExec = activeEmps.find((e) =>
+      e.authorized_clients?.some((cl) => cl.id === unpaidUnassigned.client_id)
+    );
+    assert.ok(targetExec, 'Need active executive for unpaid unassigned case client');
+
+    const enginePrev = await api('/allocations/preview', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        method_code: 'EQUAL',
+        case_ids: [paidUnassigned.id, unpaidUnassigned.id],
+        executive_ids: [targetExec.id],
+        config: { allow_capacity_override: true },
+      }),
+    });
+    assert.equal(enginePrev.status, 201, `Paid guard preview failed: ${enginePrev.text}`);
+    assert.ok((enginePrev.json.data.skipped_paid_count ?? 0) >= 1, 'Allocation preview must report skipped_paid_count >= 1');
+    assert.ok(
+      enginePrev.json.data.sample_assignments.every((a) => a.case_id !== paidUnassigned.id),
+      'Paid unassigned case must be skipped automatically by Allocation Paid-Skip Guard'
+    );
+
+    const qaDry = await api('/cases/bulk-quick-assign', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        target_executive_id: targetExec.id,
+        case_ids: [paidUnassigned.id, unpaidUnassigned.id],
+        dry_run: true,
+      }),
+    });
+    assert.equal(qaDry.status, 200);
+    assert.ok((qaDry.json.data.skipped_paid_count ?? 0) >= 1, 'Quick-assign dry-run must skip paid unassigned case');
+    assert.ok(!qaDry.json.data.eligible_case_ids.includes(paidUnassigned.id));
+  });
+
+  await test('WorkflowHierarchy', 'WF-02', '4-Tab Release Hub multi-select filters & Management/Employee Notification Center work end-to-end', async () => {
+    const [paidTab, holdTab, relTab, readyTab] = await Promise.all([
+      api('/releases/hub?tab=PAID', { headers: mgmtHeaders }),
+      api('/releases/hub?tab=HOLD', { headers: mgmtHeaders }),
+      api('/releases/hub?tab=RELEASE', { headers: mgmtHeaders }),
+      api('/releases/hub?tab=READY', { headers: mgmtHeaders }),
+    ]);
+    assert.equal(paidTab.status, 200);
+    assert.equal(holdTab.status, 200);
+    assert.equal(relTab.status, 200);
+    assert.equal(readyTab.status, 200);
+    assert.ok(paidTab.json.data.summary, 'Release Hub must include summary counts across all 4 tabs');
+    assert.equal(typeof paidTab.json.data.summary.paid_count, 'number');
+    assert.equal(typeof paidTab.json.data.summary.hold_count, 'number');
+    assert.equal(typeof paidTab.json.data.summary.release_count, 'number');
+    assert.equal(typeof paidTab.json.data.summary.ready_count, 'number');
+
+    // Employee denied Management hub
+    const empHubAttempt = await api('/releases/hub?tab=RELEASE', { headers: empHeaders });
+    assert.equal(empHubAttempt.status, 403);
+
+    // Trigger release & verify notification created for Management
+    const [empCasesRes, reasonsRes] = await Promise.all([
+      api('/cases?per_page=100', { headers: empHeaders }),
+      api('/release-reasons', { headers: empHeaders }),
+    ]);
+    assert.equal(empCasesRes.status, 200);
+    assert.equal(reasonsRes.status, 200);
+    const activeOwned = empCasesRes.json.data.find((c) => c.case_status === 'ACTIVE' && !c.is_locked);
+    const firstReasonId = reasonsRes.json.data?.[0]?.id;
+    if (activeOwned && firstReasonId) {
+      const notifBefore = await api('/notifications', { headers: mgmtHeaders });
+      assert.equal(notifBefore.status, 200);
+      const relSubmit = await api('/releases', {
+        method: 'POST',
+        headers: { ...empHeaders, 'Idempotency-Key': `wf02-rel-${Date.now()}` },
+        body: JSON.stringify({
+          case_ids: [activeOwned.id],
+          release_reason_id: firstReasonId,
+          remarks: 'WF-02 notification verification release request',
+          last_action_feedback: 'All 3 numbers unreachable after repeated calls',
+        }),
+      });
+      assert.equal(relSubmit.status, 201, `WF-02 release create failed: ${relSubmit.text}`);
+      const relId = relSubmit.json.data.created_ids?.[0];
+      const notifAfter = await api('/notifications', { headers: mgmtHeaders });
+      assert.equal(notifAfter.status, 200);
+      assert.ok(notifAfter.json.data.length >= notifBefore.json.data.length);
+      if (notifAfter.json.data.length > 0) {
+        const firstId = notifAfter.json.data[0].id;
+        const markOne = await api(`/notifications/${firstId}/read`, { method: 'POST', headers: mgmtHeaders });
+        assert.equal(markOne.status, 200);
+        assert.equal(markOne.json.data.is_read, true);
+      }
+      if (relId) {
+        await api(`/releases/${relId}/withdraw`, {
+          method: 'POST',
+          headers: { ...empHeaders, 'Idempotency-Key': `wf02-wd-${Date.now()}` },
+          body: JSON.stringify({}),
+        });
+      }
+    }
+  });
+
+  await test('WorkflowHierarchy', 'WF-03', '3-Contact Reachability classification, Cases/Telecalling filters & Pivot CSV parity', async () => {
+    const dashRes = await api('/dashboard/management', { headers: mgmtHeaders });
+    assert.equal(dashRes.status, 200);
+    const fa = dashRes.json.data.feedback_analytics;
+    assert.ok(Array.isArray(fa.by_reachability_combo), 'Missing by_reachability_combo');
+    const comboTotal = fa.by_reachability_combo.reduce((s, r) => s + r.case_count, 0);
+    assert.equal(comboTotal, fa.total_filtered_cases, 'Reachability combo breakdown must sum to total filtered cases');
+    assert.ok((fa.all_3_unreachable_cases ?? 0) > 0, 'Expected seeded ALL_3_UNREACHABLE cases > 0');
+
+    const [casesAll3, tqAll3, tqRefOk, pivotCsv] = await Promise.all([
+      api('/cases?reachability_combo=ALL_3_UNREACHABLE&per_page=50', { headers: mgmtHeaders }),
+      api('/telecalling/queue?feedback_filter=ALL_3_UNREACHABLE', { headers: mgmtHeaders }),
+      api('/telecalling/queue?feedback_filter=MAIN_NC_REF_REACHABLE', { headers: mgmtHeaders }),
+      api('/exports/pivot-master.csv', { headers: mgmtHeaders }),
+    ]);
+
+    assert.equal(casesAll3.status, 200);
+    assert.ok(casesAll3.json.data.length > 0);
+    assert.ok(casesAll3.json.data.every((c) => c.reachability_combo === 'ALL_3_UNREACHABLE'));
+
+    assert.equal(tqAll3.status, 200);
+    assert.equal(typeof tqAll3.json.data.summary.all_3_unreachable, 'number');
+    assert.equal(typeof tqAll3.json.data.summary.main_nc_ref_reachable, 'number');
+    assert.ok(tqAll3.json.data.rows.every((r) => r.reachability_combo === 'ALL_3_UNREACHABLE'));
+
+    assert.equal(tqRefOk.status, 200);
+    assert.ok(tqRefOk.json.data.rows.every((r) => r.reachability_combo === 'MAIN_NC_REF_REACHABLE'));
+
+    assert.equal(pivotCsv.status, 200);
+    const header = pivotCsv.text.replace(/^\uFEFF/, '').split(/\r?\n/)[0];
+    assert.ok(header.includes('reachability_combo'), 'Pivot CSV must include reachability_combo column');
+  });
+
+  await test('WorkflowHierarchy', 'WF-04', 'IST Date-Wise Allocation Ledger groups batches by IST date & tracks manual quick-assigns', async () => {
+    const ledgerAll = await api('/allocations/date-ledger?date_preset=ALL', { headers: mgmtHeaders });
+    assert.equal(ledgerAll.status, 200);
+    assert.ok(Array.isArray(ledgerAll.json.data.days) && ledgerAll.json.data.days.length >= 2, 'Expected >= 2 IST ledger days');
+    assert.equal(typeof ledgerAll.json.data.summary.total_allocated_cases, 'number');
+    assert.equal(typeof ledgerAll.json.data.summary.still_unassigned_cases, 'number');
+    assert.equal(typeof ledgerAll.json.data.summary.ready_to_assign_cases, 'number');
+    assert.equal(typeof ledgerAll.json.data.summary.unpaid_unassigned_cases, 'number');
+
+    const todayManual = await api('/allocations/date-ledger?date_preset=TODAY&source_mode=MANUAL', {
+      headers: mgmtHeaders,
+    });
+    assert.equal(todayManual.status, 200);
+    assert.ok(
+      todayManual.json.data.days.some((d) => d.batches.some((b) => b.method_code === 'BULK_DIRECT')),
+      'Today IST Date Ledger must reflect committed MANUAL BULK_DIRECT quick-assign batches'
+    );
+
+    const customOct = await api('/allocations/date-ledger?date_preset=CUSTOM&date_from=2026-10-15&date_to=2026-10-15', {
+      headers: mgmtHeaders,
+    });
+    assert.equal(customOct.status, 200);
+    assert.equal(customOct.json.data.days.length, 1);
+    assert.equal(customOct.json.data.days[0].date_ist, '2026-10-15');
+    assert.ok(customOct.json.data.days[0].executives.length >= 1);
+
+    // Employee must be denied Date-Wise Allocation Ledger
+    const empLedgerDenied = await api('/allocations/date-ledger?date_preset=ALL', { headers: empHeaders });
+    assert.equal(empLedgerDenied.status, 403);
   });
 
   const passed = results.filter((r) => r.status === 'PASS').length;

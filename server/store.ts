@@ -83,7 +83,12 @@ export interface CaseRecord {
   agreement_id: string;
   customer_name: string;
   mobile_number: string;
+  ref1_name: string | null;
+  ref1_mobile: string | null;
+  ref2_name: string | null;
+  ref2_mobile: string | null;
   city: string;
+  state: string | null;
   bucket: string;
   emi_amount: string;
   principal_outstanding: string;
@@ -96,6 +101,18 @@ export interface CaseRecord {
   is_locked: boolean;
   last_feedback_text: string | null;
   last_feedback_at: string | null;
+  last_availability: string | null;
+  last_standard_feedback: string | null;
+  last_non_contactable_reason: string | null;
+  last_feedback_type: 'Paid' | 'Hold' | 'Release' | null;
+  last_ref1_availability: string | null;
+  last_ref1_standard_feedback: string | null;
+  last_ref1_non_contactable_reason: string | null;
+  last_ref1_feedback: string | null;
+  last_ref2_availability: string | null;
+  last_ref2_standard_feedback: string | null;
+  last_ref2_non_contactable_reason: string | null;
+  last_ref2_feedback: string | null;
   import_batch_id: number | null;
   row_version: number;
   created_at: string;
@@ -139,6 +156,20 @@ export interface CaseFeedbackRecord {
   contact_status: string;
   feedback_code: string;
   remarks: string;
+  availability: string | null;
+  standard_feedback: string | null;
+  non_contactable_reason: string | null;
+  detailed_feedback: string | null;
+  ref1_availability: string | null;
+  ref1_standard_feedback: string | null;
+  ref1_non_contactable_reason: string | null;
+  ref1_detailed_feedback: string | null;
+  ref2_availability: string | null;
+  ref2_standard_feedback: string | null;
+  ref2_non_contactable_reason: string | null;
+  ref2_detailed_feedback: string | null;
+  feedback_type: 'Paid' | 'Hold' | 'Release' | null;
+  auto_release_request_id: number | null;
   next_follow_up_at: string | null;
   created_at: string;
 }
@@ -707,6 +738,7 @@ export interface MonthlyTargetRecord {
   id: number;
   organization_id: number;
   client_id: number | null;
+  executive_id: number | null;
   bucket_code: string | null;
   target_name: string;
   target_month: string;
@@ -778,6 +810,57 @@ export function normalizeBucketCode(raw: string): string {
   if (s.includes('RECOVERY') || s === 'REC') return 'RECOVERY';
   if (s.includes('CROSS') || s === 'XSELL' || s === 'XS') return 'CROSS_SELL';
   return s;
+}
+
+const CITY_TO_STATE_MAP: Record<string, string> = {
+  BHOPAL: 'Madhya Pradesh',
+  INDORE: 'Madhya Pradesh',
+  JABALPUR: 'Madhya Pradesh',
+  GWALIOR: 'Madhya Pradesh',
+  UJJAIN: 'Madhya Pradesh',
+  REWA: 'Madhya Pradesh',
+  SAGAR: 'Madhya Pradesh',
+  SURAT: 'Gujarat',
+  AHMEDABAD: 'Gujarat',
+  VADODARA: 'Gujarat',
+  ANAND: 'Gujarat',
+  RAJKOT: 'Gujarat',
+  NAGPUR: 'Maharashtra',
+  MUMBAI: 'Maharashtra',
+  PUNE: 'Maharashtra',
+  NASHIK: 'Maharashtra',
+  THANE: 'Maharashtra',
+  RAIPUR: 'Chhattisgarh',
+  BILASPUR: 'Chhattisgarh',
+  JAIPUR: 'Rajasthan',
+  UDAIPUR: 'Rajasthan',
+  KOTA: 'Rajasthan',
+  JODHPUR: 'Rajasthan',
+  DELHI: 'Delhi NCR',
+  'NEW DELHI': 'Delhi NCR',
+  GURUGRAM: 'Haryana',
+  FARIDABAD: 'Haryana',
+  NOIDA: 'Uttar Pradesh',
+  LUCKNOW: 'Uttar Pradesh',
+  KANPUR: 'Uttar Pradesh',
+  VARANASI: 'Uttar Pradesh',
+  BENGALURU: 'Karnataka',
+  BANGALORE: 'Karnataka',
+  MYSURU: 'Karnataka',
+  HYDERABAD: 'Telangana',
+  CHENNAI: 'Tamil Nadu',
+  COIMBATORE: 'Tamil Nadu',
+  KOLKATA: 'West Bengal',
+  CHANDIGARH: 'Chandigarh',
+  PATNA: 'Bihar',
+};
+
+export function inferStateFromCity(city: string | null | undefined, explicitState?: string | null): string | null {
+  const cleanExplicit = String(explicitState ?? '').trim();
+  if (cleanExplicit) return cleanExplicit;
+  const key = String(city ?? '').trim().toUpperCase();
+  if (!key) return null;
+  return CITY_TO_STATE_MAP[key] ?? null;
 }
 
 export const IDFC_DEFAULT_BUCKETS: Array<{ bucket_code: string; display_label: string; required_emis: number }> = [
@@ -1124,12 +1207,134 @@ function seedDemoCases() {
     'Harish', 'Meena', 'Arjun', 'Fatima', 'Sandeep', 'Nisha', 'Rohan', 'Geeta',
   ];
   const lastNames = ['Kumar', 'Devi', 'Lal', 'Rao', 'Khan', 'Jain', 'Soni', 'Patil', 'Gupta', 'Yadav'];
-  const feedbackSamples = [
-    { status: 'PROMISE_TO_PAY', text: 'Customer promised EMI payment by 25th of month' },
-    { status: 'CONTACTED', text: 'Spoke on call; requested payment link' },
-    { status: 'NOT_REACHABLE', text: 'Phone switched off on 2 morning attempts' },
-    { status: 'CONTACTED', text: 'Visited residence; family confirmed customer out of station' },
-    { status: 'DISPUTE', text: 'Customer disputed late-fee charges; shared statement' },
+  const feedbackSamples: Array<{
+    status: string;
+    availability: 'Yes' | 'No' | 'Third Party';
+    std: string;
+    ncReason: string | null;
+    fbType: 'Paid' | 'Hold' | 'Release';
+    text: string;
+    ref1Avail: 'Yes' | 'No' | 'Third Party' | null;
+    ref1Std: string | null;
+    ref1Nc: string | null;
+    ref1Text: string | null;
+    ref2Avail: 'Yes' | 'No' | 'Third Party' | null;
+    ref2Std: string | null;
+    ref2Nc: string | null;
+    ref2Text: string | null;
+  }> = [
+    {
+      status: 'PROMISE_TO_PAY',
+      availability: 'Yes',
+      std: 'PTP',
+      ncReason: null,
+      fbType: 'Hold',
+      text: 'Customer promised EMI payment by 25th of month',
+      ref1Avail: null,
+      ref1Std: null,
+      ref1Nc: null,
+      ref1Text: null,
+      ref2Avail: null,
+      ref2Std: null,
+      ref2Nc: null,
+      ref2Text: null,
+    },
+    {
+      status: 'CONTACTED',
+      availability: 'Yes',
+      std: 'CB',
+      ncReason: null,
+      fbType: 'Hold',
+      text: 'Spoke on call; requested payment link callback at 5 PM',
+      ref1Avail: null,
+      ref1Std: null,
+      ref1Nc: null,
+      ref1Text: null,
+      ref2Avail: null,
+      ref2Std: null,
+      ref2Nc: null,
+      ref2Text: null,
+    },
+    {
+      status: 'NOT_REACHABLE',
+      availability: 'No',
+      std: 'Non Contactable',
+      ncReason: 'Switch off',
+      fbType: 'Hold',
+      text: 'Phone switched off on 2 morning attempts',
+      ref1Avail: 'Third Party',
+      ref1Std: 'CB',
+      ref1Nc: null,
+      ref1Text: 'Brother confirmed borrower returns after 7 PM',
+      ref2Avail: 'No',
+      ref2Std: 'RNR',
+      ref2Nc: null,
+      ref2Text: 'REF 2 rang continuously without answer',
+    },
+    {
+      status: 'NOT_REACHABLE',
+      availability: 'No',
+      std: 'RNR',
+      ncReason: null,
+      fbType: 'Hold',
+      text: 'Main mobile rang 3 times, no response',
+      ref1Avail: 'Yes',
+      ref1Std: 'PTP',
+      ref1Nc: null,
+      ref1Text: 'Spouse committed to remind borrower by tomorrow',
+      ref2Avail: 'No',
+      ref2Std: 'Non Contactable',
+      ref2Nc: 'Out of Reach',
+      ref2Text: 'REF 2 number currently out of network coverage',
+    },
+    {
+      status: 'DISPUTE',
+      availability: 'Yes',
+      std: 'Disputed Case',
+      ncReason: null,
+      fbType: 'Hold',
+      text: 'Customer disputed late-fee charges; shared statement',
+      ref1Avail: null,
+      ref1Std: null,
+      ref1Nc: null,
+      ref1Text: null,
+      ref2Avail: null,
+      ref2Std: null,
+      ref2Nc: null,
+      ref2Text: null,
+    },
+    {
+      status: 'CONTACTED',
+      availability: 'Yes',
+      std: 'Paid',
+      ncReason: null,
+      fbType: 'Paid',
+      text: 'Borrower stated UPI payment done; shared reference for verification',
+      ref1Avail: null,
+      ref1Std: null,
+      ref1Nc: null,
+      ref1Text: null,
+      ref2Avail: null,
+      ref2Std: null,
+      ref2Nc: null,
+      ref2Text: null,
+    },
+    {
+      status: 'NOT_REACHABLE',
+      availability: 'No',
+      std: 'Non Contactable',
+      ncReason: 'Switch off',
+      fbType: 'Release',
+      text: 'Main mobile switched off across morning and evening slots',
+      ref1Avail: 'No',
+      ref1Std: 'RNR',
+      ref1Nc: null,
+      ref1Text: 'REF 1 rang continuously with no response',
+      ref2Avail: 'No',
+      ref2Std: 'Non Contactable',
+      ref2Nc: 'Out of Reach',
+      ref2Text: 'REF 2 number out of network coverage; all 3 contacts unreachable',
+    },
   ];
 
   const activeEmployeesByClient: Record<number, number[]> = {
@@ -1209,6 +1414,11 @@ function seedDemoCases() {
     const fbSample = feedbackSamples[i % feedbackSamples.length];
     const hasFb = ownerId !== null || status === 'READY_TO_ASSIGN';
 
+    const ref1Name = `${firstNames[(i + 5) % firstNames.length]} ${lastNames[(i * 2 + 1) % lastNames.length]}`;
+    const ref1Mobile = `97${String(14000000 + i * 317 + Math.floor(rnd() * 70)).padStart(8, '0')}`;
+    const ref2Name = i % 7 === 0 ? null : `${firstNames[(i + 9) % firstNames.length]} ${lastNames[(i * 4 + 2) % lastNames.length]}`;
+    const ref2Mobile = i % 7 === 0 ? null : `96${String(31000000 + i * 523 + Math.floor(rnd() * 70)).padStart(8, '0')}`;
+
     const caseRec: CaseRecord = {
       id: caseId,
       organization_id: 1,
@@ -1216,7 +1426,12 @@ function seedDemoCases() {
       agreement_id: agreementId,
       customer_name: customerName,
       mobile_number: mobile,
+      ref1_name: ref1Name,
+      ref1_mobile: ref1Mobile,
+      ref2_name: ref2Name,
+      ref2_mobile: ref2Mobile,
       city,
+      state: inferStateFromCity(city),
       bucket,
       emi_amount: emiNum.toFixed(2),
       principal_outstanding: posNum.toFixed(2),
@@ -1227,8 +1442,20 @@ function seedDemoCases() {
       case_status: status,
       settlement_status: 'UNSETTLED',
       is_locked: status === 'RESTRICTED',
-      last_feedback_text: hasFb ? `${fbSample.status}: ${fbSample.text}` : null,
+      last_feedback_text: hasFb ? `${fbSample.std}${fbSample.ncReason ? ` (${fbSample.ncReason})` : ''}: ${fbSample.text}` : null,
       last_feedback_at: hasFb ? '2026-12-16T09:15:00.000Z' : null,
+      last_availability: hasFb ? fbSample.availability : null,
+      last_standard_feedback: hasFb ? fbSample.std : null,
+      last_non_contactable_reason: hasFb ? fbSample.ncReason : null,
+      last_feedback_type: hasFb ? fbSample.fbType : null,
+      last_ref1_availability: hasFb ? fbSample.ref1Avail : null,
+      last_ref1_standard_feedback: hasFb ? fbSample.ref1Std : null,
+      last_ref1_non_contactable_reason: hasFb ? fbSample.ref1Nc : null,
+      last_ref1_feedback: hasFb ? fbSample.ref1Text : null,
+      last_ref2_availability: hasFb ? fbSample.ref2Avail : null,
+      last_ref2_standard_feedback: hasFb ? fbSample.ref2Std : null,
+      last_ref2_non_contactable_reason: hasFb ? fbSample.ref2Nc : null,
+      last_ref2_feedback: hasFb ? fbSample.ref2Text : null,
       import_batch_id: 1,
       row_version: 1,
       created_at: createdAt,
@@ -1326,8 +1553,22 @@ function seedDemoCases() {
         case_id: caseId,
         user_id: ownerId ?? eligiblePool[i % eligiblePool.length],
         contact_status: fbSample.status,
-        feedback_code: 'FIELD_VISIT',
+        feedback_code: 'TELECALL_DISPOSITION',
         remarks: fbSample.text,
+        availability: fbSample.availability,
+        standard_feedback: fbSample.std,
+        non_contactable_reason: fbSample.ncReason,
+        detailed_feedback: fbSample.text,
+        ref1_availability: fbSample.ref1Avail,
+        ref1_standard_feedback: fbSample.ref1Std,
+        ref1_non_contactable_reason: fbSample.ref1Nc,
+        ref1_detailed_feedback: fbSample.ref1Text,
+        ref2_availability: fbSample.ref2Avail,
+        ref2_standard_feedback: fbSample.ref2Std,
+        ref2_non_contactable_reason: fbSample.ref2Nc,
+        ref2_detailed_feedback: fbSample.ref2Text,
+        feedback_type: fbSample.fbType,
+        auto_release_request_id: null,
         next_follow_up_at: fbSample.status === 'PROMISE_TO_PAY' ? '2026-12-25T10:00:00.000Z' : null,
         created_at: '2026-12-16T09:15:00.000Z',
       });
@@ -1617,6 +1858,127 @@ function seedDemoPhase4() {
       created_at: '2026-12-19T09:45:00.000Z',
     });
   }
+
+  // 4. Seed historical COMMITTED Allocation Batches backing IST Date-Wise Allocation Ledger
+  const seedHistoricalBatch = (
+    ohFilter: (oh: (typeof store.ownershipHistory)[number]) => boolean,
+    methodCode: AllocationBatchRecord['method_code'],
+    sourceMode: AllocationBatchRecord['source_mode'],
+    committedIso: string
+  ) => {
+    const matchedOh = store.ownershipHistory.filter(ohFilter);
+    if (matchedOh.length === 0) return;
+    const batchId = store.nextAllocationBatchId++;
+    const previewRows: AllocationPreviewRow[] = [];
+    const execAgg = new Map<number, { count: number; posPaise: bigint }>();
+    let totalPosPaise = 0n;
+
+    matchedOh.forEach((oh, idx) => {
+      const c = store.cases.find((row) => row.id === oh.case_id);
+      const u = store.users.find((usr) => usr.id === oh.owner_id);
+      const cl = c ? store.clients.find((cli) => cli.id === c.client_id) : null;
+      if (!c || !u) return;
+      oh.assignment_batch_id = batchId;
+
+      const clean = (c.principal_outstanding || '0').trim();
+      const [w, f = ''] = clean.split('.');
+      const posP = BigInt(w || '0') * 100n + BigInt((f + '00').slice(0, 2));
+      totalPosPaise += posP;
+
+      const cur = execAgg.get(u.id) ?? { count: 0, posPaise: 0n };
+      cur.count += 1;
+      cur.posPaise += posP;
+      execAgg.set(u.id, cur);
+
+      previewRows.push({
+        batch_id: batchId,
+        sequence_order: idx + 1,
+        case_id: c.id,
+        agreement_id: c.agreement_id,
+        customer_name: c.customer_name,
+        client_id: c.client_id,
+        client_name: cl?.name ?? 'Client',
+        executive_id: u.id,
+        executive_name: u.full_name,
+        executive_code: u.employee_code,
+        previous_owner_id: null,
+        group_label: c.bucket,
+        bucket: c.bucket,
+        city: c.city,
+        principal_outstanding: c.principal_outstanding,
+        case_row_version: c.row_version,
+      });
+    });
+
+    const fmtPaise = (p: bigint) => `${(p / 100n).toString()}.${(p % 100n).toString().padStart(2, '0')}`;
+    const execSnaps: AllocationExecutiveSnapshot[] = [];
+    for (const [uid, st] of execAgg.entries()) {
+      const u = store.users.find((usr) => usr.id === uid);
+      if (!u) continue;
+      execSnaps.push({
+        user_id: u.id,
+        full_name: u.full_name,
+        employee_code: u.employee_code,
+        city: u.city,
+        current_cases: 0,
+        new_cases: st.count,
+        projected_cases: st.count,
+        max_cases: u.max_active_cases,
+        current_pos: '0.00',
+        new_pos: fmtPaise(st.posPaise),
+        projected_pos: fmtPaise(st.posPaise),
+        max_pos: u.max_active_pos,
+        capacity_violated: false,
+      });
+    }
+
+    const totalPosStr = fmtPaise(totalPosPaise);
+    store.allocationBatches.push({
+      id: batchId,
+      organization_id: 1,
+      client_id: null,
+      strategy_id: null,
+      source_mode: sourceMode,
+      method_code: methodCode,
+      original_filename: null,
+      status: 'COMMITTED',
+      config_json: { seeded: true },
+      filters_json: null,
+      seed_hex: null,
+      preview_token: `seeded_${batchId}`,
+      case_versions_json: {},
+      total_selected_cases: previewRows.length,
+      total_selected_pos: totalPosStr,
+      allocated_cases_count: previewRows.length,
+      allocated_pos: totalPosStr,
+      unallocated_cases_count: 0,
+      invalid_rows_count: 0,
+      override_capacity_violations: false,
+      allow_reassign_existing: sourceMode === 'MANUAL',
+      imbalance_spread_pos: '0.00',
+      imbalance_cv_pct: 4.5,
+      created_by: 1,
+      committed_by: 1,
+      previewed_at: committedIso,
+      committed_at: committedIso,
+      created_at: committedIso,
+    });
+    store.allocationExecutives.set(batchId, execSnaps);
+    store.allocationPreviewResults.set(batchId, previewRows);
+  };
+
+  seedHistoricalBatch(
+    (oh) => oh.organization_id === 1 && oh.assignment_type === 'SMART_ALLOCATION',
+    'POS_BALANCED',
+    'ENGINE',
+    '2026-10-15T05:00:00.000Z'
+  );
+  seedHistoricalBatch(
+    (oh) => oh.organization_id === 1 && oh.assignment_type === 'MANAGEMENT_REASSIGN',
+    'BUCKET_WISE',
+    'MANUAL',
+    '2026-11-12T06:30:00.000Z'
+  );
 }
 
 function resolveIntervalInStore(
@@ -2391,6 +2753,7 @@ function seedDemoBankingEmiRulesAndTargets() {
       id: store.nextTargetId++,
       organization_id: 1,
       client_id: null,
+      executive_id: null,
       bucket_code: null,
       target_name: 'Mid-Month (10-15 Dec)',
       target_month: '2026-12',
@@ -2407,6 +2770,7 @@ function seedDemoBankingEmiRulesAndTargets() {
       id: store.nextTargetId++,
       organization_id: 1,
       client_id: null,
+      executive_id: null,
       bucket_code: null,
       target_name: '26 Dec Checkpoint',
       target_month: '2026-12',
@@ -2423,6 +2787,7 @@ function seedDemoBankingEmiRulesAndTargets() {
       id: store.nextTargetId++,
       organization_id: 1,
       client_id: null,
+      executive_id: null,
       bucket_code: null,
       target_name: 'Dec Month-End Target',
       target_month: '2026-12',

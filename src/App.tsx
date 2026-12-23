@@ -15,10 +15,12 @@ import { ImportsPage } from './pages/ImportsPage';
 import { LoginPage } from './pages/LoginPage';
 import { ManagementOverviewPage } from './pages/ManagementOverviewPage';
 import { MyCasesPage } from './pages/MyCasesPage';
+import { OwnershipLedgerPage } from './pages/OwnershipLedgerPage';
 import { PaymentsPage } from './pages/PaymentsPage';
 import { ReleasesPage } from './pages/ReleasesPage';
 import { ReassignPaidCasesPage } from './pages/ReassignPaidCasesPage';
 import { ReportsPage } from './pages/ReportsPage';
+import { TelecallingPage } from './pages/TelecallingPage';
 import { TransfersPage } from './pages/TransfersPage';
 
 function AppRoutes() {
@@ -57,6 +59,11 @@ function AppRoutes() {
         <Route path="/my-cases" element={<MyCasesPage />} />
         <Route path="/profile" element={<EmployeeProfilePage />} />
         <Route path="/cases" element={<CasesPage />} />
+        <Route path="/telecalling" element={<TelecallingPage />} />
+        <Route
+          path="/ownership-ledger"
+          element={isManagement ? <OwnershipLedgerPage /> : <Navigate to="/employee" replace />}
+        />
         <Route path="/allocation" element={<AllocationPage />} />
         <Route path="/releases" element={<ReleasesPage />} />
         <Route path="/transfers" element={<TransfersPage />} />

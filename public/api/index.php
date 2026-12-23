@@ -25,6 +25,7 @@ use Mahavtaar\Controllers\DashboardController;
 use Mahavtaar\Controllers\HealthController;
 use Mahavtaar\Controllers\ImportsController;
 use Mahavtaar\Controllers\IntelligenceController;
+use Mahavtaar\Controllers\OwnershipLedgerController;
 use Mahavtaar\Controllers\PaymentsController;
 use Mahavtaar\Controllers\ReassignPaidCasesController;
 use Mahavtaar\Controllers\ReleasesController;
@@ -32,6 +33,7 @@ use Mahavtaar\Controllers\ReportsController;
 use Mahavtaar\Controllers\SavedViewsController;
 use Mahavtaar\Controllers\SearchController;
 use Mahavtaar\Controllers\TargetsController;
+use Mahavtaar\Controllers\TelecallingController;
 use Mahavtaar\Controllers\TransfersController;
 use Mahavtaar\Controllers\UsersController;
 use Mahavtaar\Support\Http;
@@ -85,11 +87,17 @@ try {
     if ($method === 'GET' && $route === '/cases') CasesController::index($pdo);
     if ($method === 'GET' && $route === '/cases/facets') CasesController::facets($pdo);
     if ($method === 'GET' && $route === '/cases/export') CasesController::exportCsv($pdo);
+    if ($method === 'POST' && $route === '/cases/bulk-release') CasesController::bulkRelease($pdo);
+    if ($method === 'POST' && $route === '/cases/bulk-quick-assign') CasesController::bulkQuickAssign($pdo);
     if ($method === 'GET' && preg_match('#^/cases/(\d+)$#', $route, $m) === 1) CasesController::show($pdo, (int)$m[1]);
+    if ($method === 'PATCH' && preg_match('#^/cases/(\d+)$#', $route, $m) === 1) CasesController::update($pdo, (int)$m[1]);
+    if ($method === 'PATCH' && preg_match('#^/cases/(\d+)/contacts$#', $route, $m) === 1) CasesController::updateContacts($pdo, (int)$m[1]);
     if ($method === 'POST' && preg_match('#^/cases/(\d+)/feedback$#', $route, $m) === 1) CasesController::addFeedback($pdo, (int)$m[1]);
+    if ($method === 'GET' && $route === '/telecalling/queue') TelecallingController::queue($pdo);
     if ($method === 'POST' && preg_match('#^/cases/(\d+)/notes$#', $route, $m) === 1) CasesController::addNote($pdo, (int)$m[1]);
     if ($method === 'POST' && preg_match('#^/cases/(\d+)/lock$#', $route, $m) === 1) CasesController::toggleLock($pdo, (int)$m[1], true);
     if ($method === 'POST' && preg_match('#^/cases/(\d+)/unlock$#', $route, $m) === 1) CasesController::toggleLock($pdo, (int)$m[1], false);
+    if ($method === 'POST' && preg_match('#^/cases/(\d+)/hold-action$#', $route, $m) === 1) CasesController::holdAction($pdo, (int)$m[1]);
     if ($method === 'POST' && preg_match('#^/cases/(\d+)/settle$#', $route, $m) === 1) PaymentsController::settleCase($pdo, (int)$m[1]);
     if ($method === 'POST' && preg_match('#^/cases/(\d+)/reopen-settled$#', $route, $m) === 1) ReassignPaidCasesController::reopenSettled($pdo, (int)$m[1]);
 
@@ -110,6 +118,7 @@ try {
 
     // Phase 3: Smart Distribution Engine & Strategies
     if ($method === 'GET' && $route === '/allocations') AllocationsController::index($pdo);
+    if ($method === 'GET' && $route === '/allocations/date-ledger') AllocationsController::dateLedger($pdo);
     if ($method === 'POST' && $route === '/allocations/preview') AllocationsController::previewEngine($pdo);
     if ($method === 'POST' && $route === '/allocations/bulk/preview') AllocationsController::previewBulk($pdo);
     if ($method === 'GET' && $route === '/allocations/bulk/template') AllocationsController::bulkTemplate();
@@ -128,6 +137,7 @@ try {
     if ($method === 'PATCH' && preg_match('#^/release-reasons/(\d+)$#', $route, $m) === 1) ReleasesController::updateReason($pdo, (int)$m[1]);
 
     if ($method === 'GET' && $route === '/releases') ReleasesController::index($pdo);
+    if ($method === 'GET' && $route === '/releases/hub') ReleasesController::hub($pdo);
     if ($method === 'POST' && $route === '/releases') ReleasesController::create($pdo);
     if ($method === 'POST' && $route === '/releases/bulk-approve') ReleasesController::bulkApprove($pdo);
     if ($method === 'GET' && preg_match('#^/releases/(\d+)$#', $route, $m) === 1) ReleasesController::show($pdo, (int)$m[1]);
@@ -172,10 +182,14 @@ try {
     if ($method === 'POST' && $route === '/reassign-paid-cases/preview') ReassignPaidCasesController::preview($pdo);
     if ($method === 'POST' && $route === '/reassign-paid-cases/commit') ReassignPaidCasesController::commit($pdo);
 
-    // Phase 7: Dashboard Hierarchy, Targets, Intelligence & 28 Collection Reports
+    // Phase 7: Dashboard Hierarchy, Targets, Intelligence & 29 Collection Reports
     if ($method === 'GET' && $route === '/dashboard/management') DashboardController::management($pdo);
     if ($method === 'POST' && $route === '/dashboard/reconcile') DashboardController::reconcile($pdo);
     if ($method === 'GET' && $route === '/dashboard/employee') DashboardController::employee($pdo);
+    if ($method === 'GET' && $route === '/ownership/ledger') OwnershipLedgerController::index($pdo);
+    if ($method === 'GET' && $route === '/ownership/ledger/export') OwnershipLedgerController::exportCsv($pdo);
+    if ($method === 'GET' && $route === '/exports/pivot-master.csv') OwnershipLedgerController::exportPivotMasterCsv($pdo);
+    if ($method === 'GET' && $route === '/exports/mis-workbook.xlsx') OwnershipLedgerController::exportMisWorkbookXlsx($pdo);
     if ($method === 'GET' && $route === '/targets') TargetsController::index($pdo);
     if ($method === 'POST' && $route === '/targets') TargetsController::create($pdo);
     if ($method === 'PATCH' && preg_match('#^/targets/(\d+)$#', $route, $m) === 1) TargetsController::update($pdo, (int)$m[1]);
@@ -187,6 +201,7 @@ try {
 
     // M4 Notifications
     if ($method === 'GET' && $route === '/notifications') DashboardController::notifications($pdo);
+    if ($method === 'POST' && $route === '/notifications/read-all') DashboardController::markAllNotificationsRead($pdo);
     if ($method === 'POST' && preg_match('#^/notifications/(\d+)/read$#', $route, $m) === 1) DashboardController::markNotificationRead($pdo, (int)$m[1]);
 
     Http::error(404, 'ROUTE_NOT_FOUND', "Endpoint {$method} /api/v1{$route} was not found.");

@@ -6,13 +6,20 @@ import { Drawer } from '../ui/Drawer';
 import { StatusBadge } from '../ui/StatusBadge';
 import { useToast } from '../ui/Toast';
 import { ApiRequestError, apiRequest, generateIdempotencyKey } from '../../lib/api';
-import type { ClientRecord, MonthlyTargetRecord } from '../../types/domain';
+import type { ClientRecord, MonthlyTargetRecord, UserRecord } from '../../types/domain';
+
+interface ExecutiveOption {
+  id: number;
+  full_name: string;
+  employee_code: string;
+}
 
 interface MonthlyTargetsDrawerProps {
   open: boolean;
   onClose: () => void;
   clients: ClientRecord[];
   buckets: string[];
+  executives?: ExecutiveOption[];
   selectedMonth: string;
   onChanged: () => void;
 }
@@ -34,11 +41,13 @@ export function MonthlyTargetsDrawer({
   onClose,
   clients,
   buckets,
+  executives: propExecutives,
   selectedMonth,
   onChanged,
 }: MonthlyTargetsDrawerProps) {
   const { pushToast } = useToast();
   const [targets, setTargets] = useState<MonthlyTargetRecord[]>([]);
+  const [fetchedExecutives, setFetchedExecutives] = useState<ExecutiveOption[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -51,9 +60,13 @@ export function MonthlyTargetsDrawer({
   const [targetScope, setTargetScope] = useState<'BOTH' | 'MAIN' | 'TEAM'>('BOTH');
   const [clientId, setClientId] = useState('');
   const [bucketCode, setBucketCode] = useState('');
+  const [executiveId, setExecutiveId] = useState('');
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
 
   const [deleteTarget, setDeleteTarget] = useState<MonthlyTargetRecord | null>(null);
+
+  const executiveOptions =
+    propExecutives && propExecutives.length > 0 ? propExecutives : fetchedExecutives;
 
   const resetForm = useCallback(
     (monthOverride?: string) => {
@@ -68,6 +81,7 @@ export function MonthlyTargetsDrawer({
       setTargetScope('BOTH');
       setClientId('');
       setBucketCode('');
+      setExecutiveId('');
       setFormErrors({});
     },
     [selectedMonth]
@@ -77,8 +91,27 @@ export function MonthlyTargetsDrawer({
     if (!open) return;
     setLoading(true);
     try {
-      const res = await apiRequest<MonthlyTargetRecord[]>('/targets');
+      const requests: [
+        ReturnType<typeof apiRequest<MonthlyTargetRecord[]>>,
+        ReturnType<typeof apiRequest<UserRecord[]>> | null,
+      ] = [
+        apiRequest<MonthlyTargetRecord[]>('/targets'),
+        !propExecutives || propExecutives.length === 0
+          ? apiRequest<UserRecord[]>('/users?role=EMPLOYEE&status=ACTIVE&per_page=200')
+          : null,
+      ];
+      const res = await requests[0];
       setTargets(res.data);
+      if (requests[1]) {
+        const usersRes = await requests[1];
+        setFetchedExecutives(
+          (usersRes.data ?? []).map((u) => ({
+            id: u.id,
+            full_name: u.full_name,
+            employee_code: u.employee_code,
+          }))
+        );
+      }
     } catch (err) {
       pushToast({
         kind: 'error',
@@ -88,7 +121,7 @@ export function MonthlyTargetsDrawer({
     } finally {
       setLoading(false);
     }
-  }, [open, pushToast]);
+  }, [open, propExecutives, pushToast]);
 
   useEffect(() => {
     if (open) {
@@ -107,6 +140,7 @@ export function MonthlyTargetsDrawer({
     setTargetScope(t.target_scope);
     setClientId(t.client_id ? String(t.client_id) : '');
     setBucketCode(t.bucket_code ?? '');
+    setExecutiveId(t.executive_id ? String(t.executive_id) : '');
     setFormErrors({});
   };
 
@@ -125,6 +159,7 @@ export function MonthlyTargetsDrawer({
             start_date: startDate,
             end_date: endDate,
             target_scope: targetScope,
+            executive_id: executiveId ? Number(executiveId) : null,
           },
         });
         pushToast({
@@ -143,15 +178,18 @@ export function MonthlyTargetsDrawer({
             target_percentage: Number(targetPercentage),
             start_date: startDate,
             end_date: endDate,
-            target_scope: targetScope,
+            target_scope: executiveId ? 'TEAM' : targetScope,
             client_id: clientId ? Number(clientId) : null,
             bucket_code: bucketCode || null,
+            executive_id: executiveId ? Number(executiveId) : null,
           },
         });
         pushToast({
           kind: 'success',
           title: 'Monthly target created',
-          message: `${res.data.target_name} added to City-priority DRR matrix.`,
+          message: executiveId
+            ? `${res.data.target_name} assigned to ${res.data.executive_name ?? 'executive'}.`
+            : `${res.data.target_name} added to City-priority DRR matrix.`,
           requestId: res.requestId,
         });
       }
@@ -222,7 +260,7 @@ export function MonthlyTargetsDrawer({
         open={open}
         onClose={onClose}
         title="Monthly Collection Targets & DRR Milestones"
-        subtitle="Configure multiple dated targets automatically evaluated across portfolio & every City row"
+        subtitle="Configure portfolio City-priority DRR gates or individual executive targets with daily run-rate tracking"
         widthClass="w-full sm:w-[680px] lg:w-[780px]"
         footer={
           <Button variant="secondary" onClick={onClose}>
@@ -255,7 +293,7 @@ export function MonthlyTargetsDrawer({
                   required
                   value={targetName}
                   onChange={(e) => setTargetName(e.target.value)}
-                  placeholder="e.g. Mid-Month 65% Gate or Month-End 78%"
+                  placeholder="e.g. Mid-Month 65% Gate or Executive Month-End 75%"
                   className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)]"
                 />
                 {formErrors.target_name && (
@@ -340,41 +378,66 @@ export function MonthlyTargetsDrawer({
               </label>
             </div>
 
-            {!editingId && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                  <span className="font-medium">Client Scope (Optional)</span>
-                  <select
-                    value={clientId}
-                    onChange={(e) => setClientId(e.target.value)}
-                    className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)]"
-                  >
-                    <option value="">All Clients</option>
-                    {clients.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} ({c.code})
-                      </option>
-                    ))}
-                  </select>
-                </label>
+            <div className={`grid grid-cols-1 ${editingId ? 'sm:grid-cols-1' : 'sm:grid-cols-3'} gap-3`}>
+              <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                <span className="font-medium">Target Executive (Optional)</span>
+                <select
+                  value={executiveId}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setExecutiveId(val);
+                    if (val) setTargetScope('TEAM');
+                  }}
+                  className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)]"
+                >
+                  <option value="">Portfolio / All Team (Default)</option>
+                  {executiveOptions.map((ex) => (
+                    <option key={ex.id} value={ex.id}>
+                      {ex.full_name} ({ex.employee_code})
+                    </option>
+                  ))}
+                </select>
+                {formErrors.executive_id && (
+                  <span className="text-[11px] text-[var(--status-danger-fg)]">{formErrors.executive_id}</span>
+                )}
+              </label>
 
-                <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
-                  <span className="font-medium">Bucket Scope (Optional)</span>
-                  <select
-                    value={bucketCode}
-                    onChange={(e) => setBucketCode(e.target.value)}
-                    className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)]"
-                  >
-                    <option value="">All Buckets</option>
-                    {buckets.map((b) => (
-                      <option key={b} value={b}>
-                        {b}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-            )}
+              {!editingId && (
+                <>
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    <span className="font-medium">Client Scope (Optional)</span>
+                    <select
+                      value={clientId}
+                      onChange={(e) => setClientId(e.target.value)}
+                      className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)]"
+                    >
+                      <option value="">All Clients</option>
+                      {clients.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.code})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+                    <span className="font-medium">Bucket Scope (Optional)</span>
+                    <select
+                      value={bucketCode}
+                      onChange={(e) => setBucketCode(e.target.value)}
+                      className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-primary)]"
+                    >
+                      <option value="">All Buckets</option>
+                      {buckets.map((b) => (
+                        <option key={b} value={b}>
+                          {b}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </>
+              )}
+            </div>
 
             <div className="flex items-center justify-between pt-1">
               <span className="text-[11px] text-[var(--text-muted)]">
@@ -425,6 +488,16 @@ export function MonthlyTargetsDrawer({
                           {t.target_percentage}%
                         </span>
                         <StatusBadge status={t.is_active ? 'ACTIVE' : 'INACTIVE'} />
+                        {t.executive_id ? (
+                          <span className="px-2 py-0.5 rounded bg-[var(--brand-tint)] text-[var(--brand-primary)] text-[11px] font-medium">
+                            Exec: {t.employee_code ? `${t.employee_code} · ` : ''}
+                            {t.executive_name ?? `#${t.executive_id}`}
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)] text-[11px]">
+                            Portfolio / All Team
+                          </span>
+                        )}
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)] mt-1 flex flex-wrap gap-3 tabular-nums">
                         <span>Month: {t.target_month}</span>

@@ -38,12 +38,17 @@ const TARGET_FIELDS: Array<{
   { key: 'customer_name', label: 'Customer Name', required: true, aliases: ['customer_name', 'customer name', 'name', 'borrower_name'] },
   { key: 'mobile_number', label: 'Mobile Number (10 digits)', required: true, aliases: ['mobile_number', 'mobile', 'phone', 'contact', 'mobile number'] },
   { key: 'city', label: 'City', required: true, aliases: ['city', 'location', 'branch_city'] },
+  { key: 'state', label: 'State (Optional — auto-inferred from City if blank)', required: false, aliases: ['state', 'region', 'province', 'state_name'] },
   { key: 'bucket', label: 'Bucket (DPD)', required: true, aliases: ['bucket', 'dpd_bucket', 'dpd'] },
   { key: 'emi_amount', label: 'EMI Amount', required: true, aliases: ['emi_amount', 'emi', 'emi amount'] },
   { key: 'principal_outstanding', label: 'Principal Outstanding (POS)', required: true, aliases: ['principal_outstanding', 'pos', 'principal outstanding'] },
   { key: 'bcc_pending', label: 'BCC Pending (Bouncing Charges)', required: false, aliases: ['bcc_pending', 'bcc', 'bouncing charges', 'bounce charges', 'bcc pending'] },
   { key: 'penal_pending', label: 'Penal Pending (Penalty Charges)', required: false, aliases: ['penal_pending', 'penal', 'penalty', 'penal charges', 'penalty charges', 'penal pending'] },
   { key: 'approximate_foreclosure_amount', label: 'Approx. Foreclosure (Auto POS+BCC+Penal if blank)', required: false, aliases: ['approximate_foreclosure_amount', 'foreclosure', 'approx foreclosure', 'foreclosure_amount'] },
+  { key: 'ref1_name', label: 'REF 1 Name (Optional)', required: false, aliases: ['ref1_name', 'ref 1 name', 'reference 1 name', 'ref1 contact name', 'reference_1_name'] },
+  { key: 'ref1_mobile', label: 'REF 1 Mobile (10 digits, Optional)', required: false, aliases: ['ref1_mobile', 'ref 1 mobile', 'ref 1 number', 'ref1 number', 'reference 1 mobile', 'ref1_phone'] },
+  { key: 'ref2_name', label: 'REF 2 Name (Optional)', required: false, aliases: ['ref2_name', 'ref 2 name', 'reference 2 name', 'ref2 contact name', 'reference_2_name'] },
+  { key: 'ref2_mobile', label: 'REF 2 Mobile (10 digits, Optional)', required: false, aliases: ['ref2_mobile', 'ref 2 mobile', 'ref 2 number', 'ref2 number', 'reference 2 mobile', 'ref2_phone'] },
 ];
 
 function guessColumnMapping(headers: string[]): Record<string, string> {
@@ -485,7 +490,7 @@ export function ImportsPage() {
                   Select a CSV or TSV file exported from Excel
                 </div>
                 <div className="text-[12px] text-[var(--text-muted)]">
-                  Required: Agreement ID, Customer Name, Mobile (10 digits), City, Bucket, EMI, POS · Optional: BCC Pending, Penal Pending (Approx. Foreclosure auto-computes POS + BCC + Penal if blank)
+                  Required: Agreement ID, Customer Name, Mobile (10 digits), City, Bucket, EMI, POS · Optional: BCC Pending, Penal Pending, Approx. Foreclosure, REF 1 Name/Mobile, REF 2 Name/Mobile
                 </div>
                 <label className="mt-2">
                   <input
@@ -514,7 +519,7 @@ export function ImportsPage() {
                   rows={5}
                   value={rawText}
                   onChange={(e) => parseText(fileName || 'pasted_master.csv', e.target.value)}
-                  placeholder="agreement_id,customer_name,mobile_number,city,bucket,emi_amount,principal_outstanding,bcc_pending,penal_pending,approximate_foreclosure_amount"
+                  placeholder="agreement_id,customer_name,mobile_number,city,bucket,emi_amount,principal_outstanding,bcc_pending,penal_pending,approximate_foreclosure_amount,ref1_name,ref1_mobile,ref2_name,ref2_mobile"
                   className="focus-ring w-full px-3 py-2 text-[12px] font-mono rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
                 />
               </div>

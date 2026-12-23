@@ -5,6 +5,7 @@ import {
   Download,
   ExternalLink,
   FileBarChart2,
+  FileSpreadsheet,
   Filter,
   RefreshCw,
   Search,
@@ -71,6 +72,8 @@ export function ReportsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [exportingPivot, setExportingPivot] = useState(false);
+  const [exportingXlsx, setExportingXlsx] = useState(false);
 
   useEffect(() => {
     setSearchInput(qParam);
@@ -191,6 +194,66 @@ export function ReportsPage() {
       });
     } finally {
       setExporting(false);
+    }
+  };
+
+  const handleExportPivotCsv = async () => {
+    setExportingPivot(true);
+    try {
+      const q = new URLSearchParams();
+      if (effectiveClientId) q.set('client_id', effectiveClientId);
+      if (bucket) q.set('bucket', bucket);
+      if (city) q.set('city', city);
+      if (dateFrom) q.set('date_from', dateFrom);
+      if (dateTo) q.set('date_to', dateTo);
+
+      const reqId = await downloadAuthenticatedFile(
+        `/exports/pivot-master.csv${q.toString() ? `?${q.toString()}` : ''}`,
+        'mahavtaar_pivot_master.csv'
+      );
+      pushToast({
+        kind: 'success',
+        title: 'Pivot Master CSV exported',
+        message: 'Plain-number Excel PivotTable dataset downloaded.',
+        requestId: reqId,
+      });
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: err instanceof ApiRequestError ? err.message : 'Pivot CSV export failed.',
+      });
+    } finally {
+      setExportingPivot(false);
+    }
+  };
+
+  const handleExportMisWorkbook = async () => {
+    setExportingXlsx(true);
+    try {
+      const q = new URLSearchParams();
+      if (effectiveClientId) q.set('client_id', effectiveClientId);
+      if (bucket) q.set('bucket', bucket);
+      if (city) q.set('city', city);
+      if (dateFrom) q.set('date_from', dateFrom);
+      if (dateTo) q.set('date_to', dateTo);
+
+      const reqId = await downloadAuthenticatedFile(
+        `/exports/mis-workbook.xlsx${q.toString() ? `?${q.toString()}` : ''}`,
+        `mahavtaar_mis_workbook_${new Date().toISOString().slice(0, 10)}.xlsx`
+      );
+      pushToast({
+        kind: 'success',
+        title: 'Multi-sheet Excel MIS workbook downloaded',
+        message: '5 worksheets exported (Summary, City, Executive Scorecard, Feedback Categories, Master Data).',
+        requestId: reqId,
+      });
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: err instanceof ApiRequestError ? err.message : 'Excel workbook export failed.',
+      });
+    } finally {
+      setExportingXlsx(false);
     }
   };
 
@@ -340,8 +403,8 @@ export function ReportsPage() {
             Collection Reports Hub
           </h1>
           <p className="text-[13px] text-[var(--text-muted)] mt-1 mb-0">
-            All 28 operational, allocation, timestamp-attribution, EMI resolution, reassignment &amp; governance reports ·
-            DAC, ECS &amp; SPECIAL columns never combined
+            All 29 operational, allocation, timestamp-attribution, EMI resolution, reassignment, ownership &amp; Excel
+            Pivot reports · DAC, ECS &amp; SPECIAL columns never combined
           </p>
         </div>
 
@@ -354,6 +417,24 @@ export function ReportsPage() {
             iconLeft={<RefreshCw className="w-3.5 h-3.5" />}
           >
             Refresh
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={handleExportPivotCsv}
+            loading={exportingPivot}
+            iconLeft={<Download className="w-3.5 h-3.5" />}
+          >
+            Export Pivot Master CSV
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={handleExportMisWorkbook}
+            loading={exportingXlsx}
+            iconLeft={<FileSpreadsheet className="w-3.5 h-3.5" />}
+          >
+            Export Excel (.xlsx)
           </Button>
           <Button
             variant="primary"

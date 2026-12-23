@@ -183,12 +183,12 @@ final class AllocationEngine
         $eligibleCases = [];
         $excludedCases = [];
         foreach ($sortedCases as $c) {
-            if ((int)$c['is_locked'] === 1 || $c['case_status'] === 'RESTRICTED') {
-                $excludedCases[] = ['case' => $c, 'reason_code' => 'CASE_LOCKED', 'reason' => 'Case is locked/restricted.'];
-                continue;
-            }
             if ($c['case_status'] === 'ALREADY_PAID' || $c['settlement_status'] === 'CONFIRMED_SETTLED') {
                 $excludedCases[] = ['case' => $c, 'reason_code' => 'CASE_SETTLED', 'reason' => 'Case is already paid or settled.'];
+                continue;
+            }
+            if ((int)$c['is_locked'] === 1 || $c['case_status'] === 'RESTRICTED') {
+                $excludedCases[] = ['case' => $c, 'reason_code' => 'CASE_LOCKED', 'reason' => 'Case is locked/restricted.'];
                 continue;
             }
             if ($c['case_status'] === 'RELEASE_REQUESTED') {
@@ -504,11 +504,22 @@ final class AllocationEngine
             ];
         }
 
+        $skippedPaidCount = 0;
+        $skippedPaidPosPaise = 0;
+        foreach ($excludedCases as $ex) {
+            if (($ex['reason_code'] ?? '') === 'CASE_SETTLED') {
+                $skippedPaidCount++;
+                $skippedPaidPosPaise += self::toPaise((string)($ex['case']['principal_outstanding'] ?? '0.00'));
+            }
+        }
+
         return [
             'seed_hex' => $seedHex,
             'assignments' => $assignments,
             'excluded' => $excludedCases,
             'unallocated' => $unallocated,
+            'skipped_paid_count' => $skippedPaidCount,
+            'skipped_paid_pos' => self::paiseToDecimal($skippedPaidPosPaise),
             'executives' => $execSummary,
             'has_capacity_violation' => $hasCapacityViolation,
             'imbalance_spread_pos' => self::paiseToDecimal($spreadPaise),

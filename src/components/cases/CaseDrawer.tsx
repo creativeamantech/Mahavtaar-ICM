@@ -6,9 +6,7 @@ import {
   Copy,
   IndianRupee,
   Lock,
-  MessageSquarePlus,
   Phone,
-  RotateCcw,
   Send,
   ShieldCheck,
   Unlock,
@@ -17,6 +15,11 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { ApiRequestError, apiRequest, generateIdempotencyKey } from '../../lib/api';
+import {
+  buildTelHref,
+  buildWhatsAppHref,
+  canSendWhatsAppReminder,
+} from '../../lib/contactActions';
 import { formatINR, formatISTDateTime, getInitials } from '../../lib/format';
 import type {
   CaseDetailResponse,
@@ -27,9 +30,9 @@ import type {
 import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { Drawer } from '../ui/Drawer';
-import { SelectInput } from '../ui/FormFields';
 import { StatusBadge } from '../ui/StatusBadge';
 import { useToast } from '../ui/Toast';
+import { StructuredFeedbackForm } from './StructuredFeedbackForm';
 
 export interface CaseDrawerProps {
   caseId: number | null;
@@ -75,12 +78,6 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState('overview');
 
-  // Feedback form
-  const [contactStatus, setContactStatus] = useState('CONTACTED');
-  const [remarks, setRemarks] = useState('');
-  const [followUp, setFollowUp] = useState('');
-  const [submittingFb, setSubmittingFb] = useState(false);
-
   // Notes form
   const [noteText, setNoteText] = useState('');
   const [noteVisibility, setNoteVisibility] = useState<'ALL_AUTHORIZED' | 'MANAGEMENT_ONLY'>('ALL_AUTHORIZED');
@@ -115,6 +112,11 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
   const [reopenOpen, setReopenOpen] = useState(false);
   const [reopenReason, setReopenReason] = useState('');
 
+  // Inline geo state editing (Management only)
+  const [editingState, setEditingState] = useState(false);
+  const [stateInput, setStateInput] = useState('');
+  const [savingState, setSavingState] = useState(false);
+
   const loadDetail = useCallback(async () => {
     if (!caseId) return;
     setLoading(true);
@@ -142,6 +144,7 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
       setTrReason('');
       setDirectExecId('');
       setDirectReason('');
+      setEditingState(false);
       loadDetail();
     } else {
       setDetail(null);
@@ -196,30 +199,33 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
     }
   };
 
-  const handleFeedbackSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!detail || !remarks.trim()) return;
-    setSubmittingFb(true);
+  const handleSaveState = async () => {
+    if (!detail || !isManagement) return;
+    setSavingState(true);
     try {
-      const res = await apiRequest(`/cases/${detail.case.id}/feedback`, {
-        method: 'POST',
-        body: {
-          contact_status: contactStatus,
-          remarks: remarks.trim(),
-          next_follow_up_at: followUp ? new Date(followUp).toISOString() : null,
-        },
+      const res = await apiRequest(`/cases/${detail.case.id}`, {
+        method: 'PATCH',
+        body: { state: stateInput.trim() || null },
       });
-      setRemarks('');
-      setFollowUp('');
-      pushToast({ kind: 'success', title: 'Feedback recorded', requestId: res.requestId });
+      pushToast({
+        kind: 'success',
+        title: 'Case state updated',
+        requestId: res.requestId,
+      });
+      setEditingState(false);
       await loadDetail();
       onUpdated?.();
     } catch (err) {
       if (err instanceof ApiRequestError) {
-        pushToast({ kind: 'error', title: 'Could not save feedback', message: err.message, requestId: err.requestId });
+        pushToast({
+          kind: 'error',
+          title: 'Could not update state',
+          message: err.message,
+          requestId: err.requestId,
+        });
       }
     } finally {
-      setSubmittingFb(false);
+      setSavingState(false);
     }
   };
 
@@ -590,37 +596,134 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
 
           {/* Contact & Quick Actions */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="p-3.5 rounded-[8px] border border-[var(--border-default)]">
-              <div className="text-[12px] text-[var(--text-muted)]">Customer &amp; Contact</div>
-              <div className="text-[15px] font-semibold text-[var(--text-primary)] mt-0.5">
-                {c.customer_name}
+            <div className="p-3.5 rounded-[8px] border border-[var(--border-default)] flex flex-col gap-2">
+              <div>
+                <div className="text-[12px] text-[var(--text-muted)]">Customer &amp; 3-Contact Directory</div>
+                <div className="text-[15px] font-semibold text-[var(--text-primary)] mt-0.5">
+                  {c.customer_name}
+                </div>
+                <div className="text-[13px] font-mono text-[var(--text-secondary)] mt-0.5">
+                  Main: +91 {c.mobile_number}
+                </div>
               </div>
-              <div className="text-[13px] font-mono text-[var(--text-secondary)] mt-0.5">
-                +91 {c.mobile_number}
+              <div className="flex flex-wrap items-center gap-2">
+                {buildTelHref(c.mobile_number) && (
+                  <a
+                    href={buildTelHref(c.mobile_number)!}
+                    className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                  >
+                    <Phone className="w-3.5 h-3.5" aria-hidden="true" /> Call
+                  </a>
+                )}
+                {buildWhatsAppHref(c) ? (
+                  <a
+                    href={buildWhatsAppHref(c)!}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="Open pre-filled WhatsApp payment reminder"
+                    className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                  >
+                    <Send className="w-3.5 h-3.5" aria-hidden="true" /> WhatsApp Reminder
+                  </a>
+                ) : (
+                  <span
+                    title={canSendWhatsAppReminder(c).reason ?? 'WhatsApp unavailable'}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-subtle)] text-[12px] text-[var(--text-muted)] opacity-60 cursor-not-allowed"
+                  >
+                    <Send className="w-3.5 h-3.5" aria-hidden="true" /> WA Disabled
+                  </span>
+                )}
               </div>
-              <div className="flex items-center gap-2 mt-3">
-                <a
-                  href={`tel:+91${c.mobile_number}`}
-                  className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
-                >
-                  <Phone className="w-3.5 h-3.5" aria-hidden="true" /> Call
-                </a>
-                <a
-                  href={`https://wa.me/91${c.mobile_number}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
-                >
-                  <Send className="w-3.5 h-3.5" aria-hidden="true" /> WhatsApp
-                </a>
+              <div className="pt-2 border-t border-[var(--border-default)] text-[12px] text-[var(--text-secondary)] flex flex-col gap-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span>
+                    <span className="text-[var(--text-muted)]">REF 1:</span>{' '}
+                    {c.ref1_name || c.ref1_mobile ? (
+                      <span className="font-mono">
+                        {c.ref1_name ?? 'Unnamed'} · {c.ref1_mobile ? `+91 ${c.ref1_mobile}` : 'No mobile'}
+                      </span>
+                    ) : (
+                      <span className="text-[var(--text-muted)]">Not added</span>
+                    )}
+                  </span>
+                  {buildTelHref(c.ref1_mobile) && (
+                    <a
+                      href={buildTelHref(c.ref1_mobile)!}
+                      className="focus-ring inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--border-default)] text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                    >
+                      <Phone className="w-3 h-3" aria-hidden="true" /> Call
+                    </a>
+                  )}
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span>
+                    <span className="text-[var(--text-muted)]">REF 2:</span>{' '}
+                    {c.ref2_name || c.ref2_mobile ? (
+                      <span className="font-mono">
+                        {c.ref2_name ?? 'Unnamed'} · {c.ref2_mobile ? `+91 ${c.ref2_mobile}` : 'No mobile'}
+                      </span>
+                    ) : (
+                      <span className="text-[var(--text-muted)]">Not added</span>
+                    )}
+                  </span>
+                  {buildTelHref(c.ref2_mobile) && (
+                    <a
+                      href={buildTelHref(c.ref2_mobile)!}
+                      className="focus-ring inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--border-default)] text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                    >
+                      <Phone className="w-3 h-3" aria-hidden="true" /> Call
+                    </a>
+                  )}
+                </div>
               </div>
             </div>
 
             <div className="p-3.5 rounded-[8px] border border-[var(--border-default)] flex flex-col justify-between">
               <div className="grid grid-cols-2 gap-3 text-[13px]">
                 <div>
-                  <span className="text-[12px] text-[var(--text-muted)] block">City</span>
+                  <span className="text-[12px] text-[var(--text-muted)] block">City &amp; State</span>
                   <span className="font-medium text-[var(--text-primary)]">{c.city}</span>
+                  {editingState && isManagement ? (
+                    <div className="mt-1 flex items-center gap-1.5">
+                      <input
+                        value={stateInput}
+                        onChange={(e) => setStateInput(e.target.value)}
+                        placeholder="e.g. Madhya Pradesh"
+                        className="focus-ring w-full min-h-[28px] px-2 text-[12px] rounded border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingState}
+                        onClick={handleSaveState}
+                        className="px-2 py-1 text-[11px] font-medium rounded bg-[var(--brand-primary)] text-[var(--brand-on-primary)] cursor-pointer shrink-0"
+                      >
+                        {savingState ? '…' : 'Save'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingState(false)}
+                        className="px-1.5 py-1 text-[11px] text-[var(--text-muted)] hover:underline cursor-pointer shrink-0"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                      <span>{c.state ?? 'Unmapped'}</span>
+                      {isManagement && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStateInput(c.state ?? '');
+                            setEditingState(true);
+                          }}
+                          className="text-[11px] text-[var(--brand-primary)] hover:underline cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <div>
                   <span className="text-[12px] text-[var(--text-muted)] block">Bucket</span>
@@ -744,10 +847,37 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
 
           {/* Latest Feedback & Metadata */}
           <div className="text-[13px] border border-[var(--border-default)] rounded-[8px] p-4 flex flex-col gap-2">
-            <div className="text-[12px] font-semibold text-[var(--text-muted)]">Latest Feedback</div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[12px] font-semibold text-[var(--text-muted)]">Latest Structured Feedback</div>
+              {c.last_standard_feedback && (
+                <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                  {c.last_standard_feedback}
+                  {c.last_non_contactable_reason ? ` · ${c.last_non_contactable_reason}` : ''}
+                  {c.last_availability ? ` · Avail: ${c.last_availability}` : ''}
+                  {c.last_feedback_type ? ` · Type: ${c.last_feedback_type}` : ''}
+                </div>
+              )}
+            </div>
             <div className="text-[var(--text-primary)]">
               {c.last_feedback_text ?? 'No feedback recorded yet.'}
             </div>
+            {(c.last_ref1_standard_feedback || c.last_ref2_standard_feedback) && (
+              <div className="text-[12px] text-[var(--text-secondary)]">
+                {c.last_ref1_standard_feedback && (
+                  <span>
+                    REF 1: {c.last_ref1_standard_feedback}
+                    {c.last_ref1_non_contactable_reason ? ` (${c.last_ref1_non_contactable_reason})` : ''}
+                  </span>
+                )}
+                {c.last_ref1_standard_feedback && c.last_ref2_standard_feedback && ' · '}
+                {c.last_ref2_standard_feedback && (
+                  <span>
+                    REF 2: {c.last_ref2_standard_feedback}
+                    {c.last_ref2_non_contactable_reason ? ` (${c.last_ref2_non_contactable_reason})` : ''}
+                  </span>
+                )}
+              </div>
+            )}
             <div className="text-[12px] text-[var(--text-muted)] pt-2 border-t border-[var(--border-default)] flex flex-wrap justify-between gap-2">
               <span>Record version: v{c.row_version}</span>
               <span>Updated: {formatISTDateTime(c.updated_at)}</span>
@@ -1048,82 +1178,66 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
         </div>
       )}
 
-      {!loading && detail && activeTab === 'feedback' && (
+      {!loading && detail && c && activeTab === 'feedback' && (
         <div className="flex flex-col gap-5">
-          {/* Add Feedback Form */}
-          <form onSubmit={handleFeedbackSubmit} className="p-4 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)] flex flex-col gap-3">
-            <div className="text-[13px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
-              <MessageSquarePlus className="w-4 h-4" aria-hidden="true" />
-              Record Customer Feedback
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <SelectInput
-                id="fb-status"
-                label="Contact Outcome"
-                required
-                value={contactStatus}
-                onChange={(e) => setContactStatus(e.target.value)}
-              >
-                <option value="CONTACTED">Contacted</option>
-                <option value="PROMISE_TO_PAY">Promise to Pay</option>
-                <option value="NOT_REACHABLE">Not Reachable</option>
-                <option value="WRONG_NUMBER">Wrong Number</option>
-                <option value="DISPUTE">Customer Dispute</option>
-                <option value="REFUSED">Refused</option>
-                <option value="OTHER">Other</option>
-              </SelectInput>
-              <div className="flex flex-col gap-1.5">
-                <label htmlFor="fb-followup" className="text-[13px] font-medium text-[var(--text-secondary)]">
-                  Next Follow-up (Optional)
-                </label>
-                <input
-                  id="fb-followup"
-                  type="datetime-local"
-                  value={followUp}
-                  onChange={(e) => setFollowUp(e.target.value)}
-                  className="focus-ring min-h-[40px] px-3 py-2 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-                />
-              </div>
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="fb-remarks" className="text-[13px] font-medium text-[var(--text-secondary)]">
-                Remarks *
-              </label>
-              <textarea
-                id="fb-remarks"
-                required
-                rows={2}
-                value={remarks}
-                onChange={(e) => setRemarks(e.target.value)}
-                placeholder="Enter clear visit/call outcome…"
-                className="focus-ring px-3 py-2 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-              />
-            </div>
-            <div className="flex justify-end">
-              <Button type="submit" variant="primary" size="sm" loading={submittingFb}>
-                Save Feedback
-              </Button>
-            </div>
-          </form>
+          {/* Structured 3-Contact Feedback Form */}
+          <StructuredFeedbackForm
+            caseRecord={c}
+            onContactsUpdated={async () => {
+              await loadDetail();
+              onUpdated?.();
+            }}
+            onSaved={async (result) => {
+              if (result.feedback.auto_release_status === 'OPENED') {
+                notifyQueuesUpdated();
+              }
+              await loadDetail();
+              onUpdated?.();
+            }}
+          />
 
           {/* Feedback Timeline */}
           <div className="flex flex-col gap-2">
-            <div className="text-[12px] font-semibold text-[var(--text-muted)]">Feedback History</div>
+            <div className="text-[12px] font-semibold text-[var(--text-muted)]">
+              3-Contact Feedback History ({detail.feedback.length})
+            </div>
             {detail.feedback.length === 0 ? (
               <p className="text-[13px] text-[var(--text-muted)] m-0">No feedback recorded yet.</p>
             ) : (
               detail.feedback.map((f) => (
-                <div key={f.id} className="p-3 rounded-[8px] border border-[var(--border-default)] text-[13px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-[var(--text-primary)]">{f.contact_status}</span>
+                <div key={f.id} className="p-3 rounded-[8px] border border-[var(--border-default)] text-[13px] flex flex-col gap-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {f.standard_feedback ?? f.contact_status}
+                      {f.non_contactable_reason ? ` · ${f.non_contactable_reason}` : ''}
+                      {f.availability ? ` · Avail: ${f.availability}` : ''}
+                      {f.feedback_type ? ` · Type: ${f.feedback_type}` : ''}
+                    </span>
                     <span className="text-[12px] text-[var(--text-muted)] tabular-nums">
                       {formatISTDateTime(f.created_at)}
                     </span>
                   </div>
-                  <p className="my-1 text-[var(--text-secondary)]">{f.remarks}</p>
+                  <p className="my-0 text-[var(--text-secondary)]">{f.detailed_feedback ?? f.remarks}</p>
+                  {(f.ref1_standard_feedback || f.ref2_standard_feedback) && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1.5 text-[12px] text-[var(--text-muted)] border-t border-[var(--border-default)]">
+                      <div>
+                        <strong className="text-[var(--text-secondary)]">REF 1:</strong>{' '}
+                        {f.ref1_standard_feedback
+                          ? `${f.ref1_availability ?? ''} · ${f.ref1_standard_feedback}${f.ref1_non_contactable_reason ? ` (${f.ref1_non_contactable_reason})` : ''} — ${f.ref1_detailed_feedback ?? ''}`
+                          : '—'}
+                      </div>
+                      <div>
+                        <strong className="text-[var(--text-secondary)]">REF 2:</strong>{' '}
+                        {f.ref2_standard_feedback
+                          ? `${f.ref2_availability ?? ''} · ${f.ref2_standard_feedback}${f.ref2_non_contactable_reason ? ` (${f.ref2_non_contactable_reason})` : ''} — ${f.ref2_detailed_feedback ?? ''}`
+                          : '—'}
+                      </div>
+                    </div>
+                  )}
                   <div className="text-[11px] text-[var(--text-muted)]">
                     By {f.user_name} ({f.employee_code})
                     {f.next_follow_up_at ? ` · Follow-up: ${formatISTDateTime(f.next_follow_up_at)}` : ''}
+                    {f.auto_release_request_id ? ` · Auto Release Request #${f.auto_release_request_id}` : ''}
                   </div>
                 </div>
               ))

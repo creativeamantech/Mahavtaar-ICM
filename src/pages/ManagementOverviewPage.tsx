@@ -8,9 +8,12 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Download,
   ExternalLink,
   FileBarChart2,
+  FileSpreadsheet,
   Filter,
+  History,
   IndianRupee,
   Layers,
   RefreshCw,
@@ -31,8 +34,15 @@ import { useToast } from '../components/ui/Toast';
 import { BankingPerformanceSection } from '../components/banking/BankingPerformanceSection';
 import { ClientBucketRulesDrawer } from '../components/banking/ClientBucketRulesDrawer';
 import { MonthlyTargetsDrawer } from '../components/banking/MonthlyTargetsDrawer';
+import { FeedbackAnalyticsSection } from '../components/cases/FeedbackAnalyticsSection';
+import { BucketCityMatrix } from '../components/dashboard/BucketCityMatrix';
 import { useAuth } from '../context/AuthContext';
-import { ApiRequestError, apiRequest, generateIdempotencyKey } from '../lib/api';
+import {
+  ApiRequestError,
+  apiRequest,
+  downloadAuthenticatedFile,
+  generateIdempotencyKey,
+} from '../lib/api';
 import { formatCount, formatINR, formatINRCompact, formatISTDateTime } from '../lib/format';
 import type {
   ClientRecord,
@@ -45,6 +55,7 @@ import type {
 } from '../types/domain';
 
 type DrillLevel = 'AUTO' | 'ASSIGNMENT' | 'BUCKET' | 'CITY' | 'EXECUTIVE' | 'PAYMENT_STATE' | 'AGREEMENTS';
+type OverviewTab = 'summary' | 'cities' | 'executives' | 'feedback' | 'hierarchy' | 'targets';
 
 function getCurrentIstMonth(): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -85,6 +96,8 @@ export function ManagementOverviewPage() {
   const assignmentState = (searchParams.get('assignment_state') ?? 'ALL').toUpperCase();
   const bucket = searchParams.get('bucket') ?? '';
   const city = searchParams.get('city') ?? '';
+  const stateFilter = searchParams.get('state') ?? '';
+  const caseStatus = searchParams.get('case_status') ?? '';
   // Executive filter ONLY applies when assignment_state === 'ASSIGNED'
   const executiveId = assignmentState === 'ASSIGNED' ? searchParams.get('executive_id') ?? '' : '';
   const paymentState = (searchParams.get('payment_state') ?? 'ALL').toUpperCase();
@@ -93,12 +106,23 @@ export function ManagementOverviewPage() {
   const drillLevel = (searchParams.get('drill_level') ?? 'AUTO').toUpperCase() as DrillLevel;
   const sortBy = (searchParams.get('sort_by') ?? 'pos_desc') as DashboardSortBy;
   const targetMonth = searchParams.get('target_month') ?? getCurrentIstMonth();
+  const rawTab = (searchParams.get('tab') ?? 'summary').toLowerCase();
+  const activeTab: OverviewTab =
+    rawTab === 'cities' ||
+    rawTab === 'executives' ||
+    rawTab === 'feedback' ||
+    rawTab === 'hierarchy' ||
+    rawTab === 'targets'
+      ? rawTab
+      : 'summary';
 
   const [dashboard, setDashboard] = useState<ManagementDashboardResponse | null>(null);
   const [insights, setInsights] = useState<IntelligenceInsight[]>([]);
   const [clients, setClients] = useState<ClientRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [insightsLoading, setInsightsLoading] = useState(true);
+  const [exportingPivot, setExportingPivot] = useState(false);
+  const [exportingXlsx, setExportingXlsx] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Banking Rules & Monthly Targets Drawers
@@ -162,6 +186,8 @@ export function ManagementOverviewPage() {
       }
       if (bucket) p.set('bucket', bucket);
       if (city) p.set('city', city);
+      if (stateFilter) p.set('state', stateFilter);
+      if (caseStatus) p.set('case_status', caseStatus);
       if (assignmentState === 'ASSIGNED' && executiveId) p.set('owner_id', executiveId);
       if (
         paymentState === 'PAID' ||
@@ -181,7 +207,7 @@ export function ManagementOverviewPage() {
       const qs = p.toString();
       return qs ? `/cases?${qs}` : '/cases';
     },
-    [effectiveClientId, assignmentState, bucket, city, executiveId, paymentState]
+    [effectiveClientId, assignmentState, bucket, city, stateFilter, caseStatus, executiveId, paymentState]
   );
 
   const loadDashboard = useCallback(async () => {
@@ -193,6 +219,8 @@ export function ManagementOverviewPage() {
       if (assignmentState !== 'ALL') q.set('assignment_state', assignmentState);
       if (bucket) q.set('bucket', bucket);
       if (city) q.set('city', city);
+      if (stateFilter) q.set('state', stateFilter);
+      if (caseStatus) q.set('case_status', caseStatus);
       if (assignmentState === 'ASSIGNED' && executiveId) q.set('executive_id', executiveId);
       if (paymentState !== 'ALL') q.set('payment_state', paymentState);
       if (dateFrom) q.set('date_from', dateFrom);
@@ -215,6 +243,8 @@ export function ManagementOverviewPage() {
     assignmentState,
     bucket,
     city,
+    stateFilter,
+    caseStatus,
     executiveId,
     paymentState,
     dateFrom,
@@ -275,6 +305,77 @@ export function ManagementOverviewPage() {
     }
   };
 
+  const handleExportPivotCsv = async () => {
+    setExportingPivot(true);
+    try {
+      const q = new URLSearchParams();
+      if (effectiveClientId) q.set('client_id', effectiveClientId);
+      if (assignmentState !== 'ALL') q.set('assignment_state', assignmentState);
+      if (bucket) q.set('bucket', bucket);
+      if (city) q.set('city', city);
+      if (stateFilter) q.set('state', stateFilter);
+      if (caseStatus) q.set('case_status', caseStatus);
+      if (assignmentState === 'ASSIGNED' && executiveId) q.set('executive_id', executiveId);
+      if (paymentState !== 'ALL') q.set('payment_state', paymentState);
+      if (dateFrom) q.set('date_from', dateFrom);
+      if (dateTo) q.set('date_to', dateTo);
+
+      const reqId = await downloadAuthenticatedFile(
+        `/exports/pivot-master.csv${q.toString() ? `?${q.toString()}` : ''}`,
+        `mahavtaar_pivot_master_${targetMonth}.csv`
+      );
+      pushToast({
+        kind: 'success',
+        title: 'Pivot Master CSV downloaded',
+        message: 'Plain-number Excel PivotTable dataset exported.',
+        requestId: reqId,
+      });
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: err instanceof ApiRequestError ? err.message : 'Pivot CSV export failed.',
+      });
+    } finally {
+      setExportingPivot(false);
+    }
+  };
+
+  const handleExportMisWorkbook = async () => {
+    setExportingXlsx(true);
+    try {
+      const q = new URLSearchParams();
+      if (effectiveClientId) q.set('client_id', effectiveClientId);
+      if (assignmentState !== 'ALL') q.set('assignment_state', assignmentState);
+      if (bucket) q.set('bucket', bucket);
+      if (city) q.set('city', city);
+      if (stateFilter) q.set('state', stateFilter);
+      if (caseStatus) q.set('case_status', caseStatus);
+      if (assignmentState === 'ASSIGNED' && executiveId) q.set('executive_id', executiveId);
+      if (paymentState !== 'ALL') q.set('payment_state', paymentState);
+      if (dateFrom) q.set('date_from', dateFrom);
+      if (dateTo) q.set('date_to', dateTo);
+      if (targetMonth) q.set('target_month', targetMonth);
+
+      const reqId = await downloadAuthenticatedFile(
+        `/exports/mis-workbook.xlsx${q.toString() ? `?${q.toString()}` : ''}`,
+        `mahavtaar_mis_workbook_${targetMonth}.xlsx`
+      );
+      pushToast({
+        kind: 'success',
+        title: 'Multi-sheet Excel MIS workbook downloaded',
+        message: '5 worksheets exported (Summary, City, Executive Scorecard, Feedback Categories, Master Data).',
+        requestId: reqId,
+      });
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: err instanceof ApiRequestError ? err.message : 'Excel workbook export failed.',
+      });
+    } finally {
+      setExportingXlsx(false);
+    }
+  };
+
   const kpis = dashboard?.kpis;
   const activeReconciliation = reconcileResult ?? dashboard?.reconciliation ?? null;
 
@@ -283,6 +384,8 @@ export function ManagementOverviewPage() {
       assignmentState !== 'ALL' ||
       bucket ||
       city ||
+      stateFilter ||
+      caseStatus ||
       executiveId ||
       paymentState !== 'ALL' ||
       dateFrom ||
@@ -456,6 +559,32 @@ export function ManagementOverviewPage() {
           <Button
             variant="secondary"
             size="sm"
+            onClick={() => navigate('/ownership-ledger')}
+            iconLeft={<History className="w-3.5 h-3.5" />}
+          >
+            Ownership Ledger
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={handleExportPivotCsv}
+            loading={exportingPivot}
+            iconLeft={<Download className="w-3.5 h-3.5" />}
+          >
+            Export Pivot Master CSV
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={handleExportMisWorkbook}
+            loading={exportingXlsx}
+            iconLeft={<FileSpreadsheet className="w-3.5 h-3.5" />}
+          >
+            Export Excel (.xlsx)
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={handleRunReconcile}
             loading={reconciling}
             iconLeft={<ShieldCheck className="w-3.5 h-3.5" />}
@@ -480,7 +609,7 @@ export function ManagementOverviewPage() {
             onClick={() => navigate('/reports')}
             iconLeft={<FileBarChart2 className="w-3.5 h-3.5" />}
           >
-            28 Collection Reports
+            29 Reports
           </Button>
         </div>
       </div>
@@ -791,6 +920,24 @@ export function ManagementOverviewPage() {
             </select>
           </label>
 
+          {/* Step 3b: Geo State */}
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-muted)]">
+            <span className="font-medium">Geo State</span>
+            <select
+              aria-label="Filter by geo state"
+              value={stateFilter}
+              onChange={(e) => updateFilterParams({ state: e.target.value || null })}
+              className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-primary)]"
+            >
+              <option value="">All States</option>
+              {(dashboard?.facets.states ?? []).map((st) => (
+                <option key={st} value={st}>
+                  {st}
+                </option>
+              ))}
+            </select>
+          </label>
+
           {/* Step 4: Executive — STRICTLY HIDDEN unless Assigned is selected */}
           {assignmentState === 'ASSIGNED' && dashboard?.facets.executive_selector_visible !== false && (
             <label className="flex flex-col gap-1 text-[12px] text-[var(--text-muted)]">
@@ -810,6 +957,25 @@ export function ManagementOverviewPage() {
               </select>
             </label>
           )}
+
+          {/* Case Status */}
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-muted)]">
+            <span className="font-medium">Case Status</span>
+            <select
+              aria-label="Filter by case status"
+              value={caseStatus}
+              onChange={(e) => updateFilterParams({ case_status: e.target.value || null })}
+              className="focus-ring min-h-[36px] px-2.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[13px] text-[var(--text-primary)]"
+            >
+              <option value="">All Case Statuses</option>
+              <option value="UNASSIGNED">Unassigned</option>
+              <option value="ACTIVE">Active</option>
+              <option value="RELEASE_REQUESTED">Release Requested</option>
+              <option value="READY_TO_ASSIGN">Ready to Assign</option>
+              <option value="ALREADY_PAID">Already Paid</option>
+              <option value="RESTRICTED">Restricted / Hold</option>
+            </select>
+          </label>
 
           {/* Payment State */}
           <label className="flex flex-col gap-1 text-[12px] text-[var(--text-muted)]">
@@ -863,6 +1029,8 @@ export function ManagementOverviewPage() {
             {assignmentState !== 'ALL' && <span>Assignment = {assignmentState}</span>}
             {bucket && <span>· Bucket = {bucket}</span>}
             {city && <span>· City = {city}</span>}
+            {stateFilter && <span>· State = {stateFilter}</span>}
+            {caseStatus && <span>· Status = {caseStatus}</span>}
             {selectedExecutiveName && <span>· Executive = {selectedExecutiveName}</span>}
             {paymentState !== 'ALL' && <span>· Payment = {paymentState}</span>}
             {(dateFrom || dateTo) && (
@@ -874,33 +1042,379 @@ export function ManagementOverviewPage() {
         )}
       </section>
 
-      {/* Banking EMI Resolution, Main vs Team Performance, City Priority Matrix & Multi-Target DRR */}
-      <BankingPerformanceSection
-        loading={loading}
-        summary={dashboard?.banking_summary}
-        activeTargets={dashboard?.active_targets}
-        cityPerformance={dashboard?.city_performance}
-        teamPerformance={dashboard?.team_performance}
-        bucketPerformance={dashboard?.bucket_performance}
-        shortfallCases={dashboard?.shortfall_cases}
-        targetMonth={targetMonth}
-        onTargetMonthChange={(m) => updateFilterParams({ target_month: m || null })}
-        onOpenTargets={() => setTargetsDrawerOpen(true)}
-        onOpenBucketRules={() => setBucketRulesDrawerOpen(true)}
-        onSelectCity={(selectedCity) =>
-          updateFilterParams({ city: city === selectedCity ? null : selectedCity })
-        }
-        onSelectBucket={(selectedBucket) =>
-          updateFilterParams({ bucket: bucket === selectedBucket ? null : selectedBucket })
-        }
-      />
+      {/* 6-Tab Workspace Navigation (Eliminates vertical sprawl across Overview) */}
+      <nav
+        aria-label="Overview workspace sections"
+        className="flex flex-wrap items-center gap-1 border-b border-[var(--border-default)] pb-2"
+      >
+        {[
+          { key: 'summary' as OverviewTab, label: 'Summary & Bucket Matrix' },
+          {
+            key: 'cities' as OverviewTab,
+            label: `Cities & POS/EMI Ranges (${dashboard?.city_performance.length ?? 0})`,
+          },
+          {
+            key: 'executives' as OverviewTab,
+            label: `Executives Coverage (${dashboard?.team_performance.length ?? 0})`,
+          },
+          {
+            key: 'feedback' as OverviewTab,
+            label: `Feedback Categories (${formatCount(dashboard?.feedback_analytics?.called_cases ?? 0)})`,
+          },
+          { key: 'hierarchy' as OverviewTab, label: 'Hierarchy Drill-Down' },
+          { key: 'targets' as OverviewTab, label: 'Targets, Shortfalls & Charts' },
+        ].map((tabItem) => (
+          <button
+            key={tabItem.key}
+            type="button"
+            onClick={() =>
+              updateFilterParams({ tab: tabItem.key === 'summary' ? null : tabItem.key })
+            }
+            className={`focus-ring px-3.5 py-2 rounded-[6px] text-[13px] font-medium whitespace-nowrap cursor-pointer transition-colors ${
+              activeTab === tabItem.key
+                ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)] font-semibold'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            {tabItem.label}
+          </button>
+        ))}
+      </nav>
 
-      {/* Main Analytics Grid: Left (Hierarchy + 4 Charts) | Right (Section 17 Intelligence Feed) */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        {/* Left 8 columns: Drill-Down Hierarchy Tree-Table + Charts */}
-        <div className="xl:col-span-8 flex flex-col gap-5 min-w-0">
-          {/* Interactive Drill-Down Hierarchy Tree-Table */}
-          <section className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] overflow-hidden">
+      {/* TAB 1: Summary, Bucket Matrix & Intelligence */}
+      {activeTab === 'summary' && (
+        <div className="flex flex-col gap-5">
+          <BucketCityMatrix
+            rows={dashboard?.bucket_matrix ?? []}
+            loading={loading}
+            onDrillCases={(params) => navigate(buildCaseRegisterLink(params))}
+            onAllocateUnpaid={({ bucket: b, city: c }) => {
+              const qp = new URLSearchParams();
+              if (effectiveClientId) qp.set('client_id', effectiveClientId);
+              qp.set('assignment_state', 'UNASSIGNED');
+              qp.set('exclude_paid', '1');
+              qp.set('bucket', b);
+              if (c) qp.set('city', c);
+              if (stateFilter) qp.set('state', stateFilter);
+              navigate(`/allocation?${qp.toString()}`);
+            }}
+            onOpenReadyPool={() => navigate('/releases?tab=ready')}
+          />
+
+          <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4">
+              <div className="text-[12px] font-semibold text-[var(--text-primary)] mb-2">
+                Assignment Coverage Split
+              </div>
+              <div className="space-y-1.5 text-[13px]">
+                <div className="flex justify-between">
+                  <span className="text-[var(--text-muted)]">Assigned Cases</span>
+                  <span className="font-semibold tabular-nums">
+                    {formatCount(kpis?.assigned_cases ?? 0)} ({formatINRCompact(kpis?.assigned_pos ?? '0.00')})
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[var(--text-muted)]">Unassigned + Pool</span>
+                  <span className="font-semibold tabular-nums text-[var(--status-warn-fg)]">
+                    {formatCount(kpis?.unassigned_cases ?? 0)} ({formatINRCompact(kpis?.unassigned_pos ?? '0.00')})
+                  </span>
+                </div>
+                <div className="pt-1.5 border-t border-[var(--border-default)] flex justify-between text-[12px]">
+                  <span className="text-[var(--text-muted)]">Active Staff Coverage</span>
+                  <button
+                    type="button"
+                    onClick={() => updateFilterParams({ tab: 'executives' })}
+                    className="text-[var(--brand-primary)] hover:underline cursor-pointer tabular-nums"
+                  >
+                    {(dashboard?.team_performance ?? []).filter((e) => e.is_assigned).length} of{' '}
+                    {dashboard?.team_performance.length ?? 0} assigned
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4">
+              <div className="text-[12px] font-semibold text-[var(--text-primary)] mb-2">
+                Portfolio Resolution Reconciliation
+              </div>
+              <div className="space-y-1.5 text-[13px]">
+                <div className="flex justify-between">
+                  <span className="text-[var(--text-muted)]">Paid (Confirmed Settled)</span>
+                  <span className="font-semibold tabular-nums text-[var(--status-ok-fg)]">
+                    {formatCount(kpis?.paid_cases ?? 0)} ({formatINRCompact(kpis?.paid_pos ?? '0.00')})
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[var(--text-muted)]">Unpaid Active</span>
+                  <span className="font-semibold tabular-nums text-[var(--status-danger-fg)]">
+                    {formatCount(kpis?.unpaid_cases ?? 0)} ({formatINRCompact(kpis?.unpaid_pos ?? '0.00')})
+                  </span>
+                </div>
+                <div className="flex justify-between text-[12px]">
+                  <span className="text-[var(--text-muted)]">Unclassified / Restricted</span>
+                  <span className="tabular-nums">
+                    {formatCount(kpis?.unclassified_cases ?? 0)} ({formatINRCompact(kpis?.unclassified_pos ?? '0.00')})
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4">
+              <div className="text-[12px] font-semibold text-[var(--text-primary)] mb-2">
+                Strictly Separated Collections
+              </div>
+              <div className="space-y-1.5 text-[13px]">
+                <div className="flex justify-between">
+                  <span style={{ color: 'var(--pay-dac)' }} className="font-medium">DAC Paid</span>
+                  <span className="font-semibold tabular-nums">
+                    {formatINR(kpis?.total_dac_collection ?? '0.00')}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span style={{ color: 'var(--pay-ecs)' }} className="font-medium">ECS Paid</span>
+                  <span className="font-semibold tabular-nums">
+                    {formatINR(kpis?.total_ecs_collection ?? '0.00')}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span style={{ color: 'var(--pay-special)' }} className="font-medium">SPECIAL Paid</span>
+                  <span className="font-semibold tabular-nums">
+                    {formatINR(kpis?.total_special_collection ?? '0.00')}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Intelligence & Analytics Feed */}
+          <section className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4">
+            <div className="flex flex-wrap items-start justify-between gap-2 mb-3">
+              <div>
+                <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0">
+                  Intelligence &amp; Analytics Feed
+                </h2>
+                <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5">
+                  Computed strictly from live records. Advisory cards never auto-reassign.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button variant="secondary" size="sm" onClick={() => navigate('/ownership-ledger')}>
+                  Ownership Ledger
+                </Button>
+                <Button variant="secondary" size="sm" onClick={() => navigate('/reports')}>
+                  All 29 Reports
+                </Button>
+              </div>
+            </div>
+
+            {insightsLoading ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 animate-pulse">
+                {Array.from({ length: 6 }).map((_, i) => (
+                  <div key={i} className="h-28 rounded-[6px] bg-[var(--bg-subtle)]" />
+                ))}
+              </div>
+            ) : insights.length === 0 ? (
+              <div className="py-8 text-center text-[13px] text-[var(--text-muted)]">
+                No intelligence alerts in the current scope.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                {insights.map((insight) => {
+                  const expanded = Boolean(expandedInsightIds[insight.id]);
+                  return (
+                    <article
+                      key={insight.id}
+                      className="rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)] p-3.5 flex flex-col gap-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <StatusBadge status={insight.category} />
+                        <span className="text-[13px] font-semibold tabular-nums text-[var(--text-primary)]">
+                          {insight.headline_metric}
+                        </span>
+                      </div>
+
+                      <h3 className="text-[13px] font-semibold text-[var(--text-primary)] m-0">
+                        {insight.title}
+                      </h3>
+
+                      <p className="text-[12px] text-[var(--text-secondary)] m-0 leading-relaxed">
+                        {insight.summary}
+                      </p>
+
+                      <p className="text-[11px] text-[var(--text-muted)] m-0">
+                        Basis: {insight.methodology_note}
+                      </p>
+
+                      {insight.suggested_action_note && (
+                        <div className="text-[11px] px-2.5 py-1.5 rounded-[6px] bg-[var(--status-violet-bg)] text-[var(--status-violet-fg)]">
+                          {insight.suggested_action_note}
+                        </div>
+                      )}
+
+                      <div className="mt-auto flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--border-default)]">
+                        {insight.supporting_cases.length > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedInsightIds((prev) => ({
+                                ...prev,
+                                [insight.id]: !prev[insight.id],
+                              }))
+                            }
+                            className="focus-ring inline-flex items-center gap-1 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                          >
+                            {expanded ? (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            )}
+                            Supporting ({formatCount(insight.supporting_count)})
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                            POS: {formatINRCompact(insight.supporting_pos)}
+                          </span>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => navigate(insight.drill_to.route)}
+                          className="focus-ring inline-flex items-center gap-1 text-[12px] font-medium text-[var(--brand-primary)] hover:underline cursor-pointer"
+                        >
+                          {insight.drill_to.label}
+                          <ExternalLink className="w-3 h-3" />
+                        </button>
+                      </div>
+
+                      {expanded && insight.supporting_cases.length > 0 && (
+                        <div className="mt-1 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-surface)] divide-y divide-[var(--border-default)] max-h-[210px] overflow-y-auto">
+                          {insight.supporting_cases.map((sc) => (
+                            <button
+                              key={`${insight.id}-${sc.case_id}`}
+                              type="button"
+                              onClick={() => navigate(`/cases?caseId=${sc.case_id}`)}
+                              className="w-full text-left px-2.5 py-2 hover:bg-[var(--bg-subtle)] cursor-pointer flex items-center justify-between gap-2 text-[12px]"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-mono font-medium text-[var(--brand-primary)] truncate">
+                                  {sc.agreement_id}
+                                </div>
+                                <div className="text-[11px] text-[var(--text-muted)] truncate">
+                                  {sc.customer_name} · {sc.city} · {sc.bucket}
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <div className="tabular-nums font-medium text-[var(--text-primary)]">
+                                  {formatINRCompact(sc.principal_outstanding)}
+                                </div>
+                                <div className="text-[11px] text-[var(--text-muted)]">
+                                  {sc.metric_detail}
+                                </div>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB 2: Cities & Expandable POS/EMI Ranges */}
+      {activeTab === 'cities' && (
+        <BankingPerformanceSection
+          activeSection="cities"
+          loading={loading}
+          summary={dashboard?.banking_summary}
+          activeTargets={dashboard?.active_targets}
+          cityPerformance={dashboard?.city_performance}
+          teamPerformance={dashboard?.team_performance}
+          bucketPerformance={dashboard?.bucket_performance}
+          shortfallCases={dashboard?.shortfall_cases}
+          targetMonth={targetMonth}
+          onTargetMonthChange={(m) => updateFilterParams({ target_month: m || null })}
+          onOpenTargets={() => setTargetsDrawerOpen(true)}
+          onOpenBucketRules={() => setBucketRulesDrawerOpen(true)}
+          onSelectCity={(selectedCity) =>
+            updateFilterParams({ city: city === selectedCity ? null : selectedCity })
+          }
+          onSelectBucket={(selectedBucket) =>
+            updateFilterParams({ bucket: bucket === selectedBucket ? null : selectedBucket })
+          }
+          onExportXlsx={handleExportMisWorkbook}
+          exportingXlsx={exportingXlsx}
+        />
+      )}
+
+      {/* TAB 3: All Executives Coverage (0-Case Included) */}
+      {activeTab === 'executives' && (
+        <BankingPerformanceSection
+          activeSection="executives"
+          loading={loading}
+          summary={dashboard?.banking_summary}
+          activeTargets={dashboard?.active_targets}
+          cityPerformance={dashboard?.city_performance}
+          teamPerformance={dashboard?.team_performance}
+          bucketPerformance={dashboard?.bucket_performance}
+          shortfallCases={dashboard?.shortfall_cases}
+          targetMonth={targetMonth}
+          onTargetMonthChange={(m) => updateFilterParams({ target_month: m || null })}
+          onOpenTargets={() => setTargetsDrawerOpen(true)}
+          onOpenBucketRules={() => setBucketRulesDrawerOpen(true)}
+          onSelectCity={(selectedCity) =>
+            updateFilterParams({ city: city === selectedCity ? null : selectedCity })
+          }
+          onSelectBucket={(selectedBucket) =>
+            updateFilterParams({ bucket: bucket === selectedBucket ? null : selectedBucket })
+          }
+          onExportXlsx={handleExportMisWorkbook}
+          exportingXlsx={exportingXlsx}
+        />
+      )}
+
+      {/* TAB 3B: Structured 3-Contact Feedback Categorization */}
+      {activeTab === 'feedback' && (
+        <FeedbackAnalyticsSection
+          analytics={dashboard?.feedback_analytics}
+          loading={loading}
+          buildCaseRegisterLink={buildCaseRegisterLink}
+          isManagement
+          executives={dashboard?.facets.executives ?? []}
+          baseFilterParams={(() => {
+            const fp: Record<string, string> = {};
+            if (effectiveClientId) fp.client_id = effectiveClientId;
+            if (assignmentState !== 'ALL') fp.assignment_state = assignmentState;
+            if (bucket) fp.bucket = bucket;
+            if (city) fp.city = city;
+            if (stateFilter) fp.state = stateFilter;
+            if (caseStatus) fp.case_status = caseStatus;
+            if (assignmentState === 'ASSIGNED' && executiveId) fp.owner_id = executiveId;
+            if (paymentState !== 'ALL') fp.payment_state = paymentState;
+            return fp;
+          })()}
+          onBulkCompleted={loadDashboard}
+          onExportPivotCsv={handleExportPivotCsv}
+          onExportXlsx={handleExportMisWorkbook}
+          exportingPivot={exportingPivot}
+          exportingXlsx={exportingXlsx}
+          telecallingQueryString={(() => {
+            const tp = new URLSearchParams();
+            if (effectiveClientId) tp.set('client_id', effectiveClientId);
+            if (bucket) tp.set('bucket', bucket);
+            if (city) tp.set('city', city);
+            if (assignmentState === 'ASSIGNED' && executiveId) tp.set('owner_id', executiveId);
+            return tp.toString();
+          })()}
+        />
+      )}
+
+      {/* TAB 4: Hierarchy Drill-Down */}
+      {activeTab === 'hierarchy' && (
+        <section className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] overflow-hidden">
             <div className="px-4 py-3 border-b border-[var(--border-default)] flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
                 <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0">
@@ -1226,6 +1740,33 @@ export function ManagementOverviewPage() {
               )}
             </div>
           </section>
+      )}
+
+      {/* TAB 5: Targets, Shortfalls & Charts */}
+      {activeTab === 'targets' && (
+        <div className="flex flex-col gap-5">
+          <BankingPerformanceSection
+            activeSection="targets"
+            loading={loading}
+            summary={dashboard?.banking_summary}
+            activeTargets={dashboard?.active_targets}
+            cityPerformance={dashboard?.city_performance}
+            teamPerformance={dashboard?.team_performance}
+            bucketPerformance={dashboard?.bucket_performance}
+            shortfallCases={dashboard?.shortfall_cases}
+            targetMonth={targetMonth}
+            onTargetMonthChange={(m) => updateFilterParams({ target_month: m || null })}
+            onOpenTargets={() => setTargetsDrawerOpen(true)}
+            onOpenBucketRules={() => setBucketRulesDrawerOpen(true)}
+            onSelectCity={(selectedCity) =>
+              updateFilterParams({ city: city === selectedCity ? null : selectedCity })
+            }
+            onSelectBucket={(selectedBucket) =>
+              updateFilterParams({ bucket: bucket === selectedBucket ? null : selectedBucket })
+            }
+            onExportXlsx={handleExportMisWorkbook}
+            exportingXlsx={exportingXlsx}
+          />
 
           {/* Section 20.5: 4 Interactive Analytics Charts with Table Toggles */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1704,140 +2245,7 @@ export function ManagementOverviewPage() {
             </section>
           </div>
         </div>
-
-        {/* Right 4 columns: Section 17 Intelligence & Analytics Feed */}
-        <aside className="xl:col-span-4 flex flex-col gap-3 min-w-0">
-          <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4">
-            <div className="flex items-start justify-between gap-2 mb-3">
-              <div>
-                <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0">
-                  Intelligence &amp; Analytics Feed
-                </h2>
-                <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5">
-                  Computed strictly from live records. Advisory cards never auto-reassign.
-                </p>
-              </div>
-              <Button variant="secondary" size="sm" onClick={() => navigate('/reports')}>
-                Reports
-              </Button>
-            </div>
-
-            {insightsLoading ? (
-              <div className="space-y-3 animate-pulse">
-                {Array.from({ length: 4 }).map((_, i) => (
-                  <div key={i} className="h-24 rounded-[6px] bg-[var(--bg-subtle)]" />
-                ))}
-              </div>
-            ) : insights.length === 0 ? (
-              <div className="py-8 text-center text-[13px] text-[var(--text-muted)]">
-                No intelligence alerts in the current scope.
-              </div>
-            ) : (
-              <div className="flex flex-col gap-3">
-                {insights.map((insight) => {
-                  const expanded = Boolean(expandedInsightIds[insight.id]);
-                  return (
-                    <article
-                      key={insight.id}
-                      className="rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)] p-3.5 flex flex-col gap-2"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <StatusBadge status={insight.category} />
-                        <span className="text-[13px] font-semibold tabular-nums text-[var(--text-primary)]">
-                          {insight.headline_metric}
-                        </span>
-                      </div>
-
-                      <h3 className="text-[13px] font-semibold text-[var(--text-primary)] m-0">
-                        {insight.title}
-                      </h3>
-
-                      <p className="text-[12px] text-[var(--text-secondary)] m-0 leading-relaxed">
-                        {insight.summary}
-                      </p>
-
-                      <p className="text-[11px] text-[var(--text-muted)] m-0">
-                        Basis: {insight.methodology_note}
-                      </p>
-
-                      {insight.suggested_action_note && (
-                        <div className="text-[11px] px-2.5 py-1.5 rounded-[6px] bg-[var(--status-violet-bg)] text-[var(--status-violet-fg)]">
-                          {insight.suggested_action_note}
-                        </div>
-                      )}
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border-default)]">
-                        {insight.supporting_cases.length > 0 ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedInsightIds((prev) => ({
-                                ...prev,
-                                [insight.id]: !prev[insight.id],
-                              }))
-                            }
-                            className="focus-ring inline-flex items-center gap-1 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                          >
-                            {expanded ? (
-                              <ChevronDown className="w-3.5 h-3.5" />
-                            ) : (
-                              <ChevronRight className="w-3.5 h-3.5" />
-                            )}
-                            Supporting Agreements ({formatCount(insight.supporting_count)})
-                          </button>
-                        ) : (
-                          <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                            POS: {formatINRCompact(insight.supporting_pos)}
-                          </span>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => navigate(insight.drill_to.route)}
-                          className="focus-ring inline-flex items-center gap-1 text-[12px] font-medium text-[var(--brand-primary)] hover:underline cursor-pointer"
-                        >
-                          {insight.drill_to.label}
-                          <ExternalLink className="w-3 h-3" />
-                        </button>
-                      </div>
-
-                      {expanded && insight.supporting_cases.length > 0 && (
-                        <div className="mt-1 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-surface)] divide-y divide-[var(--border-default)] max-h-[210px] overflow-y-auto">
-                          {insight.supporting_cases.map((sc) => (
-                            <button
-                              key={`${insight.id}-${sc.case_id}`}
-                              type="button"
-                              onClick={() => navigate(`/cases?caseId=${sc.case_id}`)}
-                              className="w-full text-left px-2.5 py-2 hover:bg-[var(--bg-subtle)] cursor-pointer flex items-center justify-between gap-2 text-[12px]"
-                            >
-                              <div className="min-w-0">
-                                <div className="font-mono font-medium text-[var(--brand-primary)] truncate">
-                                  {sc.agreement_id}
-                                </div>
-                                <div className="text-[11px] text-[var(--text-muted)] truncate">
-                                  {sc.customer_name} · {sc.city} · {sc.bucket}
-                                </div>
-                              </div>
-                              <div className="text-right shrink-0">
-                                <div className="tabular-nums font-medium text-[var(--text-primary)]">
-                                  {formatINRCompact(sc.principal_outstanding)}
-                                </div>
-                                <div className="text-[11px] text-[var(--text-muted)]">
-                                  {sc.metric_detail}
-                                </div>
-                              </div>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </article>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </aside>
-      </div>
+      )}
 
       {/* Reconciliation Result Drawer (Section 33.11) */}
       <Drawer
@@ -1934,6 +2342,7 @@ export function ManagementOverviewPage() {
         onClose={() => setTargetsDrawerOpen(false)}
         clients={clients}
         buckets={dashboard?.facets.buckets ?? []}
+        executives={dashboard?.facets.executives ?? []}
         selectedMonth={targetMonth}
         onChanged={loadDashboard}
       />

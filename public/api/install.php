@@ -4,7 +4,7 @@ declare(strict_types=1);
 /**
  * Mahavtaar Intelligent Case Manager — Hostinger Installer & Migration Runner
  *
- * Runs all SQL migrations (001..007) safely, creates private storage, initializes
+ * Runs all SQL migrations (001..013) safely, creates private storage, initializes
  * HMAC secret if unset, optionally loads Demo seeds, and locks itself via
  * $storageDir/install.lock so it can never be re-run after installation.
  *

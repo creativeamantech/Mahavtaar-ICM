@@ -3,9 +3,12 @@ declare(strict_types=1);
 
 namespace Mahavtaar\Controllers;
 
+use DateTimeImmutable;
+use DateTimeZone;
 use Mahavtaar\Middleware\AuthMiddleware;
 use Mahavtaar\Services\AllocationEngine;
 use Mahavtaar\Services\AuditService;
+use Mahavtaar\Services\EmiAnalyticsService;
 use Mahavtaar\Support\Http;
 use PDO;
 
@@ -239,6 +242,8 @@ final class AllocationsController
                 'total_selected_pos' => AllocationEngine::paiseToDecimal($totalPosPaise),
                 'allocated_cases_count' => count($sim['assignments']),
                 'allocated_pos' => AllocationEngine::paiseToDecimal($allocPosPaise),
+                'skipped_paid_count' => (int)($sim['skipped_paid_count'] ?? 0),
+                'skipped_paid_pos' => (string)($sim['skipped_paid_pos'] ?? '0.00'),
                 'executives' => $sim['executives'],
                 'excluded' => $sim['excluded'],
                 'unallocated' => $sim['unallocated'],
@@ -722,5 +727,399 @@ final class AllocationsController
         fputcsv($out, ['180101462', 'EMP-DEMO-02']);
         fclose($out);
         exit;
+    }
+
+    private static function parseLedgerCsv(array $src, string ...$keys): array
+    {
+        $out = [];
+        $seen = [];
+        foreach ($keys as $k) {
+            if (!isset($src[$k])) {
+                continue;
+            }
+            $vals = is_array($src[$k]) ? $src[$k] : explode(',', (string)$src[$k]);
+            foreach ($vals as $v) {
+                $clean = trim((string)$v);
+                if ($clean !== '' && !isset($seen[$clean])) {
+                    $seen[$clean] = true;
+                    $out[] = $clean;
+                }
+            }
+        }
+        return $out;
+    }
+
+    public static function dateLedger(PDO $pdo): never
+    {
+        $ctx = AuthMiddleware::requireAuth($pdo, false);
+        AuthMiddleware::requireManagement($ctx);
+        $orgId = (int)$ctx['organization_id'];
+
+        $istTz = new DateTimeZone('Asia/Kolkata');
+        $utcTz = new DateTimeZone('UTC');
+        $todayIstObj = new DateTimeImmutable('now', $istTz);
+        $istToday = $todayIstObj->format('Y-m-d');
+
+        $rawPreset = strtoupper(trim((string)($_GET['date_preset'] ?? 'ALL')));
+        $dateFrom = trim((string)($_GET['date_from'] ?? '')) ?: null;
+        $dateTo = trim((string)($_GET['date_to'] ?? '')) ?: null;
+        $datePreset = $rawPreset;
+
+        if ($dateFrom !== null || $dateTo !== null) {
+            $datePreset = 'CUSTOM';
+        } elseif ($rawPreset === 'TODAY') {
+            $dateFrom = $istToday;
+            $dateTo = $istToday;
+        } elseif ($rawPreset === 'YESTERDAY') {
+            $yest = $todayIstObj->modify('-1 day')->format('Y-m-d');
+            $dateFrom = $yest;
+            $dateTo = $yest;
+        } elseif ($rawPreset === 'LAST_7D') {
+            $dateFrom = $todayIstObj->modify('-6 days')->format('Y-m-d');
+            $dateTo = $istToday;
+        } elseif ($rawPreset === 'LAST_30D') {
+            $dateFrom = $todayIstObj->modify('-29 days')->format('Y-m-d');
+            $dateTo = $istToday;
+        } else {
+            $datePreset = 'ALL';
+        }
+
+        $clientIds = array_values(array_filter(
+            array_map('intval', self::parseLedgerCsv($_GET, 'client_ids', 'client_id')),
+            fn(int $id): bool => $id > 0 && in_array($id, $ctx['authorized_client_ids'], true)
+        ));
+        $clientFilter = array_flip($clientIds);
+        $bucketFilter = array_flip(self::parseLedgerCsv($_GET, 'buckets', 'bucket'));
+        $cityFilter = array_flip(self::parseLedgerCsv($_GET, 'cities', 'city'));
+        $stateFilter = array_flip(array_map('strtolower', self::parseLedgerCsv($_GET, 'states', 'state')));
+        $execFilter = array_flip(array_filter(
+            array_map('intval', self::parseLedgerCsv($_GET, 'executive_ids', 'executive_id')),
+            fn(int $id): bool => $id > 0
+        ));
+        $sourceModeFilter = strtoupper(trim((string)($_GET['source_mode'] ?? '')));
+
+        $bStmt = $pdo->prepare(
+            "SELECT ab.*, cl.name AS client_name, u.full_name AS created_by_name
+             FROM allocation_batches ab
+             LEFT JOIN clients cl ON cl.id = ab.client_id
+             INNER JOIN users u ON u.id = ab.created_by
+             WHERE ab.organization_id = :org_id AND ab.status = 'COMMITTED'
+             ORDER BY COALESCE(ab.committed_at, ab.created_at) DESC, ab.id DESC"
+        );
+        $bStmt->execute([':org_id' => $orgId]);
+        $batches = $bStmt->fetchAll();
+
+        $rStmt = $pdo->prepare(
+            "SELECT apr.batch_id, apr.case_id, apr.executive_id, apr.bucket, apr.city, apr.principal_outstanding,
+                    c.client_id, c.state AS case_state,
+                    u.full_name AS executive_name, u.employee_code AS executive_code
+             FROM allocation_preview_results apr
+             INNER JOIN allocation_batches ab ON ab.id = apr.batch_id
+             INNER JOIN cases c ON c.id = apr.case_id
+             INNER JOIN users u ON u.id = apr.executive_id
+             WHERE ab.organization_id = :org_id AND ab.status = 'COMMITTED'
+             ORDER BY apr.sequence_order ASC"
+        );
+        $rStmt->execute([':org_id' => $orgId]);
+        $rowsByBatch = [];
+        foreach ($rStmt->fetchAll() as $rr) {
+            $rowsByBatch[(int)$rr['batch_id']][] = $rr;
+        }
+
+        $dayMap = [];
+        $totalBatches = 0;
+        $totalAllocatedCases = 0;
+        $totalAllocatedPosP = 0;
+        $distinctExecIds = [];
+
+        foreach ($batches as $batch) {
+            $bid = (int)$batch['id'];
+            $sm = (string)$batch['source_mode'];
+            if ($sourceModeFilter !== '' && $sm !== $sourceModeFilter) {
+                continue;
+            }
+            $committedIso = (string)($batch['committed_at'] ?: $batch['created_at']);
+            $dtIst = (new DateTimeImmutable($committedIso, $utcTz))->setTimezone($istTz);
+            $dateIst = $dtIst->format('Y-m-d');
+            $timeIst = $dtIst->format('H:i') . ' IST';
+
+            if ($dateFrom !== null && $dateIst < $dateFrom) {
+                continue;
+            }
+            if ($dateTo !== null && $dateIst > $dateTo) {
+                continue;
+            }
+
+            $allRows = $rowsByBatch[$bid] ?? [];
+            $filteredRows = [];
+            foreach ($allRows as $r) {
+                $rcid = (int)$r['client_id'];
+                if ($rcid > 0 && !in_array($rcid, $ctx['authorized_client_ids'], true)) {
+                    continue;
+                }
+                if ($clientFilter !== [] && !isset($clientFilter[$rcid])) {
+                    continue;
+                }
+                if ($bucketFilter !== [] && !isset($bucketFilter[(string)$r['bucket']])) {
+                    continue;
+                }
+                if ($cityFilter !== [] && !isset($cityFilter[(string)$r['city']])) {
+                    continue;
+                }
+                $st = EmiAnalyticsService::inferStateFromCity((string)$r['city'], $r['case_state'] ?? null) ?? '';
+                if ($stateFilter !== [] && !isset($stateFilter[strtolower($st)])) {
+                    continue;
+                }
+                if ($execFilter !== [] && !isset($execFilter[(int)$r['executive_id']])) {
+                    continue;
+                }
+                $r['_resolved_state'] = $st;
+                $filteredRows[] = $r;
+            }
+
+            if ($filteredRows === []) {
+                continue;
+            }
+
+            $batchBuckets = [];
+            $batchCities = [];
+            $batchStates = [];
+            $batchExecMap = [];
+            $batchPosP = 0;
+
+            foreach ($filteredRows as $r) {
+                $posP = AllocationEngine::toPaise((string)$r['principal_outstanding']);
+                $batchPosP += $posP;
+                $batchBuckets[(string)$r['bucket']] = true;
+                $batchCities[(string)$r['city']] = true;
+                if ($r['_resolved_state'] !== '') {
+                    $batchStates[$r['_resolved_state']] = true;
+                }
+                $eid = (int)$r['executive_id'];
+                $distinctExecIds[$eid] = true;
+                if (!isset($batchExecMap[$eid])) {
+                    $batchExecMap[$eid] = [
+                        'user_id' => $eid,
+                        'full_name' => (string)$r['executive_name'],
+                        'employee_code' => (string)$r['executive_code'],
+                        'cases_count' => 0,
+                        'pos_p' => 0,
+                    ];
+                }
+                $batchExecMap[$eid]['cases_count']++;
+                $batchExecMap[$eid]['pos_p'] += $posP;
+            }
+
+            if (!isset($dayMap[$dateIst])) {
+                $dayMap[$dateIst] = [
+                    'date_ist' => $dateIst,
+                    'batches_count' => 0,
+                    'allocated_cases_count' => 0,
+                    'allocated_pos_p' => 0,
+                    'buckets' => [],
+                    'cities' => [],
+                    'states' => [],
+                    'source_modes' => [],
+                    'exec_map' => [],
+                    'batches' => [],
+                ];
+            }
+
+            $dayMap[$dateIst]['batches_count']++;
+            $dayMap[$dateIst]['allocated_cases_count'] += count($filteredRows);
+            $dayMap[$dateIst]['allocated_pos_p'] += $batchPosP;
+            $dayMap[$dateIst]['source_modes'][$sm] = true;
+            foreach ($batchBuckets as $bk => $_) $dayMap[$dateIst]['buckets'][$bk] = true;
+            foreach ($batchCities as $ct => $_) $dayMap[$dateIst]['cities'][$ct] = true;
+            foreach ($batchStates as $st => $_) $dayMap[$dateIst]['states'][$st] = true;
+
+            foreach ($batchExecMap as $eid => $ex) {
+                if (!isset($dayMap[$dateIst]['exec_map'][$eid])) {
+                    $dayMap[$dateIst]['exec_map'][$eid] = [
+                        'user_id' => $ex['user_id'],
+                        'full_name' => $ex['full_name'],
+                        'employee_code' => $ex['employee_code'],
+                        'cases_count' => 0,
+                        'pos_p' => 0,
+                    ];
+                }
+                $dayMap[$dateIst]['exec_map'][$eid]['cases_count'] += $ex['cases_count'];
+                $dayMap[$dateIst]['exec_map'][$eid]['pos_p'] += $ex['pos_p'];
+            }
+
+            $bExecList = array_values(array_map(static fn(array $ex): array => [
+                'user_id' => $ex['user_id'],
+                'full_name' => $ex['full_name'],
+                'employee_code' => $ex['employee_code'],
+                'cases_count' => $ex['cases_count'],
+                'pos' => AllocationEngine::paiseToDecimal($ex['pos_p']),
+            ], $batchExecMap));
+            usort($bExecList, static fn(array $a, array $b): int => $b['cases_count'] <=> $a['cases_count']);
+
+            $bBktList = array_keys($batchBuckets);
+            sort($bBktList);
+            $bCityList = array_keys($batchCities);
+            sort($bCityList);
+            $bStateList = array_keys($batchStates);
+            sort($bStateList);
+
+            $dayMap[$dateIst]['batches'][] = [
+                'id' => $bid,
+                'method_code' => (string)$batch['method_code'],
+                'source_mode' => $sm,
+                'status' => (string)$batch['status'],
+                'client_id' => $batch['client_id'] !== null ? (int)$batch['client_id'] : null,
+                'client_name' => $batch['client_id'] !== null ? (string)($batch['client_name'] ?? 'Client') : 'Multi-Client',
+                'total_selected_cases' => (int)$batch['total_selected_cases'],
+                'allocated_cases_count' => count($filteredRows),
+                'allocated_pos' => AllocationEngine::paiseToDecimal($batchPosP),
+                'imbalance_cv_pct' => (float)$batch['imbalance_cv_pct'],
+                'created_by_name' => (string)($batch['created_by_name'] ?? 'Manager'),
+                'committed_at' => $committedIso,
+                'committed_time_ist' => $timeIst,
+                'buckets' => $bBktList,
+                'cities' => $bCityList,
+                'states' => $bStateList,
+                'executives' => $bExecList,
+            ];
+
+            $totalBatches++;
+            $totalAllocatedCases += count($filteredRows);
+            $totalAllocatedPosP += $batchPosP;
+        }
+
+        krsort($dayMap);
+        $days = [];
+        foreach ($dayMap as $d) {
+            $dExecList = array_values(array_map(static fn(array $ex): array => [
+                'user_id' => $ex['user_id'],
+                'full_name' => $ex['full_name'],
+                'employee_code' => $ex['employee_code'],
+                'cases_count' => $ex['cases_count'],
+                'pos' => AllocationEngine::paiseToDecimal($ex['pos_p']),
+            ], $d['exec_map']));
+            usort($dExecList, static fn(array $a, array $b): int => AllocationEngine::toPaise($b['pos']) <=> AllocationEngine::toPaise($a['pos']));
+
+            $bkts = array_keys($d['buckets']);
+            sort($bkts);
+            $cts = array_keys($d['cities']);
+            sort($cts);
+            $sts = array_keys($d['states']);
+            sort($sts);
+            $sms = array_keys($d['source_modes']);
+            sort($sms);
+
+            $days[] = [
+                'date_ist' => $d['date_ist'],
+                'batches_count' => $d['batches_count'],
+                'allocated_cases_count' => $d['allocated_cases_count'],
+                'allocated_pos' => AllocationEngine::paiseToDecimal($d['allocated_pos_p']),
+                'buckets' => $bkts,
+                'cities' => $cts,
+                'states' => $sts,
+                'source_modes' => $sms,
+                'executives' => $dExecList,
+                'batches' => $d['batches'],
+            ];
+        }
+
+        // Current Unassigned / Ready Pool / Unpaid Backlog under same client/bucket/city/state scope
+        $authIdsSql = $ctx['authorized_client_ids']
+            ? implode(',', array_map('intval', $ctx['authorized_client_ids']))
+            : '0';
+        $cStmt = $pdo->prepare(
+            "SELECT c.client_id, c.bucket, c.city, c.state, c.current_owner_id, c.case_status, c.settlement_status, c.principal_outstanding
+             FROM cases c
+             WHERE c.organization_id = :org_id AND c.client_id IN ({$authIdsSql})"
+        );
+        $cStmt->execute([':org_id' => $orgId]);
+        $allCases = $cStmt->fetchAll();
+
+        $allBuckets = [];
+        $allCities = [];
+        $allStates = [];
+        $stillUnassigned = 0;
+        $stillUnassignedPosP = 0;
+        $readyCases = 0;
+        $readyPosP = 0;
+        $unpaidUnassigned = 0;
+        $unpaidUnassignedPosP = 0;
+
+        foreach ($allCases as $c) {
+            $allBuckets[(string)$c['bucket']] = true;
+            $allCities[(string)$c['city']] = true;
+            $stVal = EmiAnalyticsService::inferStateFromCity((string)$c['city'], $c['state'] ?? null) ?? '';
+            if ($stVal !== '') {
+                $allStates[$stVal] = true;
+            }
+
+            if ($clientFilter !== [] && !isset($clientFilter[(int)$c['client_id']])) continue;
+            if ($bucketFilter !== [] && !isset($bucketFilter[(string)$c['bucket']])) continue;
+            if ($cityFilter !== [] && !isset($cityFilter[(string)$c['city']])) continue;
+            if ($stateFilter !== [] && !isset($stateFilter[strtolower($stVal)])) continue;
+
+            if ($c['current_owner_id'] === null) {
+                $posP = AllocationEngine::toPaise((string)$c['principal_outstanding']);
+                $stillUnassigned++;
+                $stillUnassignedPosP += $posP;
+                if ($c['case_status'] === 'READY_TO_ASSIGN') {
+                    $readyCases++;
+                    $readyPosP += $posP;
+                }
+                if ($c['case_status'] !== 'ALREADY_PAID' && $c['settlement_status'] !== 'CONFIRMED_SETTLED') {
+                    $unpaidUnassigned++;
+                    $unpaidUnassignedPosP += $posP;
+                }
+            }
+        }
+
+        $clStmt = $pdo->prepare(
+            "SELECT id, name, code FROM clients WHERE organization_id = :org_id AND id IN ({$authIdsSql}) ORDER BY name ASC"
+        );
+        $clStmt->execute([':org_id' => $orgId]);
+
+        $exStmt = $pdo->prepare(
+            "SELECT u.id, u.full_name, u.employee_code
+             FROM users u
+             INNER JOIN roles r ON r.id = u.role_id
+             WHERE u.organization_id = :org_id AND r.code = 'EMPLOYEE' AND u.status = 'ACTIVE'
+             ORDER BY u.full_name ASC"
+        );
+        $exStmt->execute([':org_id' => $orgId]);
+
+        $bList = array_keys($allBuckets);
+        sort($bList);
+        $cList = array_keys($allCities);
+        sort($cList);
+        $sList = array_keys($allStates);
+        sort($sList);
+
+        Http::success([
+            'date_preset' => $datePreset,
+            'date_from' => $dateFrom,
+            'date_to' => $dateTo,
+            'ist_today' => $istToday,
+            'summary' => [
+                'total_batches' => $totalBatches,
+                'total_allocated_cases' => $totalAllocatedCases,
+                'total_allocated_pos' => AllocationEngine::paiseToDecimal($totalAllocatedPosP),
+                'distinct_dates_count' => count($days),
+                'distinct_executives_count' => count($distinctExecIds),
+                'still_unassigned_cases' => $stillUnassigned,
+                'still_unassigned_pos' => AllocationEngine::paiseToDecimal($stillUnassignedPosP),
+                'ready_to_assign_cases' => $readyCases,
+                'ready_to_assign_pos' => AllocationEngine::paiseToDecimal($readyPosP),
+                'unpaid_unassigned_cases' => $unpaidUnassigned,
+                'unpaid_unassigned_pos' => AllocationEngine::paiseToDecimal($unpaidUnassignedPosP),
+            ],
+            'days' => $days,
+            'facets' => [
+                'clients' => $clStmt->fetchAll(),
+                'buckets' => $bList,
+                'cities' => $cList,
+                'states' => $sList,
+                'executives' => $exStmt->fetchAll(),
+            ],
+        ]);
     }
 }

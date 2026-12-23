@@ -200,19 +200,6 @@ export function simulateAllocation(
   const eligibleCases: CaseRecord[] = [];
 
   for (const c of sortedCases) {
-    if (c.is_locked || c.case_status === 'RESTRICTED') {
-      excluded.push({
-        case_id: c.id,
-        agreement_id: c.agreement_id,
-        customer_name: c.customer_name,
-        bucket: c.bucket,
-        city: c.city,
-        principal_outstanding: c.principal_outstanding,
-        reason_code: 'CASE_LOCKED',
-        reason: 'Case is locked or restricted.',
-      });
-      continue;
-    }
     if (c.case_status === 'ALREADY_PAID' || c.settlement_status === 'CONFIRMED_SETTLED') {
       excluded.push({
         case_id: c.id,
@@ -223,6 +210,19 @@ export function simulateAllocation(
         principal_outstanding: c.principal_outstanding,
         reason_code: 'CASE_SETTLED',
         reason: 'Case is already paid or settled.',
+      });
+      continue;
+    }
+    if (c.is_locked || c.case_status === 'RESTRICTED') {
+      excluded.push({
+        case_id: c.id,
+        agreement_id: c.agreement_id,
+        customer_name: c.customer_name,
+        bucket: c.bucket,
+        city: c.city,
+        principal_outstanding: c.principal_outstanding,
+        reason_code: 'CASE_LOCKED',
+        reason: 'Case is locked or restricted.',
       });
       continue;
     }
@@ -668,6 +668,9 @@ export function simulateAllocation(
     }
   }
 
+  const settledExcluded = excluded.filter((x) => x.reason_code === 'CASE_SETTLED');
+  const skippedPaidPosPaise = settledExcluded.reduce((acc, x) => acc + toPaise(x.principal_outstanding), 0n);
+
   return {
     seed_hex: seedHex,
     assignments,
@@ -676,6 +679,8 @@ export function simulateAllocation(
     executives: executivesSummary,
     has_capacity_violation: hasCapacityViolation,
     allocated_pos: paiseToDecimal(allocatedPosPaise),
+    skipped_paid_count: settledExcluded.length,
+    skipped_paid_pos: paiseToDecimal(skippedPaidPosPaise),
     imbalance_spread_pos: paiseToDecimal(spreadPaise),
     imbalance_cv_pct: cvPct,
     bucket_matrix: Array.from(bucketMap.values())

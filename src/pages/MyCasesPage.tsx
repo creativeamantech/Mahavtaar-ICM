@@ -337,12 +337,25 @@ export function MyCasesPage() {
     },
     {
       key: 'last_feedback_text',
-      header: 'Latest Feedback',
+      header: '3-Contact Feedback',
       render: (r) =>
-        r.last_feedback_text ? (
-          <div className="max-w-[210px]">
-            <div className="truncate text-[12px] text-[var(--text-secondary)]">{r.last_feedback_text}</div>
-            <div className="text-[11px] text-[var(--text-muted)]">{formatRelativeTime(r.last_feedback_at)}</div>
+        r.last_standard_feedback || r.last_feedback_text ? (
+          <div className="max-w-[230px]">
+            <div className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+              {r.last_standard_feedback ?? 'Legacy'}
+              {r.last_non_contactable_reason ? ` (${r.last_non_contactable_reason})` : ''}
+              {r.last_feedback_type ? ` · ${r.last_feedback_type}` : ''}
+            </div>
+            {(r.last_ref1_standard_feedback || r.last_ref2_standard_feedback) && (
+              <div className="truncate text-[11px] text-[var(--text-secondary)]">
+                {r.last_ref1_standard_feedback ? `R1: ${r.last_ref1_standard_feedback}` : ''}
+                {r.last_ref1_standard_feedback && r.last_ref2_standard_feedback ? ' · ' : ''}
+                {r.last_ref2_standard_feedback ? `R2: ${r.last_ref2_standard_feedback}` : ''}
+              </div>
+            )}
+            <div className="truncate text-[11px] text-[var(--text-muted)]">
+              {r.last_feedback_text} · {formatRelativeTime(r.last_feedback_at)}
+            </div>
           </div>
         ) : (
           <span className="text-[12px] text-[var(--text-muted)]">Pending visit/call</span>
@@ -397,6 +410,14 @@ export function MyCasesPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => navigate('/telecalling')}
+            iconLeft={<Phone className="w-3.5 h-3.5" />}
+          >
+            Telecalling Queue
+          </Button>
           <Button
             variant="secondary"
             size="sm"

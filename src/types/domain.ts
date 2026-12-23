@@ -77,6 +77,13 @@ export interface AuthSessionData {
   authorized_clients: ClientSummary[];
 }
 
+export type ReachabilityCombo =
+  | 'ALL_3_UNREACHABLE'
+  | 'MAIN_NC_REF_REACHABLE'
+  | 'MAIN_NC_REF_PENDING'
+  | 'MAIN_REACHABLE'
+  | 'NEVER_CALLED';
+
 export interface CaseRecord {
   id: number;
   organization_id: number;
@@ -86,7 +93,12 @@ export interface CaseRecord {
   agreement_id: string;
   customer_name: string;
   mobile_number: string;
+  ref1_name: string | null;
+  ref1_mobile: string | null;
+  ref2_name: string | null;
+  ref2_mobile: string | null;
   city: string;
+  state?: string | null;
   bucket: string;
   emi_amount: string;
   principal_outstanding: string;
@@ -97,11 +109,27 @@ export interface CaseRecord {
   owner_name: string | null;
   owner_code: string | null;
   assigned_at: string | null;
+  owner_count?: number;
+  first_assigned_at?: string | null;
+  prior_owner_names?: string | null;
   case_status: CaseStatus;
   settlement_status: SettlementStatus;
   is_locked: boolean;
   last_feedback_text: string | null;
   last_feedback_at: string | null;
+  last_availability?: string | null;
+  last_standard_feedback?: string | null;
+  last_non_contactable_reason?: string | null;
+  last_feedback_type?: string | null;
+  last_ref1_availability?: string | null;
+  last_ref1_standard_feedback?: string | null;
+  last_ref1_non_contactable_reason?: string | null;
+  last_ref1_feedback?: string | null;
+  last_ref2_availability?: string | null;
+  last_ref2_standard_feedback?: string | null;
+  last_ref2_non_contactable_reason?: string | null;
+  last_ref2_feedback?: string | null;
+  reachability_combo?: ReachabilityCombo;
   row_version: number;
   created_at: string;
   updated_at: string;
@@ -141,6 +169,20 @@ export interface CaseFeedbackRecord {
   contact_status: string;
   feedback_code: string;
   remarks: string;
+  availability: string | null;
+  standard_feedback: string | null;
+  non_contactable_reason: string | null;
+  detailed_feedback: string | null;
+  ref1_availability: string | null;
+  ref1_standard_feedback: string | null;
+  ref1_non_contactable_reason: string | null;
+  ref1_detailed_feedback: string | null;
+  ref2_availability: string | null;
+  ref2_standard_feedback: string | null;
+  ref2_non_contactable_reason: string | null;
+  ref2_detailed_feedback: string | null;
+  feedback_type: 'Paid' | 'Hold' | 'Release' | null;
+  auto_release_request_id?: number | null;
   next_follow_up_at: string | null;
   created_at: string;
 }
@@ -265,6 +307,9 @@ export interface ApiMeta {
   per_page: number;
   total: number;
   total_pos?: string;
+  skipped_paid_count?: number;
+  skipped_paid_pos?: string;
+  unread_count?: number;
 }
 
 export interface ApiErrorPayload {
@@ -352,6 +397,8 @@ export interface AllocationPreviewResponse {
   city_matrix: Array<{ city: string; count: number; pos: string }>;
   lmu_breakdown: Array<{ group_label: string; count: number; pos: string }>;
   sample_assignments: AllocationPreviewAssignment[];
+  skipped_paid_count?: number;
+  skipped_paid_pos?: string;
 }
 
 export interface BulkAllocationError {
@@ -428,6 +475,75 @@ export interface AllocationStrategyRecord {
   created_at: string;
 }
 
+export interface AllocationDateLedgerExecSplit {
+  user_id: number;
+  full_name: string;
+  employee_code: string;
+  cases_count: number;
+  pos: string;
+}
+
+export interface AllocationDateLedgerBatch {
+  id: number;
+  method_code: AllocationMethodCode;
+  source_mode: 'ENGINE' | 'BULK_UPLOAD' | 'BULK_PASTE' | 'MANUAL';
+  status: 'PREVIEWED' | 'COMMITTED' | 'CANCELLED' | 'INVALIDATED';
+  client_id: number | null;
+  client_name: string;
+  total_selected_cases: number;
+  allocated_cases_count: number;
+  allocated_pos: string;
+  imbalance_cv_pct: number;
+  created_by_name: string;
+  committed_at: string;
+  committed_time_ist: string;
+  buckets: string[];
+  cities: string[];
+  states: string[];
+  executives: AllocationDateLedgerExecSplit[];
+}
+
+export interface AllocationDateLedgerDay {
+  date_ist: string;
+  batches_count: number;
+  allocated_cases_count: number;
+  allocated_pos: string;
+  buckets: string[];
+  cities: string[];
+  states: string[];
+  source_modes: string[];
+  executives: AllocationDateLedgerExecSplit[];
+  batches: AllocationDateLedgerBatch[];
+}
+
+export interface AllocationDateLedgerResponse {
+  date_preset: string;
+  date_from: string | null;
+  date_to: string | null;
+  ist_today: string;
+  summary: {
+    total_batches: number;
+    total_allocated_cases: number;
+    total_allocated_pos: string;
+    distinct_dates_count: number;
+    distinct_executives_count: number;
+    still_unassigned_cases: number;
+    still_unassigned_pos: string;
+    ready_to_assign_cases: number;
+    ready_to_assign_pos: string;
+    unpaid_unassigned_cases: number;
+    unpaid_unassigned_pos: string;
+  };
+  days: AllocationDateLedgerDay[];
+  facets: {
+    clients: Array<{ id: number; name: string; code: string }>;
+    buckets: string[];
+    cities: string[];
+    states: string[];
+    executives: Array<{ id: number; full_name: string; employee_code: string }>;
+  };
+}
+
 // Phase 4: Release Requests, Ready-to-Assign & Transfers
 export interface QueueCounts {
   pending_releases: number;
@@ -493,6 +609,7 @@ export interface ReleaseRequestRecord {
   customer_name?: string;
   mobile_number?: string;
   city?: string;
+  state?: string | null;
   bucket?: string;
   principal_outstanding?: string;
   emi_amount?: string;
@@ -539,6 +656,7 @@ export interface ReadyPoolCaseRecord {
   client_code: string;
   customer_name: string;
   city: string;
+  state?: string | null;
   bucket: string;
   principal_outstanding: string;
   emi_amount: string;
@@ -1033,6 +1151,7 @@ export interface ManagementDashboardResponse {
   facets: {
     buckets: string[];
     cities: string[];
+    states?: string[];
     executives: Array<{
       id: number;
       full_name: string;
@@ -1081,7 +1200,42 @@ export interface ManagementDashboardResponse {
   team_performance: TeamPerformanceRow[];
   bucket_performance: BucketPerformanceRow[];
   shortfall_cases: ShortfallAgreementRow[];
+  feedback_analytics?: FeedbackAnalyticsBundle;
+  bucket_matrix?: BucketMatrixRow[];
   generated_at_utc: string;
+}
+
+export interface BucketCityMatrixRow {
+  city: string;
+  state: string | null;
+  total_cases: number;
+  total_pos: string;
+  assigned_cases: number;
+  assigned_pos: string;
+  assigned_paid_cases: number;
+  assigned_paid_pos: string;
+  assigned_unpaid_cases: number;
+  assigned_unpaid_pos: string;
+  assigned_unclassified_cases: number;
+  unassigned_cases: number;
+  unassigned_pos: string;
+  unassigned_paid_cases: number;
+  unassigned_paid_pos: string;
+  unassigned_unpaid_cases: number;
+  unassigned_unpaid_pos: string;
+  unassigned_unclassified_cases: number;
+  ready_to_assign_cases: number;
+  ready_to_assign_pos: string;
+  released_cases: number;
+  released_pos: string;
+  dac_collection: string;
+  ecs_collection: string;
+  special_collection: string;
+}
+
+export interface BucketMatrixRow extends Omit<BucketCityMatrixRow, 'city' | 'state'> {
+  bucket: string;
+  cities: BucketCityMatrixRow[];
 }
 
 export type IntelligenceCategory =
@@ -1153,6 +1307,40 @@ export interface EmployeeDashboardResponse {
   total_emis_sum: string;
   full_emis_total: number;
   shortfall_total: string;
+  calling_scorecard?: {
+    calls_logged: number;
+    calls_today_ist: number;
+    contactable_calls: number;
+    contactable_pct: string;
+    rnr_nc_calls: number;
+    ptps_logged: number;
+    ptps_converted: number;
+    ptp_conversion_pct: string;
+    overdue_followups: number;
+    due_today_followups: number;
+    upcoming_followups: number;
+  };
+  personal_targets?: Array<TargetMilestoneEvaluation & { executive_id?: number | null; client_name?: string | null }>;
+  ptp_followups?: {
+    overdue_count: number;
+    due_today_count: number;
+    upcoming_count: number;
+    items: Array<{
+      case_id: number;
+      agreement_id: string;
+      customer_name: string;
+      mobile_number: string;
+      client_name: string;
+      city: string;
+      bucket: string;
+      emi_amount: string;
+      principal_outstanding: string;
+      last_standard_feedback: string | null;
+      last_feedback_type: string | null;
+      next_follow_up_at: string;
+      schedule_bucket: 'OVERDUE' | 'TODAY' | 'UPCOMING';
+    }>;
+  };
 }
 
 export interface ReportCatalogItem {
@@ -1210,6 +1398,9 @@ export interface MonthlyTargetRecord {
   organization_id: number;
   client_id: number | null;
   client_name?: string | null;
+  executive_id?: number | null;
+  executive_name?: string | null;
+  employee_code?: string | null;
   bucket_code: string | null;
   target_name: string;
   target_month: string;
@@ -1303,10 +1494,35 @@ export interface BankingResolutionSummary {
   target_evaluations: TargetMilestoneEvaluation[];
 }
 
+export interface SizeRangeBandSummary {
+  band_key: string;
+  label: string;
+  min_amount: string;
+  max_amount: string | null;
+  case_count: number;
+  total_pos: string;
+  total_emi: string;
+  assigned_cases: number;
+  unassigned_cases: number;
+  paid_cases: number;
+  unpaid_cases: number;
+  total_paid: string;
+  drill_params: string;
+}
+
 export interface CityPerformanceRow {
   priority_rank: number;
   city: string;
   case_count: number;
+  assigned_cases: number;
+  assigned_pct: string;
+  unassigned_cases: number;
+  unassigned_pct: string;
+  paid_cases: number;
+  paid_pct: string;
+  unpaid_cases: number;
+  unpaid_pct: string;
+  unclassified_cases: number;
   total_pos: string;
   total_approx_foreclosure: string;
   dac_collection: string;
@@ -1334,6 +1550,8 @@ export interface CityPerformanceRow {
   emi_4_short_total: string;
   emi_5_short_total: string;
   target_evaluations: TargetMilestoneEvaluation[];
+  pos_ranges: SizeRangeBandSummary[];
+  emi_ranges: SizeRangeBandSummary[];
 }
 
 export interface TeamPerformanceRow {
@@ -1341,7 +1559,13 @@ export interface TeamPerformanceRow {
   executive_name: string;
   employee_code: string;
   city: string | null;
+  is_assigned: boolean;
+  max_active_cases: number;
+  max_active_pos: string;
   case_count: number;
+  paid_cases: number;
+  unpaid_cases: number;
+  unclassified_cases: number;
   total_pos: string;
   dac_collection: string;
   ecs_collection: string;
@@ -1362,6 +1586,89 @@ export interface TeamPerformanceRow {
   emi_3_short_total: string;
   emi_4_short_total: string;
   emi_5_short_total: string;
+  calls_logged?: number;
+  calls_today_ist?: number;
+  contactable_calls?: number;
+  contactable_pct?: string;
+  rnr_nc_calls?: number;
+  ptps_logged?: number;
+  ptps_converted?: number;
+  ptp_conversion_pct?: string;
+  overdue_followups?: number;
+  personal_target_evaluations?: TargetMilestoneEvaluation[];
+}
+
+export interface OwnershipLedgerIntervalItem {
+  interval_id: number;
+  interval_ref: string;
+  case_id: number;
+  agreement_id: string;
+  customer_name: string;
+  city: string;
+  bucket: string;
+  client_name: string;
+  executive_id: number;
+  executive_name: string;
+  employee_code: string;
+  assignment_type: string;
+  assigned_at: string;
+  released_at: string | null;
+  assigned_ist: string;
+  released_ist: string;
+  duration_days: number;
+  interval_dac: string;
+  interval_ecs: string;
+  interval_special: string;
+  interval_total_paid: string;
+  state: 'OPEN' | 'CLOSED';
+}
+
+export interface OwnershipLedgerCaseRow {
+  case_id: number;
+  agreement_id: string;
+  customer_name: string;
+  mobile_number: string;
+  city: string;
+  bucket: string;
+  client_id: number;
+  client_name: string;
+  case_status: CaseStatus;
+  settlement_status: SettlementStatus;
+  principal_outstanding: string;
+  emi_amount: string;
+  owner_count: number;
+  never_assigned: boolean;
+  current_owner_id: number | null;
+  current_owner_name: string | null;
+  current_owner_code: string | null;
+  first_assigned_at: string | null;
+  current_assigned_at: string | null;
+  days_with_current_owner: number;
+  prior_owners_chain: string;
+  total_paid: string;
+  intervals: OwnershipLedgerIntervalItem[];
+}
+
+export interface OwnershipLedgerSummary {
+  total_cases: number;
+  never_assigned_cases: number;
+  single_owner_cases: number;
+  multi_owner_cases: number;
+  total_intervals: number;
+  open_intervals: number;
+  closed_intervals: number;
+  total_pos: string;
+}
+
+export interface OwnershipLedgerResponse {
+  view: 'cases' | 'intervals';
+  summary: OwnershipLedgerSummary;
+  facets: {
+    cities: string[];
+    buckets: string[];
+    executives: Array<{ id: number; full_name: string; employee_code: string }>;
+  };
+  rows: Array<OwnershipLedgerCaseRow | OwnershipLedgerIntervalItem>;
 }
 
 export interface BucketPerformanceRow {
@@ -1413,6 +1720,169 @@ export interface ShortfallAgreementRow {
   next_emi_step: number | null;
   total_next_shortfall: string;
 }
+
+export interface FeedbackCategoryRow {
+  category_key: string;
+  label: string;
+  case_count: number;
+  case_pct: string;
+  total_pos: string;
+  pos_pct: string;
+  paid_cases: number;
+  paid_pos: string;
+  unpaid_cases: number;
+  unpaid_pos: string;
+  drill_params: string;
+}
+
+export interface FeedbackAnalyticsBundle {
+  total_filtered_cases: number;
+  total_filtered_pos: string;
+  called_cases: number;
+  never_called_cases: number;
+  never_called_pos: string;
+  contactable_cases: number;
+  ptp_pipeline_cases: number;
+  ptp_pipeline_pos: string;
+  unreachable_cases: number;
+  unreachable_pos: string;
+  hold_cases: number;
+  release_tagged_cases: number;
+  paid_tagged_cases: number;
+  ref_verified_on_unreachable: number;
+  all_3_unreachable_cases: number;
+  all_3_unreachable_pos: string;
+  main_nc_ref_reachable_cases: number;
+  main_nc_ref_reachable_pos: string;
+  by_main_standard: FeedbackCategoryRow[];
+  by_ref1_standard: FeedbackCategoryRow[];
+  by_ref2_standard: FeedbackCategoryRow[];
+  by_non_contactable_reason: FeedbackCategoryRow[];
+  by_feedback_type: FeedbackCategoryRow[];
+  by_availability: FeedbackCategoryRow[];
+  by_reachability_combo: FeedbackCategoryRow[];
+}
+
+export interface BulkReleaseActionResponse {
+  dry_run: boolean;
+  eligible_count: number;
+  eligible_pos: string;
+  eligible_case_ids: number[];
+  skipped_count: number;
+  skipped_reasons: Record<string, number>;
+  affected_owners_count: number;
+  released_count?: number;
+  closed_release_requests_count?: number;
+}
+
+export interface BulkQuickAssignActionResponse {
+  dry_run: boolean;
+  target_executive: {
+    id: number;
+    full_name: string;
+    employee_code: string;
+    current_active_cases: number;
+    current_active_pos: string;
+    max_active_cases: number;
+    max_active_pos: string;
+  };
+  eligible_count: number;
+  eligible_pos: string;
+  eligible_case_ids: number[];
+  skipped_count: number;
+  skipped_reasons: Record<string, number>;
+  projected_active_cases: number;
+  projected_active_pos: string;
+  exceeds_capacity: boolean;
+  skipped_paid_count?: number;
+  skipped_paid_pos?: string;
+  assigned_count?: number;
+  batch_id?: number;
+}
+
+export type ReleaseHubTab = 'PAID' | 'HOLD' | 'RELEASE' | 'READY';
+
+export interface ReleaseHubItem {
+  case_id: number;
+  agreement_id: string;
+  client_id: number;
+  client_name: string;
+  client_code: string;
+  customer_name: string;
+  mobile_number: string;
+  city: string;
+  state: string | null;
+  bucket: string;
+  principal_outstanding: string;
+  emi_amount: string;
+  case_status: CaseStatus;
+  settlement_status: SettlementStatus;
+  is_locked: boolean;
+  current_owner_id: number | null;
+  current_owner_name: string | null;
+  current_owner_code: string | null;
+  previous_owner_id: number | null;
+  previous_owner_name: string | null;
+  previous_owner_code: string | null;
+  previous_assigned_at: string | null;
+  last_feedback_type: string | null;
+  last_standard_feedback: string | null;
+  last_non_contactable_reason: string | null;
+  last_availability: string | null;
+  last_feedback_text: string | null;
+  last_feedback_at: string | null;
+  last_ref1_standard_feedback: string | null;
+  last_ref2_standard_feedback: string | null;
+  release_request_id: number | null;
+  release_status: ReleaseRequestStatus | null;
+  release_reason: string | null;
+  release_remarks: string | null;
+  release_submitted_at: string | null;
+  release_approved_at: string | null;
+  requested_by: number | null;
+  requested_by_name: string | null;
+  days_in_pool: number | null;
+  dac_paid: string;
+  ecs_paid: string;
+  special_paid: string;
+  total_paid: string;
+}
+
+export interface ReleaseHubResponse {
+  tab: ReleaseHubTab;
+  summary: {
+    paid_count: number;
+    paid_pos: string;
+    hold_count: number;
+    hold_pos: string;
+    release_count: number;
+    release_pos: string;
+    ready_count: number;
+    ready_pos: string;
+    ready_today_count: number;
+    ready_today_pos: string;
+    ready_recent_7d_count: number;
+    ready_recent_7d_pos: string;
+    ready_recent_sources: Array<{
+      executive_name: string;
+      reason: string;
+      count: number;
+      pos: string;
+    }>;
+  };
+  facets: {
+    buckets: string[];
+    states: string[];
+    cities: string[];
+    case_statuses: CaseStatus[];
+    executives: Array<{ id: number; full_name: string; employee_code: string }>;
+    reasons: string[];
+  };
+  items: ReleaseHubItem[];
+}
+
+
+
 
 
 

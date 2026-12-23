@@ -103,8 +103,22 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             id: 'nav-cases',
             group: 'Navigation',
             label: 'Case Register',
-            meta: 'Search, filter, saved views & 360° drawer',
+            meta: 'Search, filter, ownership depth, saved views & 360° drawer',
             onSelect: () => navigate('/cases'),
+          },
+          {
+            id: 'nav-telecalling',
+            group: 'Navigation',
+            label: 'Telecalling Queue & 3-Contact Feedback',
+            meta: 'Main, REF 1 & REF 2 structured calling workspace and auto-release tags',
+            onSelect: () => navigate('/telecalling'),
+          },
+          {
+            id: 'nav-ownership-ledger',
+            group: 'Navigation',
+            label: 'Case Ownership & Handover Ledger',
+            meta: 'Dates held (From/To IST), handover count, multi-owner & never-assigned audit',
+            onSelect: () => navigate('/ownership-ledger'),
           },
           {
             id: 'nav-allocation',
@@ -137,8 +151,8 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
           {
             id: 'nav-reports',
             group: 'Navigation',
-            label: '28 Collection Reports Hub',
-            meta: 'Portfolio, EMI resolution, attribution, reassignment & governance reports with CSV export',
+            label: '29 Collection & Pivot Reports Hub',
+            meta: 'Portfolio, EMI resolution, ownership, attribution & Excel Pivot Master CSV export',
             onSelect: () => navigate('/reports'),
           },
           {
@@ -191,6 +205,13 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             label: 'My Cases',
             meta: 'Assigned loan accounts & field feedback',
             onSelect: () => navigate('/my-cases'),
+          },
+          {
+            id: 'nav-emp-telecalling',
+            group: 'Navigation',
+            label: 'Telecalling Queue & 3-Contact Feedback',
+            meta: 'Main, REF 1 & REF 2 calling queue and structured dispositions',
+            onSelect: () => navigate('/telecalling'),
           },
           {
             id: 'nav-emp-releases',
@@ -249,10 +270,17 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             onSelect: () => navigate('/releases?tab=ready'),
           },
           {
+            id: 'act-ownership-ledger',
+            group: 'Quick Actions',
+            label: 'Open Case Ownership & Handover Ledger',
+            meta: 'Inspect never-assigned, single-owner & multi-handover case timelines',
+            onSelect: () => navigate('/ownership-ledger'),
+          },
+          {
             id: 'act-open-reports',
             group: 'Quick Actions',
-            label: 'Open 28 Collection Reports & Export CSV',
-            meta: 'Run filtered portfolio, collection & audit reports',
+            label: 'Open 29 Collection Reports & Export Pivot CSV',
+            meta: 'Run filtered portfolio, collection, ownership & pivot master reports',
             onSelect: () => navigate('/reports'),
           },
           {

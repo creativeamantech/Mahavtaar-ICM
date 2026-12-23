@@ -29,11 +29,18 @@ final class TargetsController
             $where[] = 'm.client_id = :cid';
             $params[':cid'] = $clientId;
         }
+        $execId = (int)($_GET['executive_id'] ?? 0);
+        if ($execId > 0) {
+            $where[] = 'm.executive_id = :eid';
+            $params[':eid'] = $execId;
+        }
 
         $stmt = $pdo->prepare(
-            'SELECT m.*, COALESCE(cl.name, "All Clients") AS client_name
+            'SELECT m.*, COALESCE(cl.name, "All Clients") AS client_name,
+                    u.full_name AS executive_name, u.employee_code AS employee_code
              FROM monthly_collection_targets m
              LEFT JOIN clients cl ON cl.id = m.client_id
+             LEFT JOIN users u ON u.id = m.executive_id
              WHERE ' . implode(' AND ', $where) . '
              ORDER BY m.end_date ASC, m.id ASC'
         );
@@ -44,6 +51,7 @@ final class TargetsController
             $r['id'] = (int)$r['id'];
             $r['organization_id'] = (int)$r['organization_id'];
             $r['client_id'] = $r['client_id'] !== null ? (int)$r['client_id'] : null;
+            $r['executive_id'] = isset($r['executive_id']) && $r['executive_id'] !== null ? (int)$r['executive_id'] : null;
             $r['is_active'] = (bool)$r['is_active'];
             $r['remaining_days'] = EmiAnalyticsService::calcRemainingDaysIst((string)$r['end_date']);
         }
@@ -64,10 +72,11 @@ final class TargetsController
         $start = trim((string)($body['start_date'] ?? ''));
         $end = trim((string)($body['end_date'] ?? ''));
         $clientId = !empty($body['client_id']) ? (int)$body['client_id'] : null;
+        $execId = !empty($body['executive_id']) ? (int)$body['executive_id'] : null;
         $bucketRaw = trim((string)($body['bucket_code'] ?? ''));
         $bucketCode = $bucketRaw !== '' ? EmiAnalyticsService::normalizeBucketCode($bucketRaw) : null;
         $scopeRaw = strtoupper(trim((string)($body['target_scope'] ?? 'BOTH')));
-        $scope = in_array($scopeRaw, ['MAIN', 'TEAM', 'BOTH'], true) ? $scopeRaw : 'BOTH';
+        $scope = $execId !== null ? 'TEAM' : (in_array($scopeRaw, ['MAIN', 'TEAM', 'BOTH'], true) ? $scopeRaw : 'BOTH');
         $isActive = array_key_exists('is_active', $body) ? (!empty($body['is_active']) ? 1 : 0) : 1;
 
         $fields = [];
@@ -84,19 +93,30 @@ final class TargetsController
                 $fields['client_id'] = 'Invalid client selected.';
             }
         }
+        if ($execId !== null) {
+            $uChk = $pdo->prepare(
+                "SELECT u.id FROM users u INNER JOIN roles r ON r.id = u.role_id
+                 WHERE u.id = :id AND u.organization_id = :org_id AND r.code = 'EMPLOYEE' AND u.status = 'ACTIVE' LIMIT 1"
+            );
+            $uChk->execute([':id' => $execId, ':org_id' => $ctx['organization_id']]);
+            if (!$uChk->fetch()) {
+                $fields['executive_id'] = 'Invalid active executive selected.';
+            }
+        }
         if ($fields !== []) {
             Http::error(422, 'VALIDATION_ERROR', 'Please provide valid monthly target details.', $fields);
         }
 
         $stmt = $pdo->prepare(
             'INSERT INTO monthly_collection_targets
-             (organization_id, client_id, bucket_code, target_month, target_name, target_percentage, start_date, end_date, target_scope, is_active, created_by)
+             (organization_id, client_id, executive_id, bucket_code, target_month, target_name, target_percentage, start_date, end_date, target_scope, is_active, created_by)
              VALUES
-             (:org_id, :cid, :bcode, :tmonth, :tname, :tpct, :sdate, :edate, :tscope, :active, :uid)'
+             (:org_id, :cid, :eid, :bcode, :tmonth, :tname, :tpct, :sdate, :edate, :tscope, :active, :uid)'
         );
         $stmt->execute([
             ':org_id' => $ctx['organization_id'],
             ':cid' => $clientId,
+            ':eid' => $execId,
             ':bcode' => $bucketCode,
             ':tmonth' => $month,
             ':tname' => substr($name, 0, 120),
@@ -109,10 +129,17 @@ final class TargetsController
         ]);
         $id = (int)$pdo->lastInsertId();
 
-        $rStmt = $pdo->prepare('SELECT * FROM monthly_collection_targets WHERE id = :id LIMIT 1');
+        $rStmt = $pdo->prepare(
+            'SELECT m.*, COALESCE(cl.name, "All Clients") AS client_name, u.full_name AS executive_name, u.employee_code AS employee_code
+             FROM monthly_collection_targets m
+             LEFT JOIN clients cl ON cl.id = m.client_id
+             LEFT JOIN users u ON u.id = m.executive_id
+             WHERE m.id = :id LIMIT 1'
+        );
         $rStmt->execute([':id' => $id]);
         $created = $rStmt->fetch();
         $created['id'] = (int)$created['id'];
+        $created['executive_id'] = $created['executive_id'] !== null ? (int)$created['executive_id'] : null;
         $created['is_active'] = (bool)$created['is_active'];
 
         AuditService::log(
@@ -149,6 +176,9 @@ final class TargetsController
         $pct = array_key_exists('target_percentage', $body) ? (float)$body['target_percentage'] : (float)$before['target_percentage'];
         $start = array_key_exists('start_date', $body) ? trim((string)$body['start_date']) : (string)$before['start_date'];
         $end = array_key_exists('end_date', $body) ? trim((string)$body['end_date']) : (string)$before['end_date'];
+        $execId = array_key_exists('executive_id', $body)
+            ? (!empty($body['executive_id']) ? (int)$body['executive_id'] : null)
+            : ($before['executive_id'] !== null ? (int)$before['executive_id'] : null);
         $scopeRaw = array_key_exists('target_scope', $body) ? strtoupper(trim((string)$body['target_scope'])) : (string)$before['target_scope'];
         $scope = in_array($scopeRaw, ['MAIN', 'TEAM', 'BOTH'], true) ? $scopeRaw : (string)$before['target_scope'];
         $isActive = array_key_exists('is_active', $body) ? (!empty($body['is_active']) ? 1 : 0) : (int)$before['is_active'];
@@ -156,13 +186,24 @@ final class TargetsController
         if ($name === '' || preg_match('/^\d{4}-\d{2}$/', $month) !== 1 || $pct <= 0 || $pct > 100 || $end < $start) {
             Http::error(422, 'VALIDATION_ERROR', 'Invalid target update fields.');
         }
+        if ($execId !== null) {
+            $uChk = $pdo->prepare(
+                "SELECT u.id FROM users u INNER JOIN roles r ON r.id = u.role_id
+                 WHERE u.id = :id AND u.organization_id = :org_id AND r.code = 'EMPLOYEE' AND u.status = 'ACTIVE' LIMIT 1"
+            );
+            $uChk->execute([':id' => $execId, ':org_id' => $ctx['organization_id']]);
+            if (!$uChk->fetch()) {
+                Http::error(422, 'VALIDATION_ERROR', 'Invalid active executive selected.');
+            }
+        }
 
         $pdo->prepare(
             'UPDATE monthly_collection_targets
-             SET target_name = :tname, target_month = :tmonth, target_percentage = :tpct,
+             SET executive_id = :eid, target_name = :tname, target_month = :tmonth, target_percentage = :tpct,
                  start_date = :sdate, end_date = :edate, target_scope = :tscope, is_active = :active
              WHERE id = :id AND organization_id = :org_id'
         )->execute([
+            ':eid' => $execId,
             ':tname' => substr($name, 0, 120),
             ':tmonth' => $month,
             ':tpct' => number_format($pct, 2, '.', ''),
@@ -177,6 +218,7 @@ final class TargetsController
         $stmt->execute([':id' => $targetId, ':org_id' => $ctx['organization_id']]);
         $after = $stmt->fetch();
         $after['id'] = (int)$after['id'];
+        $after['executive_id'] = $after['executive_id'] !== null ? (int)$after['executive_id'] : null;
         $after['is_active'] = (bool)$after['is_active'];
 
         AuditService::log(

@@ -1,6 +1,7 @@
 import { paiseToDecimal, toPaise } from './allocationEngine';
 import {
   IDFC_DEFAULT_BUCKETS,
+  inferStateFromCity,
   normalizeBucketCode,
   store,
   sumDecimalStrings,
@@ -9,11 +10,19 @@ import {
   type MonthlyTargetRecord,
   type PaymentTransactionRecord,
 } from './store';
+import {
+  AVAILABILITY_OPTIONS,
+  FEEDBACK_TYPE_OPTIONS,
+  NON_CONTACTABLE_REASONS,
+  STANDARD_FEEDBACK_OPTIONS,
+} from './feedbackTaxonomy';
 
 export interface DashboardQueryParams {
   clientId?: number;
   assignmentState?: string;
+  caseStatus?: string;
   bucket?: string;
+  state?: string;
   city?: string;
   executiveId?: number;
   paymentState?: string;
@@ -22,6 +31,13 @@ export interface DashboardQueryParams {
   targetMonth?: string;
   drillLevel?: string;
   sortBy?: string;
+  standardFeedback?: string;
+  nonContactableReason?: string;
+  availability?: string;
+  feedbackType?: string;
+  ref1StandardFeedback?: string;
+  ref2StandardFeedback?: string;
+  reachabilityCombo?: string;
 }
 
 export interface ReportCatalogItem {
@@ -233,7 +249,48 @@ export const REPORT_CATALOG: ReportCatalogItem[] = [
     description: 'Active monthly percentage targets applied across every City row showing Target POS, Needed POS, and DRR.',
     has_payment_columns: false,
   },
+  {
+    key: 'pivot_master_portfolio',
+    category: 'Audit & Operational Analytics',
+    title: 'Excel Pivot-Ready Master Portfolio',
+    description: 'Flat 1-row-per-case dataset with POS/EMI size bands, owner handover counts, and separated DAC/ECS/SPECIAL.',
+    has_payment_columns: true,
+  },
 ];
+
+export const POS_BANDS = [
+  { band_key: 'POS_LT_25K', label: 'Small (< ₹25K)', minPaise: 0n, maxPaise: 2499999n as bigint | null, min_amount: '0', max_amount: '24999.99' as string | null, drill_params: 'pos_min=0&pos_max=24999.99' },
+  { band_key: 'POS_25K_1L', label: 'Lower-Mid (₹25K–₹1L)', minPaise: 2500000n, maxPaise: 10000000n as bigint | null, min_amount: '25000', max_amount: '100000' as string | null, drill_params: 'pos_min=25000&pos_max=100000' },
+  { band_key: 'POS_1L_3L', label: 'Upper-Mid (₹1L–₹3L)', minPaise: 10000001n, maxPaise: 30000000n as bigint | null, min_amount: '100000.01', max_amount: '300000' as string | null, drill_params: 'pos_min=100000.01&pos_max=300000' },
+  { band_key: 'POS_3L_10L', label: 'High (₹3L–₹10L)', minPaise: 30000001n, maxPaise: 100000000n as bigint | null, min_amount: '300000.01', max_amount: '1000000' as string | null, drill_params: 'pos_min=300000.01&pos_max=1000000' },
+  { band_key: 'POS_GT_10L', label: 'Large (> ₹10L)', minPaise: 100000001n, maxPaise: null as bigint | null, min_amount: '1000000.01', max_amount: null as string | null, drill_params: 'pos_min=1000000.01' },
+];
+
+export const EMI_BANDS = [
+  { band_key: 'EMI_LE_2K', label: 'Micro (≤ ₹2K)', minPaise: 0n, maxPaise: 200000n as bigint | null, min_amount: '0', max_amount: '2000' as string | null, drill_params: 'emi_max=2000' },
+  { band_key: 'EMI_2K_5K', label: 'Small (₹2K–₹5K)', minPaise: 200001n, maxPaise: 500000n as bigint | null, min_amount: '2000.01', max_amount: '5000' as string | null, drill_params: 'emi_min=2000.01&emi_max=5000' },
+  { band_key: 'EMI_5K_15K', label: 'Medium (₹5K–₹15K)', minPaise: 500001n, maxPaise: 1500000n as bigint | null, min_amount: '5000.01', max_amount: '15000' as string | null, drill_params: 'emi_min=5000.01&emi_max=15000' },
+  { band_key: 'EMI_15K_35K', label: 'High (₹15K–₹35K)', minPaise: 1500001n, maxPaise: 3500000n as bigint | null, min_amount: '15000.01', max_amount: '35000' as string | null, drill_params: 'emi_min=15000.01&emi_max=35000' },
+  { band_key: 'EMI_GT_35K', label: 'Prime (> ₹35K)', minPaise: 3500001n, maxPaise: null as bigint | null, min_amount: '35000.01', max_amount: null as string | null, drill_params: 'emi_min=35000.01' },
+];
+
+export function getPosBand(posPaise: bigint) {
+  for (const b of POS_BANDS) {
+    if (posPaise >= b.minPaise && (b.maxPaise === null || posPaise <= b.maxPaise)) {
+      return b;
+    }
+  }
+  return POS_BANDS[0];
+}
+
+export function getEmiBand(emiPaise: bigint) {
+  for (const b of EMI_BANDS) {
+    if (emiPaise >= b.minPaise && (b.maxPaise === null || emiPaise <= b.maxPaise)) {
+      return b;
+    }
+  }
+  return EMI_BANDS[0];
+}
 
 export function getCasePaymentFlags(orgId: number) {
   const paidCaseIds = new Set<number>();
@@ -485,6 +542,7 @@ function getScopedActiveTargets(orgId: number, params: DashboardQueryParams): Mo
   return store.monthlyTargets
     .filter((t) => {
       if (t.organization_id !== orgId || !t.is_active) return false;
+      if (t.executive_id !== null && t.executive_id !== undefined) return false;
       if (monthFilter && t.target_month !== monthFilter) return false;
       if (params.clientId && t.client_id !== null && t.client_id !== params.clientId) return false;
       if (bucketFilter && t.bucket_code !== null && normalizeBucketCode(t.bucket_code) !== bucketFilter) {
@@ -493,6 +551,125 @@ function getScopedActiveTargets(orgId: number, params: DashboardQueryParams): Mo
       return true;
     })
     .sort((a, b) => a.end_date.localeCompare(b.end_date) || a.id - b.id);
+}
+
+function getExecutiveActiveTargets(orgId: number, executiveId: number, targetMonth?: string, clientId?: number): MonthlyTargetRecord[] {
+  const monthFilter = (targetMonth ?? '').trim();
+  return store.monthlyTargets
+    .filter((t) => {
+      if (t.organization_id !== orgId || !t.is_active) return false;
+      if (t.executive_id !== executiveId) return false;
+      if (monthFilter && t.target_month !== monthFilter) return false;
+      if (clientId && t.client_id !== null && t.client_id !== clientId) return false;
+      return true;
+    })
+    .sort((a, b) => a.end_date.localeCompare(b.end_date) || a.id - b.id);
+}
+
+function getLatestFollowUpMap(orgId: number): Map<number, string> {
+  const latestMap = new Map<number, { ts: string; follow: string | null }>();
+  for (const f of store.feedback) {
+    if (f.organization_id !== orgId) continue;
+    const prev = latestMap.get(f.case_id);
+    if (!prev || f.created_at.localeCompare(prev.ts) > 0) {
+      latestMap.set(f.case_id, { ts: f.created_at, follow: f.next_follow_up_at });
+    }
+  }
+  const out = new Map<number, string>();
+  for (const [cid, entry] of latestMap.entries()) {
+    if (entry.follow) out.set(cid, entry.follow);
+  }
+  return out;
+}
+
+export function computeExecutiveCallingScorecard(
+  orgId: number,
+  userId: number,
+  scopedCaseIds?: Set<number>,
+  latestFollowUpMap?: Map<number, string>
+) {
+  const istToday = toIstDateStr(new Date().toISOString()) ?? '';
+  const followMap = latestFollowUpMap ?? getLatestFollowUpMap(orgId);
+
+  const feedbackRows = store.feedback.filter((f) => {
+    if (f.organization_id !== orgId || f.user_id !== userId) return false;
+    if (scopedCaseIds && !scopedCaseIds.has(f.case_id)) return false;
+    return true;
+  });
+
+  let callsToday = 0;
+  let contactableCalls = 0;
+  let rnrNcCalls = 0;
+  const ptpCases = new Set<number>();
+
+  for (const f of feedbackRows) {
+    const fDateIst = toIstDateStr(f.created_at);
+    if (fDateIst && fDateIst === istToday) callsToday++;
+    if (f.availability === 'Yes' || f.availability === 'Third Party') {
+      contactableCalls++;
+    }
+    if (f.standard_feedback === 'RNR' || f.standard_feedback === 'Non Contactable') {
+      rnrNcCalls++;
+    }
+    if (f.standard_feedback === 'PTP' || f.standard_feedback === 'Multiple PTP') {
+      ptpCases.add(f.case_id);
+    }
+  }
+
+  let ptpsConverted = 0;
+  if (ptpCases.size > 0) {
+    const paidCaseByUser = new Set<number>();
+    for (const pt of store.paymentTransactions) {
+      if (
+        pt.organization_id === orgId &&
+        pt.decision_status === 'PAID' &&
+        pt.attributed_owner_id === userId &&
+        ptpCases.has(pt.case_id)
+      ) {
+        paidCaseByUser.add(pt.case_id);
+      }
+    }
+    ptpsConverted = paidCaseByUser.size;
+  }
+
+  const ownedCases = store.cases.filter(
+    (c) =>
+      c.organization_id === orgId &&
+      c.current_owner_id === userId &&
+      (c.case_status === 'ACTIVE' || c.case_status === 'RELEASE_REQUESTED') &&
+      (!scopedCaseIds || scopedCaseIds.has(c.id))
+  );
+  let overdueFollowups = 0;
+  let dueTodayFollowups = 0;
+  let upcomingFollowups = 0;
+  for (const c of ownedCases) {
+    const nextIso = followMap.get(c.id);
+    if (!nextIso) continue;
+    const fDate = toIstDateStr(nextIso);
+    if (!fDate) continue;
+    if (fDate < istToday) overdueFollowups++;
+    else if (fDate === istToday) dueTodayFollowups++;
+    else upcomingFollowups++;
+  }
+
+  const totalCalls = feedbackRows.length;
+  const contactablePct = totalCalls > 0 ? ((contactableCalls / totalCalls) * 100).toFixed(2) : '0.00';
+  const ptpsLogged = ptpCases.size;
+  const ptpConvPct = ptpsLogged > 0 ? ((ptpsConverted / ptpsLogged) * 100).toFixed(2) : '0.00';
+
+  return {
+    calls_logged: totalCalls,
+    calls_today_ist: callsToday,
+    contactable_calls: contactableCalls,
+    contactable_pct: contactablePct,
+    rnr_nc_calls: rnrNcCalls,
+    ptps_logged: ptpsLogged,
+    ptps_converted: ptpsConverted,
+    ptp_conversion_pct: ptpConvPct,
+    overdue_followups: overdueFollowups,
+    due_today_followups: dueTodayFollowups,
+    upcoming_followups: upcomingFollowups,
+  };
 }
 
 function evaluateTargetsForMetrics(
@@ -527,13 +704,17 @@ function computeBankingPerformanceBundle(
   orgId: number,
   scopedCases: CaseRecord[],
   paidTxsInDate: PaymentTransactionRecord[],
-  params: DashboardQueryParams
+  params: DashboardQueryParams,
+  authorizedClientIds?: number[]
 ) {
+  const { paidCaseIds, unclassifiedCaseIds } = getCasePaymentFlags(orgId);
   const activeTargets = getScopedActiveTargets(orgId, params).map((t) => {
     const cl = t.client_id ? store.clients.find((c) => c.id === t.client_id) : null;
     return {
       ...t,
       client_name: cl?.name ?? null,
+      executive_name: null,
+      employee_code: null,
       remaining_days: calcRemainingDaysIst(t.end_date),
     };
   });
@@ -575,9 +756,64 @@ function computeBankingPerformanceBundle(
   let totalShort = 0n;
   let shortCasesCount = 0;
 
+  interface BandAcc {
+    band_key: string;
+    label: string;
+    min_amount: string;
+    max_amount: string | null;
+    drill_params: string;
+    case_count: number;
+    total_pos: bigint;
+    total_emi: bigint;
+    assigned_cases: number;
+    unassigned_cases: number;
+    paid_cases: number;
+    unpaid_cases: number;
+    total_paid: bigint;
+  }
+
+  const initPosBands = (): BandAcc[] =>
+    POS_BANDS.map((b) => ({
+      band_key: b.band_key,
+      label: b.label,
+      min_amount: b.min_amount,
+      max_amount: b.max_amount,
+      drill_params: b.drill_params,
+      case_count: 0,
+      total_pos: 0n,
+      total_emi: 0n,
+      assigned_cases: 0,
+      unassigned_cases: 0,
+      paid_cases: 0,
+      unpaid_cases: 0,
+      total_paid: 0n,
+    }));
+
+  const initEmiBands = (): BandAcc[] =>
+    EMI_BANDS.map((b) => ({
+      band_key: b.band_key,
+      label: b.label,
+      min_amount: b.min_amount,
+      max_amount: b.max_amount,
+      drill_params: b.drill_params,
+      case_count: 0,
+      total_pos: 0n,
+      total_emi: 0n,
+      assigned_cases: 0,
+      unassigned_cases: 0,
+      paid_cases: 0,
+      unpaid_cases: 0,
+      total_paid: 0n,
+    }));
+
   interface CityAcc {
     city: string;
     case_count: number;
+    assigned_cases: number;
+    unassigned_cases: number;
+    paid_cases: number;
+    unpaid_cases: number;
+    unclassified_cases: number;
     total_pos: bigint;
     total_fc: bigint;
     dac: bigint;
@@ -600,11 +836,16 @@ function computeBankingPerformanceBundle(
     s3: bigint;
     s4: bigint;
     s5: bigint;
+    pos_bands: BandAcc[];
+    emi_bands: BandAcc[];
   }
 
   interface ExecAcc {
     executive_id: number;
     case_count: number;
+    paid_cases: number;
+    unpaid_cases: number;
+    unclassified_cases: number;
     total_pos: bigint;
     dac: bigint;
     ecs: bigint;
@@ -625,6 +866,32 @@ function computeBankingPerformanceBundle(
     s5: bigint;
   }
 
+  const createExecAcc = (executiveId: number): ExecAcc => ({
+    executive_id: executiveId,
+    case_count: 0,
+    paid_cases: 0,
+    unpaid_cases: 0,
+    unclassified_cases: 0,
+    total_pos: 0n,
+    dac: 0n,
+    ecs: 0n,
+    spl: 0n,
+    total_paid: 0n,
+    rem_pos: 0n,
+    rem_fc: 0n,
+    total_emis_h: 0n,
+    full_emis_count: 0,
+    team_paid_cases: 0,
+    team_paid_pos: 0n,
+    team_rb_cases: 0,
+    team_rb_pos: 0n,
+    s1: 0n,
+    s2: 0n,
+    s3: 0n,
+    s4: 0n,
+    s5: 0n,
+  });
+
   interface BucketAcc {
     bucket: string;
     required_emis: number;
@@ -640,6 +907,25 @@ function computeBankingPerformanceBundle(
   const cityMap = new Map<string, CityAcc>();
   const execMap = new Map<number, ExecAcc>();
   const bucketMap = new Map<string, BucketAcc>();
+
+  // Pre-seed ALL active EMPLOYEE staff authorized in scope so 0-case executives always appear
+  const allowedClientsSet = authorizedClientIds
+    ? new Set(authorizedClientIds)
+    : new Set(store.clients.filter((cl) => cl.organization_id === orgId).map((cl) => cl.id));
+  for (const u of store.users) {
+    if (u.organization_id !== orgId || u.role !== 'EMPLOYEE' || u.status !== 'ACTIVE') continue;
+    if (params.clientId && params.clientId > 0) {
+      if (!u.authorized_client_ids.includes(params.clientId)) continue;
+    } else if (!u.authorized_client_ids.some((cid) => allowedClientsSet.has(cid))) {
+      continue;
+    }
+    if (params.executiveId && params.executiveId > 0 && u.id !== params.executiveId) continue;
+    if (params.city && u.city && u.city !== params.city) {
+      // If city filter is active and executive is from another city, only add if they own a scoped case below
+      continue;
+    }
+    execMap.set(u.id, createExecAcc(u.id));
+  }
   const shortfallRows: Array<{
     case_id: number;
     agreement_id: string;
@@ -734,11 +1020,21 @@ function computeBankingPerformanceBundle(
     totalShort += sTot;
     if (sTot > 0n) shortCasesCount++;
 
+    const isAssigned = c.current_owner_id !== null;
+    const isPaid = paidCaseIds.has(c.id);
+    const isUnc = !isPaid && unclassifiedCaseIds.has(c.id);
+    const isUnpaid = !isPaid && !isUnc;
+
     // City accumulator
     const cityKey = c.city || 'Unknown';
     const ca = cityMap.get(cityKey) ?? {
       city: cityKey,
       case_count: 0,
+      assigned_cases: 0,
+      unassigned_cases: 0,
+      paid_cases: 0,
+      unpaid_cases: 0,
+      unclassified_cases: 0,
       total_pos: 0n,
       total_fc: 0n,
       dac: 0n,
@@ -761,8 +1057,16 @@ function computeBankingPerformanceBundle(
       s3: 0n,
       s4: 0n,
       s5: 0n,
+      pos_bands: initPosBands(),
+      emi_bands: initEmiBands(),
     };
     ca.case_count++;
+    if (isAssigned) ca.assigned_cases++;
+    else ca.unassigned_cases++;
+    if (isPaid) ca.paid_cases++;
+    else if (isUnc) ca.unclassified_cases++;
+    else ca.unpaid_cases++;
+
     ca.total_pos += posP;
     ca.total_fc += fcP;
     ca.dac += dacP;
@@ -793,6 +1097,33 @@ function computeBankingPerformanceBundle(
     ca.s3 += s3;
     ca.s4 += s4;
     ca.s5 += s5;
+
+    const pBand = getPosBand(posP);
+    const pAcc = ca.pos_bands.find((b) => b.band_key === pBand.band_key);
+    if (pAcc) {
+      pAcc.case_count++;
+      pAcc.total_pos += posP;
+      pAcc.total_emi += emiP;
+      if (isAssigned) pAcc.assigned_cases++;
+      else pAcc.unassigned_cases++;
+      if (isPaid) pAcc.paid_cases++;
+      else if (isUnpaid) pAcc.unpaid_cases++;
+      pAcc.total_paid += totalPaidP;
+    }
+
+    const eBand = getEmiBand(emiP);
+    const eAcc = ca.emi_bands.find((b) => b.band_key === eBand.band_key);
+    if (eAcc) {
+      eAcc.case_count++;
+      eAcc.total_pos += posP;
+      eAcc.total_emi += emiP;
+      if (isAssigned) eAcc.assigned_cases++;
+      else eAcc.unassigned_cases++;
+      if (isPaid) eAcc.paid_cases++;
+      else if (isUnpaid) eAcc.unpaid_cases++;
+      eAcc.total_paid += totalPaidP;
+    }
+
     cityMap.set(cityKey, ca);
 
     // Bucket accumulator
@@ -819,29 +1150,11 @@ function computeBankingPerformanceBundle(
 
     // Executive / Team accumulator (credit current owner on case portfolio)
     if (c.current_owner_id) {
-      const ea = execMap.get(c.current_owner_id) ?? {
-        executive_id: c.current_owner_id,
-        case_count: 0,
-        total_pos: 0n,
-        dac: 0n,
-        ecs: 0n,
-        spl: 0n,
-        total_paid: 0n,
-        rem_pos: 0n,
-        rem_fc: 0n,
-        total_emis_h: 0n,
-        full_emis_count: 0,
-        team_paid_cases: 0,
-        team_paid_pos: 0n,
-        team_rb_cases: 0,
-        team_rb_pos: 0n,
-        s1: 0n,
-        s2: 0n,
-        s3: 0n,
-        s4: 0n,
-        s5: 0n,
-      };
+      const ea = execMap.get(c.current_owner_id) ?? createExecAcc(c.current_owner_id);
       ea.case_count++;
+      if (isPaid) ea.paid_cases++;
+      else if (isUnc) ea.unclassified_cases++;
+      else ea.unpaid_cases++;
       ea.total_pos += posP;
       ea.dac += dacP;
       ea.ecs += ecsP;
@@ -912,10 +1225,35 @@ function computeBankingPerformanceBundle(
     return a.city.localeCompare(b.city);
   });
 
+  const formatBandOut = (b: BandAcc) => ({
+    band_key: b.band_key,
+    label: b.label,
+    min_amount: b.min_amount,
+    max_amount: b.max_amount,
+    case_count: b.case_count,
+    total_pos: paiseToDecimal(b.total_pos),
+    total_emi: paiseToDecimal(b.total_emi),
+    assigned_cases: b.assigned_cases,
+    unassigned_cases: b.unassigned_cases,
+    paid_cases: b.paid_cases,
+    unpaid_cases: b.unpaid_cases,
+    total_paid: paiseToDecimal(b.total_paid),
+    drill_params: b.drill_params,
+  });
+
   const city_performance = sortedCities.map((ca, idx) => ({
     priority_rank: idx + 1,
     city: ca.city,
     case_count: ca.case_count,
+    assigned_cases: ca.assigned_cases,
+    assigned_pct: pctOfPaise(BigInt(ca.assigned_cases), BigInt(Math.max(1, ca.case_count))),
+    unassigned_cases: ca.unassigned_cases,
+    unassigned_pct: pctOfPaise(BigInt(ca.unassigned_cases), BigInt(Math.max(1, ca.case_count))),
+    paid_cases: ca.paid_cases,
+    paid_pct: pctOfPaise(BigInt(ca.paid_cases), BigInt(Math.max(1, ca.case_count))),
+    unpaid_cases: ca.unpaid_cases,
+    unpaid_pct: pctOfPaise(BigInt(ca.unpaid_cases), BigInt(Math.max(1, ca.case_count))),
+    unclassified_cases: ca.unclassified_cases,
     total_pos: paiseToDecimal(ca.total_pos),
     total_approx_foreclosure: paiseToDecimal(ca.total_fc),
     dac_collection: paiseToDecimal(ca.dac),
@@ -948,17 +1286,36 @@ function computeBankingPerformanceBundle(
       ca.main_paid_pos,
       ca.team_paid_pos
     ),
+    pos_ranges: ca.pos_bands.map(formatBandOut),
+    emi_ranges: ca.emi_bands.map(formatBandOut),
   }));
+
+  const scopedIdSet = new Set(scopedCases.map((c) => c.id));
+  const latestFollowUpMap = getLatestFollowUpMap(orgId);
 
   const team_performance = Array.from(execMap.values())
     .map((ea) => {
       const u = store.users.find((usr) => usr.id === ea.executive_id);
+      const scorecard = computeExecutiveCallingScorecard(orgId, ea.executive_id, scopedIdSet, latestFollowUpMap);
+      const execTargets = getExecutiveActiveTargets(orgId, ea.executive_id, params.targetMonth, params.clientId);
+      const personal_target_evaluations = evaluateTargetsForMetrics(
+        execTargets,
+        ea.total_pos,
+        ea.team_paid_pos,
+        ea.team_paid_pos
+      );
       return {
         executive_id: ea.executive_id,
         executive_name: u?.full_name ?? `User #${ea.executive_id}`,
         employee_code: u?.employee_code ?? '',
         city: u?.city ?? null,
+        is_assigned: ea.case_count > 0,
+        max_active_cases: u?.max_active_cases ?? 0,
+        max_active_pos: u?.max_active_pos ?? '0.00',
         case_count: ea.case_count,
+        paid_cases: ea.paid_cases,
+        unpaid_cases: ea.unpaid_cases,
+        unclassified_cases: ea.unclassified_cases,
         total_pos: paiseToDecimal(ea.total_pos),
         dac_collection: paiseToDecimal(ea.dac),
         ecs_collection: paiseToDecimal(ea.ecs),
@@ -979,9 +1336,27 @@ function computeBankingPerformanceBundle(
         emi_3_short_total: paiseToDecimal(ea.s3),
         emi_4_short_total: paiseToDecimal(ea.s4),
         emi_5_short_total: paiseToDecimal(ea.s5),
+        calls_logged: scorecard.calls_logged,
+        calls_today_ist: scorecard.calls_today_ist,
+        contactable_calls: scorecard.contactable_calls,
+        contactable_pct: scorecard.contactable_pct,
+        rnr_nc_calls: scorecard.rnr_nc_calls,
+        ptps_logged: scorecard.ptps_logged,
+        ptps_converted: scorecard.ptps_converted,
+        ptp_conversion_pct: scorecard.ptp_conversion_pct,
+        overdue_followups: scorecard.overdue_followups,
+        personal_target_evaluations,
       };
     })
-    .sort((a, b) => Number(toPaise(b.team_paid_pos) - toPaise(a.team_paid_pos)) || b.case_count - a.case_count);
+    .sort((a, b) => {
+      if ((b.case_count > 0 ? 1 : 0) !== (a.case_count > 0 ? 1 : 0)) {
+        return (b.case_count > 0 ? 1 : 0) - (a.case_count > 0 ? 1 : 0);
+      }
+      const pDiff = Number(toPaise(b.team_paid_pos) - toPaise(a.team_paid_pos));
+      if (pDiff !== 0) return pDiff;
+      if (b.case_count !== a.case_count) return b.case_count - a.case_count;
+      return a.executive_name.localeCompare(b.executive_name);
+    });
 
   const bucket_performance = Array.from(bucketMap.values())
     .map((ba) => ({
@@ -1048,6 +1423,264 @@ function computeBankingPerformanceBundle(
     team_performance,
     bucket_performance,
     shortfall_cases,
+  };
+}
+
+function isContactSlotUnreachable(avail: string | null | undefined, std: string | null | undefined): boolean {
+  const a = (avail ?? '').trim();
+  const s = (std ?? '').trim();
+  return a === 'No' || s === 'RNR' || s === 'Non Contactable';
+}
+
+function isContactSlotReachable(avail: string | null | undefined, std: string | null | undefined): boolean {
+  const a = (avail ?? '').trim();
+  const s = (std ?? '').trim();
+  if (a === 'Yes' || a === 'Third Party') return true;
+  if (a === '' && s !== '' && !isContactSlotUnreachable('', s)) return true;
+  return false;
+}
+
+export function classifyCaseReachability(c: {
+  last_standard_feedback?: string | null;
+  last_feedback_at?: string | null;
+  last_availability?: string | null;
+  last_ref1_availability?: string | null;
+  last_ref1_standard_feedback?: string | null;
+  last_ref2_availability?: string | null;
+  last_ref2_standard_feedback?: string | null;
+}):
+  | 'ALL_3_UNREACHABLE'
+  | 'MAIN_NC_REF_REACHABLE'
+  | 'MAIN_NC_REF_PENDING'
+  | 'MAIN_REACHABLE'
+  | 'NEVER_CALLED' {
+  if (!c.last_standard_feedback && !c.last_feedback_at) {
+    return 'NEVER_CALLED';
+  }
+  const mainUnreach = isContactSlotUnreachable(c.last_availability, c.last_standard_feedback);
+  if (!mainUnreach) {
+    return 'MAIN_REACHABLE';
+  }
+  const r1Unreach = isContactSlotUnreachable(c.last_ref1_availability, c.last_ref1_standard_feedback);
+  const r2Unreach = isContactSlotUnreachable(c.last_ref2_availability, c.last_ref2_standard_feedback);
+  if (r1Unreach && r2Unreach) {
+    return 'ALL_3_UNREACHABLE';
+  }
+  const r1Reach = isContactSlotReachable(c.last_ref1_availability, c.last_ref1_standard_feedback);
+  const r2Reach = isContactSlotReachable(c.last_ref2_availability, c.last_ref2_standard_feedback);
+  if (r1Reach || r2Reach) {
+    return 'MAIN_NC_REF_REACHABLE';
+  }
+  return 'MAIN_NC_REF_PENDING';
+}
+
+function computeFeedbackAnalytics(
+  scopedCases: CaseRecord[],
+  paidCaseIds: Set<number>
+) {
+  let totalPosP = 0n;
+  let calledCases = 0;
+  let neverCalledCases = 0;
+  let neverCalledPosP = 0n;
+  let contactableCases = 0;
+  let ptpCases = 0;
+  let ptpPosP = 0n;
+  let unreachableCases = 0;
+  let unreachablePosP = 0n;
+  let holdCases = 0;
+  let releaseTaggedCases = 0;
+  let paidTaggedCases = 0;
+  let refVerifiedOnUnreachable = 0;
+  let all3UnreachableCases = 0;
+  let all3UnreachablePosP = 0n;
+  let mainNcRefReachableCases = 0;
+  let mainNcRefReachablePosP = 0n;
+
+  interface CatAcc {
+    category_key: string;
+    label: string;
+    case_count: number;
+    total_pos: bigint;
+    paid_cases: number;
+    paid_pos: bigint;
+    unpaid_cases: number;
+    unpaid_pos: bigint;
+    drill_params: string;
+  }
+
+  const makeAcc = (category_key: string, label: string, drill_params: string): CatAcc => ({
+    category_key,
+    label,
+    case_count: 0,
+    total_pos: 0n,
+    paid_cases: 0,
+    paid_pos: 0n,
+    unpaid_cases: 0,
+    unpaid_pos: 0n,
+    drill_params,
+  });
+
+  const mainMap = new Map<string, CatAcc>();
+  for (const opt of STANDARD_FEEDBACK_OPTIONS) {
+    mainMap.set(opt, makeAcc(opt, opt, `standard_feedback=${encodeURIComponent(opt)}`));
+  }
+  mainMap.set('NO_FEEDBACK', makeAcc('NO_FEEDBACK', 'Never Called / No Feedback', 'standard_feedback=NO_FEEDBACK'));
+
+  const ref1Map = new Map<string, CatAcc>();
+  for (const opt of STANDARD_FEEDBACK_OPTIONS) {
+    ref1Map.set(opt, makeAcc(opt, opt, `ref1_standard_feedback=${encodeURIComponent(opt)}`));
+  }
+  ref1Map.set('NO_REF1_FEEDBACK', makeAcc('NO_REF1_FEEDBACK', 'No REF 1 Feedback Logged', 'ref1_standard_feedback=NO_FEEDBACK'));
+
+  const ref2Map = new Map<string, CatAcc>();
+  for (const opt of STANDARD_FEEDBACK_OPTIONS) {
+    ref2Map.set(opt, makeAcc(opt, opt, `ref2_standard_feedback=${encodeURIComponent(opt)}`));
+  }
+  ref2Map.set('NO_REF2_FEEDBACK', makeAcc('NO_REF2_FEEDBACK', 'No REF 2 Feedback Logged', 'ref2_standard_feedback=NO_FEEDBACK'));
+
+  const ncMap = new Map<string, CatAcc>();
+  for (const r of NON_CONTACTABLE_REASONS) {
+    ncMap.set(r, makeAcc(r, r, `non_contactable_reason=${encodeURIComponent(r)}`));
+  }
+
+  const typeMap = new Map<string, CatAcc>();
+  for (const t of FEEDBACK_TYPE_OPTIONS) {
+    typeMap.set(t, makeAcc(t, t, `feedback_type=${encodeURIComponent(t)}`));
+  }
+  typeMap.set('UNTAGGED', makeAcc('UNTAGGED', 'Untagged / No Feedback', 'standard_feedback=NO_FEEDBACK'));
+
+  const availMap = new Map<string, CatAcc>();
+  for (const a of AVAILABILITY_OPTIONS) {
+    availMap.set(a, makeAcc(a, a, `availability=${encodeURIComponent(a)}`));
+  }
+  availMap.set('NOT_CALLED', makeAcc('NOT_CALLED', 'Not Called Yet', 'standard_feedback=NO_FEEDBACK'));
+
+  const reachComboMap = new Map<string, CatAcc>([
+    ['ALL_3_UNREACHABLE', makeAcc('ALL_3_UNREACHABLE', 'All 3 Non Contactable / No (Main + REF 1 + REF 2)', 'reachability_combo=ALL_3_UNREACHABLE')],
+    ['MAIN_NC_REF_REACHABLE', makeAcc('MAIN_NC_REF_REACHABLE', 'Main NC · REF Reachable (Yes / 3rd Party)', 'reachability_combo=MAIN_NC_REF_REACHABLE')],
+    ['MAIN_NC_REF_PENDING', makeAcc('MAIN_NC_REF_PENDING', 'Main NC · REF Pending Verification', 'reachability_combo=MAIN_NC_REF_PENDING')],
+    ['MAIN_REACHABLE', makeAcc('MAIN_REACHABLE', 'Main Contactable', 'reachability_combo=MAIN_REACHABLE')],
+    ['NEVER_CALLED', makeAcc('NEVER_CALLED', 'Never Called Yet', 'reachability_combo=NEVER_CALLED')],
+  ]);
+
+  const addTo = (acc: CatAcc | undefined, posP: bigint, isPaid: boolean) => {
+    if (!acc) return;
+    acc.case_count++;
+    acc.total_pos += posP;
+    if (isPaid) {
+      acc.paid_cases++;
+      acc.paid_pos += posP;
+    } else {
+      acc.unpaid_cases++;
+      acc.unpaid_pos += posP;
+    }
+  };
+
+  for (const c of scopedCases) {
+    const posP = toPaise(c.principal_outstanding);
+    const isPaid = paidCaseIds.has(c.id);
+    totalPosP += posP;
+
+    const mainStd = c.last_standard_feedback || '';
+    const mainAvail = c.last_availability || '';
+    const ncReason = c.last_non_contactable_reason || '';
+    const fbType = c.last_feedback_type || '';
+    const ref1Std = c.last_ref1_standard_feedback || '';
+    const ref2Std = c.last_ref2_standard_feedback || '';
+
+    if (!mainStd && !c.last_feedback_at) {
+      neverCalledCases++;
+      neverCalledPosP += posP;
+      addTo(mainMap.get('NO_FEEDBACK'), posP, isPaid);
+      addTo(availMap.get('NOT_CALLED'), posP, isPaid);
+      addTo(typeMap.get('UNTAGGED'), posP, isPaid);
+    } else {
+      calledCases++;
+      addTo(mainMap.get(mainStd) ?? mainMap.get('NO_FEEDBACK'), posP, isPaid);
+      addTo(availMap.get(mainAvail) ?? availMap.get('NOT_CALLED'), posP, isPaid);
+      addTo(typeMap.get(fbType) ?? typeMap.get('UNTAGGED'), posP, isPaid);
+    }
+
+    addTo(ref1Map.get(ref1Std) ?? ref1Map.get('NO_REF1_FEEDBACK'), posP, isPaid);
+    addTo(ref2Map.get(ref2Std) ?? ref2Map.get('NO_REF2_FEEDBACK'), posP, isPaid);
+
+    const reachCombo = classifyCaseReachability(c);
+    addTo(reachComboMap.get(reachCombo), posP, isPaid);
+    if (reachCombo === 'ALL_3_UNREACHABLE') {
+      all3UnreachableCases++;
+      all3UnreachablePosP += posP;
+    } else if (reachCombo === 'MAIN_NC_REF_REACHABLE') {
+      mainNcRefReachableCases++;
+      mainNcRefReachablePosP += posP;
+    }
+
+    if (mainAvail === 'Yes' || mainAvail === 'Third Party') {
+      contactableCases++;
+    }
+    if (mainStd === 'PTP' || mainStd === 'Multiple PTP') {
+      ptpCases++;
+      ptpPosP += posP;
+    }
+    if (mainStd === 'RNR' || mainStd === 'Non Contactable') {
+      unreachableCases++;
+      unreachablePosP += posP;
+      if (ref1Std && ref2Std) {
+        refVerifiedOnUnreachable++;
+      }
+      if (mainStd === 'Non Contactable' && ncReason) {
+        addTo(ncMap.get(ncReason), posP, isPaid);
+      }
+    }
+    if (fbType === 'Hold') holdCases++;
+    else if (fbType === 'Release') releaseTaggedCases++;
+    else if (fbType === 'Paid') paidTaggedCases++;
+  }
+
+  const totalCount = scopedCases.length;
+  const formatList = (map: Map<string, CatAcc>, keepZero = true) =>
+    Array.from(map.values())
+      .filter((r) => keepZero || r.case_count > 0)
+      .map((r) => ({
+        category_key: r.category_key,
+        label: r.label,
+        case_count: r.case_count,
+        case_pct: pctOfPaise(BigInt(r.case_count), BigInt(Math.max(1, totalCount))),
+        total_pos: paiseToDecimal(r.total_pos),
+        pos_pct: pctOfPaise(r.total_pos, totalPosP),
+        paid_cases: r.paid_cases,
+        paid_pos: paiseToDecimal(r.paid_pos),
+        unpaid_cases: r.unpaid_cases,
+        unpaid_pos: paiseToDecimal(r.unpaid_pos),
+        drill_params: r.drill_params,
+      }))
+      .sort((a, b) => b.case_count - a.case_count || Number(toPaise(b.total_pos) - toPaise(a.total_pos)));
+
+  return {
+    total_filtered_cases: totalCount,
+    total_filtered_pos: paiseToDecimal(totalPosP),
+    called_cases: calledCases,
+    never_called_cases: neverCalledCases,
+    never_called_pos: paiseToDecimal(neverCalledPosP),
+    contactable_cases: contactableCases,
+    ptp_pipeline_cases: ptpCases,
+    ptp_pipeline_pos: paiseToDecimal(ptpPosP),
+    unreachable_cases: unreachableCases,
+    unreachable_pos: paiseToDecimal(unreachablePosP),
+    hold_cases: holdCases,
+    release_tagged_cases: releaseTaggedCases,
+    paid_tagged_cases: paidTaggedCases,
+    ref_verified_on_unreachable: refVerifiedOnUnreachable,
+    all_3_unreachable_cases: all3UnreachableCases,
+    all_3_unreachable_pos: paiseToDecimal(all3UnreachablePosP),
+    main_nc_ref_reachable_cases: mainNcRefReachableCases,
+    main_nc_ref_reachable_pos: paiseToDecimal(mainNcRefReachablePosP),
+    by_main_standard: formatList(mainMap, false),
+    by_ref1_standard: formatList(ref1Map, false),
+    by_ref2_standard: formatList(ref2Map, false),
+    by_non_contactable_reason: formatList(ncMap, true),
+    by_feedback_type: formatList(typeMap, true),
+    by_availability: formatList(availMap, true),
+    by_reachability_combo: formatList(reachComboMap, true),
   };
 }
 
@@ -1181,8 +1814,21 @@ function filterCasesByParams(
     list = list.filter((c) => c.current_owner_id === null);
   }
 
+  if (params.caseStatus) {
+    const cs = params.caseStatus.trim().toUpperCase();
+    if (cs && cs !== 'ALL') {
+      list = list.filter((c) => c.case_status === cs);
+    }
+  }
+
   if (params.bucket) {
     list = list.filter((c) => c.bucket === params.bucket);
+  }
+  if (params.state) {
+    const stFilter = params.state.trim().toLowerCase();
+    if (stFilter && stFilter !== 'all') {
+      list = list.filter((c) => (c.state ?? inferStateFromCity(c.city) ?? '').toLowerCase() === stFilter);
+    }
   }
   if (params.city) {
     list = list.filter((c) => c.city === params.city);
@@ -1206,6 +1852,48 @@ function filterCasesByParams(
     list = list.filter((c) => !paidCaseIds.has(c.id) && unclassifiedCaseIds.has(c.id));
   } else if (paymentState === 'PARTIAL') {
     list = list.filter((c) => partialCaseIds.has(c.id));
+  }
+
+  if (params.standardFeedback) {
+    if (params.standardFeedback === 'NEVER_CALLED') {
+      list = list.filter((c) => !c.last_standard_feedback && !c.last_feedback_at);
+    } else {
+      list = list.filter((c) => c.last_standard_feedback === params.standardFeedback);
+    }
+  }
+  if (params.nonContactableReason) {
+    list = list.filter((c) => c.last_non_contactable_reason === params.nonContactableReason);
+  }
+  if (params.availability) {
+    list = list.filter((c) => c.last_availability === params.availability);
+  }
+  if (params.feedbackType) {
+    list = list.filter((c) => c.last_feedback_type === params.feedbackType);
+  }
+  if (params.ref1StandardFeedback) {
+    if (params.ref1StandardFeedback === 'NO_FEEDBACK') {
+      list = list.filter((c) => !c.last_ref1_standard_feedback);
+    } else {
+      list = list.filter((c) => c.last_ref1_standard_feedback === params.ref1StandardFeedback);
+    }
+  }
+  if (params.ref2StandardFeedback) {
+    if (params.ref2StandardFeedback === 'NO_FEEDBACK') {
+      list = list.filter((c) => !c.last_ref2_standard_feedback);
+    } else {
+      list = list.filter((c) => c.last_ref2_standard_feedback === params.ref2StandardFeedback);
+    }
+  }
+  if (params.reachabilityCombo) {
+    const allowed = new Set(
+      params.reachabilityCombo
+        .split(',')
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean)
+    );
+    if (allowed.size > 0) {
+      list = list.filter((c) => allowed.has(classifyCaseReachability(c)));
+    }
   }
 
   return { cases: list, assignmentState, paymentState };
@@ -1380,7 +2068,7 @@ export function buildManagementDashboard(
   const bucketScope = filterCasesByParams(
     orgId,
     authorizedClientIds,
-    { clientId: params.clientId, assignmentState },
+    { clientId: params.clientId, assignmentState, caseStatus: params.caseStatus, state: params.state },
     paidCaseIds,
     unclassifiedCaseIds,
     partialCaseIds,
@@ -1388,10 +2076,33 @@ export function buildManagementDashboard(
   ).cases;
   const buckets = Array.from(new Set(bucketScope.map((c) => c.bucket))).sort();
 
+  const stateScope = filterCasesByParams(
+    orgId,
+    authorizedClientIds,
+    { clientId: params.clientId, assignmentState, caseStatus: params.caseStatus, bucket: params.bucket },
+    paidCaseIds,
+    unclassifiedCaseIds,
+    partialCaseIds,
+    true
+  ).cases;
+  const states = Array.from(
+    new Set(
+      stateScope
+        .map((c) => c.state ?? inferStateFromCity(c.city))
+        .filter((s): s is string => Boolean(s && s.trim()))
+    )
+  ).sort((a, b) => a.localeCompare(b));
+
   const cityScope = filterCasesByParams(
     orgId,
     authorizedClientIds,
-    { clientId: params.clientId, assignmentState, bucket: params.bucket },
+    {
+      clientId: params.clientId,
+      assignmentState,
+      caseStatus: params.caseStatus,
+      bucket: params.bucket,
+      state: params.state,
+    },
     paidCaseIds,
     unclassifiedCaseIds,
     partialCaseIds,
@@ -1412,7 +2123,9 @@ export function buildManagementDashboard(
       {
         clientId: params.clientId,
         assignmentState: 'ASSIGNED',
+        caseStatus: params.caseStatus,
         bucket: params.bucket,
+        state: params.state,
         city: params.city,
       },
       paidCaseIds,
@@ -1541,7 +2254,13 @@ export function buildManagementDashboard(
       total_pos: sumPos(list),
     }));
 
-  const bankingBundle = computeBankingPerformanceBundle(orgId, scopedCases, paidTxsInDate, params);
+  const bankingBundle = computeBankingPerformanceBundle(
+    orgId,
+    scopedCases,
+    paidTxsInDate,
+    params,
+    authorizedClientIds
+  );
 
   return {
     kpis: {
@@ -1583,6 +2302,7 @@ export function buildManagementDashboard(
     facets: {
       buckets,
       cities,
+      states,
       executives,
       executive_selector_visible: assignmentState === 'ASSIGNED',
     },
@@ -1598,8 +2318,232 @@ export function buildManagementDashboard(
     },
     reconciliation: computeReconciliation(orgId, params.clientId),
     ...bankingBundle,
+    bucket_matrix: computeBucketMatrix(
+      orgId,
+      scopedCases,
+      paidTxsInDate,
+      paidCaseIds,
+      unclassifiedCaseIds
+    ),
+    feedback_analytics: computeFeedbackAnalytics(scopedCases, paidCaseIds),
     generated_at_utc: new Date().toISOString(),
   };
+}
+
+function bucketRank(bucket: string): number {
+  const b = normalizeBucketCode(bucket);
+  const order = ['B0', 'B1', 'B2', 'B3', 'B4', 'B5', 'B6+', 'RECOVERY', 'CROSS_SELL'];
+  const idx = order.indexOf(b);
+  return idx >= 0 ? idx : 99;
+}
+
+function computeBucketMatrix(
+  orgId: number,
+  scopedCases: CaseRecord[],
+  paidTxsInDate: PaymentTransactionRecord[],
+  paidCaseIds: Set<number>,
+  unclassifiedCaseIds: Set<number>
+) {
+  const releasedCaseIds = new Set(
+    store.releaseRequests
+      .filter((rr) => rr.organization_id === orgId && rr.status === 'APPROVED')
+      .map((rr) => rr.case_id)
+  );
+
+  const txByCaseId = new Map<number, { dac: bigint; ecs: bigint; spl: bigint }>();
+  for (const pt of paidTxsInDate) {
+    const cur = txByCaseId.get(pt.case_id) ?? { dac: 0n, ecs: 0n, spl: 0n };
+    const amt = toPaise(pt.amount);
+    if (pt.payment_type === 'DAC') cur.dac += amt;
+    else if (pt.payment_type === 'ECS') cur.ecs += amt;
+    else if (pt.payment_type === 'SPECIAL') cur.spl += amt;
+    txByCaseId.set(pt.case_id, cur);
+  }
+
+  interface MatrixAcc {
+    total_cases: number;
+    total_pos: bigint;
+    assigned_cases: number;
+    assigned_pos: bigint;
+    assigned_paid_cases: number;
+    assigned_paid_pos: bigint;
+    assigned_unpaid_cases: number;
+    assigned_unpaid_pos: bigint;
+    assigned_unclassified_cases: number;
+    unassigned_cases: number;
+    unassigned_pos: bigint;
+    unassigned_paid_cases: number;
+    unassigned_paid_pos: bigint;
+    unassigned_unpaid_cases: number;
+    unassigned_unpaid_pos: bigint;
+    unassigned_unclassified_cases: number;
+    ready_to_assign_cases: number;
+    ready_to_assign_pos: bigint;
+    released_cases: number;
+    released_pos: bigint;
+    dac: bigint;
+    ecs: bigint;
+    spl: bigint;
+  }
+
+  const newAcc = (): MatrixAcc => ({
+    total_cases: 0,
+    total_pos: 0n,
+    assigned_cases: 0,
+    assigned_pos: 0n,
+    assigned_paid_cases: 0,
+    assigned_paid_pos: 0n,
+    assigned_unpaid_cases: 0,
+    assigned_unpaid_pos: 0n,
+    assigned_unclassified_cases: 0,
+    unassigned_cases: 0,
+    unassigned_pos: 0n,
+    unassigned_paid_cases: 0,
+    unassigned_paid_pos: 0n,
+    unassigned_unpaid_cases: 0,
+    unassigned_unpaid_pos: 0n,
+    unassigned_unclassified_cases: 0,
+    ready_to_assign_cases: 0,
+    ready_to_assign_pos: 0n,
+    released_cases: 0,
+    released_pos: 0n,
+    dac: 0n,
+    ecs: 0n,
+    spl: 0n,
+  });
+
+  const addCaseToAcc = (acc: MatrixAcc, c: CaseRecord) => {
+    const pos = toPaise(c.principal_outstanding);
+    const isAssigned = c.current_owner_id !== null;
+    const isPaid = paidCaseIds.has(c.id);
+    const isUnc = !isPaid && unclassifiedCaseIds.has(c.id);
+    const isUnpaid = !isPaid && !isUnc;
+
+    acc.total_cases++;
+    acc.total_pos += pos;
+
+    if (isAssigned) {
+      acc.assigned_cases++;
+      acc.assigned_pos += pos;
+      if (isPaid) {
+        acc.assigned_paid_cases++;
+        acc.assigned_paid_pos += pos;
+      } else if (isUnpaid) {
+        acc.assigned_unpaid_cases++;
+        acc.assigned_unpaid_pos += pos;
+      } else {
+        acc.assigned_unclassified_cases++;
+      }
+    } else {
+      acc.unassigned_cases++;
+      acc.unassigned_pos += pos;
+      if (isPaid) {
+        acc.unassigned_paid_cases++;
+        acc.unassigned_paid_pos += pos;
+      } else if (isUnpaid) {
+        acc.unassigned_unpaid_cases++;
+        acc.unassigned_unpaid_pos += pos;
+      } else {
+        acc.unassigned_unclassified_cases++;
+      }
+    }
+
+    if (c.case_status === 'READY_TO_ASSIGN') {
+      acc.ready_to_assign_cases++;
+      acc.ready_to_assign_pos += pos;
+    }
+    if (releasedCaseIds.has(c.id)) {
+      acc.released_cases++;
+      acc.released_pos += pos;
+    }
+
+    const tx = txByCaseId.get(c.id);
+    if (tx) {
+      acc.dac += tx.dac;
+      acc.ecs += tx.ecs;
+      acc.spl += tx.spl;
+    }
+  };
+
+  const formatAcc = (acc: MatrixAcc) => ({
+    total_cases: acc.total_cases,
+    total_pos: paiseToDecimal(acc.total_pos),
+    assigned_cases: acc.assigned_cases,
+    assigned_pos: paiseToDecimal(acc.assigned_pos),
+    assigned_paid_cases: acc.assigned_paid_cases,
+    assigned_paid_pos: paiseToDecimal(acc.assigned_paid_pos),
+    assigned_unpaid_cases: acc.assigned_unpaid_cases,
+    assigned_unpaid_pos: paiseToDecimal(acc.assigned_unpaid_pos),
+    assigned_unclassified_cases: acc.assigned_unclassified_cases,
+    unassigned_cases: acc.unassigned_cases,
+    unassigned_pos: paiseToDecimal(acc.unassigned_pos),
+    unassigned_paid_cases: acc.unassigned_paid_cases,
+    unassigned_paid_pos: paiseToDecimal(acc.unassigned_paid_pos),
+    unassigned_unpaid_cases: acc.unassigned_unpaid_cases,
+    unassigned_unpaid_pos: paiseToDecimal(acc.unassigned_unpaid_pos),
+    unassigned_unclassified_cases: acc.unassigned_unclassified_cases,
+    ready_to_assign_cases: acc.ready_to_assign_cases,
+    ready_to_assign_pos: paiseToDecimal(acc.ready_to_assign_pos),
+    released_cases: acc.released_cases,
+    released_pos: paiseToDecimal(acc.released_pos),
+    dac_collection: paiseToDecimal(acc.dac),
+    ecs_collection: paiseToDecimal(acc.ecs),
+    special_collection: paiseToDecimal(acc.spl),
+  });
+
+  const bucketGroups = new Map<
+    string,
+    {
+      bucket: string;
+      acc: MatrixAcc;
+      cities: Map<string, { city: string; state: string | null; acc: MatrixAcc }>;
+    }
+  >();
+
+  for (const c of scopedCases) {
+    const bKey = c.bucket || 'UNSPECIFIED';
+    let bGrp = bucketGroups.get(bKey);
+    if (!bGrp) {
+      bGrp = { bucket: bKey, acc: newAcc(), cities: new Map() };
+      bucketGroups.set(bKey, bGrp);
+    }
+    addCaseToAcc(bGrp.acc, c);
+
+    const cityKey = c.city || 'Unknown';
+    const resolvedState = c.state ?? inferStateFromCity(c.city);
+    let cGrp = bGrp.cities.get(cityKey);
+    if (!cGrp) {
+      cGrp = { city: cityKey, state: resolvedState, acc: newAcc() };
+      bGrp.cities.set(cityKey, cGrp);
+    } else if (!cGrp.state && resolvedState) {
+      cGrp.state = resolvedState;
+    }
+    addCaseToAcc(cGrp.acc, c);
+  }
+
+  return Array.from(bucketGroups.values())
+    .sort((a, b) => {
+      const ra = bucketRank(a.bucket);
+      const rb = bucketRank(b.bucket);
+      if (ra !== rb) return ra - rb;
+      return a.bucket.localeCompare(b.bucket);
+    })
+    .map((bGrp) => ({
+      bucket: bGrp.bucket,
+      ...formatAcc(bGrp.acc),
+      cities: Array.from(bGrp.cities.values())
+        .sort((a, b) => {
+          if (b.acc.total_pos !== a.acc.total_pos) {
+            return b.acc.total_pos > a.acc.total_pos ? 1 : -1;
+          }
+          return a.city.localeCompare(b.city);
+        })
+        .map((cGrp) => ({
+          city: cGrp.city,
+          state: cGrp.state,
+          ...formatAcc(cGrp.acc),
+        })),
+    }));
 }
 
 function computeHierarchyRows(
@@ -2193,6 +3137,71 @@ export function buildEmployeeDashboard(orgId: number, userId: number, authorized
     }
   }
 
+  const latestFollowUpMap = getLatestFollowUpMap(orgId);
+  const calling_scorecard = computeExecutiveCallingScorecard(orgId, userId, undefined, latestFollowUpMap);
+  const istToday = toIstDateStr(new Date().toISOString()) ?? '';
+
+  const personalTargetsRaw = getExecutiveActiveTargets(orgId, userId);
+  const personal_targets = personalTargetsRaw.map((t) => {
+    const scopedOwned = t.client_id ? allOwnedNow.filter((c) => c.client_id === t.client_id) : allOwnedNow;
+    let scopedTotalPos = 0n;
+    let scopedTeamPaidPos = 0n;
+    for (const c of scopedOwned) {
+      const p = toPaise(c.principal_outstanding);
+      scopedTotalPos += p;
+      const ev = evaluateCaseEmiAnalytics(orgId, c);
+      if (ev.qualifies_team_paid) scopedTeamPaidPos += p;
+    }
+    const evaluated = evaluateTargetsForMetrics([t], scopedTotalPos, scopedTeamPaidPos, scopedTeamPaidPos)[0];
+    const cl = t.client_id ? store.clients.find((c) => c.id === t.client_id) : null;
+    return {
+      ...evaluated,
+      executive_id: t.executive_id,
+      client_name: cl?.name ?? 'All Clients',
+    };
+  });
+
+  const ptpFollowItems: Array<{
+    case_id: number;
+    agreement_id: string;
+    customer_name: string;
+    mobile_number: string;
+    client_name: string;
+    city: string;
+    bucket: string;
+    emi_amount: string;
+    principal_outstanding: string;
+    last_standard_feedback: string | null;
+    last_feedback_type: string | null;
+    next_follow_up_at: string;
+    schedule_bucket: 'OVERDUE' | 'TODAY' | 'UPCOMING';
+  }> = [];
+  for (const c of myCases) {
+    const nextAt = latestFollowUpMap.get(c.id);
+    if (!nextAt) continue;
+    const fDate = toIstDateStr(nextAt);
+    if (!fDate) continue;
+    const bucketType: 'OVERDUE' | 'TODAY' | 'UPCOMING' =
+      fDate < istToday ? 'OVERDUE' : fDate === istToday ? 'TODAY' : 'UPCOMING';
+    const cl = store.clients.find((x) => x.id === c.client_id);
+    ptpFollowItems.push({
+      case_id: c.id,
+      agreement_id: c.agreement_id,
+      customer_name: c.customer_name,
+      mobile_number: c.mobile_number,
+      client_name: cl?.name ?? 'Client',
+      city: c.city,
+      bucket: c.bucket,
+      emi_amount: c.emi_amount,
+      principal_outstanding: c.principal_outstanding,
+      last_standard_feedback: c.last_standard_feedback,
+      last_feedback_type: c.last_feedback_type,
+      next_follow_up_at: nextAt,
+      schedule_bucket: bucketType,
+    });
+  }
+  ptpFollowItems.sort((a, b) => a.next_follow_up_at.localeCompare(b.next_follow_up_at));
+
   const dacColl = sumTx(dacPaid);
   const ecsColl = sumTx(ecsPaid);
   const splColl = sumTx(splPaid);
@@ -2219,6 +3228,14 @@ export function buildEmployeeDashboard(orgId: number, userId: number, authorized
     team_rollback_pct: pctOfPaise(teamRbPos, teamTotalPos),
     full_emis_total: fullEmisTotal,
     shortfall_total: paiseToDecimal(shortfallTotal),
+    calling_scorecard,
+    personal_targets,
+    ptp_followups: {
+      overdue_count: calling_scorecard.overdue_followups,
+      due_today_count: calling_scorecard.due_today_followups,
+      upcoming_count: calling_scorecard.upcoming_followups,
+      items: ptpFollowItems.slice(0, 15),
+    },
     unpaid_payments_count: unpaidTxs.length,
     unpaid_payments_total: sumTx(unpaidTxs),
     unpaid_records: unpaidTxs.slice(0, 25).map((pt) => {
@@ -3319,6 +4336,50 @@ export function generateReportData(
     };
   }
 
+  // 29. Excel Pivot-Ready Master Portfolio
+  if (reportKey === 'pivot_master_portfolio') {
+    const rows = buildPivotMasterRows(orgId, authorizedClientIds, params);
+    const totalPosAll = sumDecimalStrings(rows.map((r) => String(r.principal_outstanding)));
+    const totalPaidAll = sumDecimalStrings(rows.map((r) => String(r.total_paid)));
+    return {
+      report: meta,
+      columns: [
+        { key: 'agreement_id', label: 'Agreement ID', type: 'code' },
+        { key: 'client_name', label: 'Client', type: 'text' },
+        { key: 'customer_name', label: 'Customer', type: 'text' },
+        { key: 'city', label: 'City', type: 'text' },
+        { key: 'bucket', label: 'Bucket', type: 'code' },
+        { key: 'assignment_status', label: 'Assignment', type: 'text' },
+        { key: 'current_owner_name', label: 'Current Owner', type: 'text' },
+        { key: 'owner_count', label: 'Owners (#)', type: 'count' },
+        { key: 'never_assigned_flag', label: 'Never Assigned', type: 'code' },
+        { key: 'first_assigned_date_ist', label: 'First Assigned (IST)', type: 'code' },
+        { key: 'current_since_date_ist', label: 'Current Since (IST)', type: 'code' },
+        { key: 'prior_owners_chain', label: 'Owners Chain', type: 'text' },
+        { key: 'payment_state', label: 'Payment State', type: 'text' },
+        { key: 'pos_range_band', label: 'POS Band', type: 'text' },
+        { key: 'emi_range_band', label: 'EMI Band', type: 'text' },
+        { key: 'emi_amount', label: 'EMI', type: 'currency' },
+        { key: 'principal_outstanding', label: 'POS', type: 'currency' },
+        { key: 'dac_paid', label: 'DAC Paid', type: 'currency' },
+        { key: 'ecs_paid', label: 'ECS Paid', type: 'currency' },
+        { key: 'special_paid', label: 'SPECIAL Paid', type: 'currency' },
+        { key: 'total_paid', label: 'Total Paid', type: 'currency' },
+        { key: 'remaining_pos', label: 'Rem. POS', type: 'currency' },
+        { key: 'total_emis', label: 'Total EMIs', type: 'decimal' },
+        { key: 'qualifies_main_paid', label: 'Main Paid', type: 'code' },
+        { key: 'qualifies_team_paid', label: 'Team Paid', type: 'code' },
+      ],
+      rows,
+      summary: {
+        total_cases: rows.length,
+        total_pos: totalPosAll,
+        total_paid: totalPaidAll,
+      },
+      chart: null,
+    };
+  }
+
   // 20. Allocation performance
   const batchRows = store.allocationBatches
     .filter((b) => b.organization_id === orgId)
@@ -3358,3 +4419,483 @@ export function generateReportData(
     chart: null,
   };
 }
+
+function toIstDateTimeDisplay(utcIso: string | null): string {
+  if (!utcIso) return '';
+  const ms = Date.parse(utcIso);
+  if (!Number.isFinite(ms)) return '';
+  const ist = new Date(ms + 19800_000);
+  return `${ist.toISOString().slice(0, 10)} ${ist.toISOString().slice(11, 16)} IST`;
+}
+
+function calcDaysBetween(fromIso: string, toIso: string | null): number {
+  const start = Date.parse(fromIso);
+  const end = toIso ? Date.parse(toIso) : Date.now();
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return 0;
+  return Math.max(0, Math.floor((end - start) / 86400_000));
+}
+
+export interface OwnershipLedgerQuery {
+  view?: string;
+  ownership_filter?: string;
+  client_id?: number;
+  city?: string;
+  bucket?: string;
+  executive_id?: number;
+  assignment_type?: string;
+  date_from?: string;
+  date_to?: string;
+  q?: string;
+}
+
+export function computeOwnershipLedger(
+  orgId: number,
+  authorizedClientIds: number[],
+  query: OwnershipLedgerQuery
+) {
+  const { paidCaseIds } = getCasePaymentFlags(orgId);
+  let scopedCases = store.cases.filter(
+    (c) => c.organization_id === orgId && authorizedClientIds.includes(c.client_id)
+  );
+  if (query.client_id && query.client_id > 0) {
+    scopedCases = scopedCases.filter((c) => c.client_id === query.client_id);
+  }
+  if (query.city) {
+    scopedCases = scopedCases.filter((c) => c.city === query.city);
+  }
+  if (query.bucket) {
+    scopedCases = scopedCases.filter((c) => c.bucket === query.bucket);
+  }
+
+  const cities = Array.from(new Set(scopedCases.map((c) => c.city))).sort();
+  const buckets = Array.from(new Set(scopedCases.map((c) => c.bucket))).sort(
+    (a, b) => bucketOrderScore(a) - bucketOrderScore(b) || a.localeCompare(b)
+  );
+  const executives = store.users
+    .filter((u) => u.organization_id === orgId && u.role === 'EMPLOYEE')
+    .sort((a, b) => a.full_name.localeCompare(b.full_name))
+    .map((u) => ({ id: u.id, full_name: u.full_name, employee_code: u.employee_code }));
+
+  const qLower = String(query.q ?? '').trim().toLowerCase();
+  const df = query.date_from && /^\d{4}-\d{2}-\d{2}$/.test(query.date_from) ? query.date_from : null;
+  const dt = query.date_to && /^\d{4}-\d{2}-\d{2}$/.test(query.date_to) ? query.date_to : null;
+  const execFilterId = query.executive_id && query.executive_id > 0 ? query.executive_id : null;
+  const assignTypeFilter = String(query.assignment_type ?? '').trim().toUpperCase();
+
+  // Pre-group ownership intervals & paid payments
+  const ohByCase = new Map<number, typeof store.ownershipHistory>();
+  for (const oh of store.ownershipHistory) {
+    if (oh.organization_id !== orgId) continue;
+    const arr = ohByCase.get(oh.case_id) ?? [];
+    arr.push(oh);
+    ohByCase.set(oh.case_id, arr);
+  }
+
+  const paidTxByCase = new Map<number, PaymentTransactionRecord[]>();
+  const paidTxByOh = new Map<number, PaymentTransactionRecord[]>();
+  for (const pt of store.paymentTransactions) {
+    if (pt.organization_id !== orgId || pt.decision_status !== 'PAID') continue;
+    const arr = paidTxByCase.get(pt.case_id) ?? [];
+    arr.push(pt);
+    paidTxByCase.set(pt.case_id, arr);
+    if (pt.ownership_history_id) {
+      const oArr = paidTxByOh.get(pt.ownership_history_id) ?? [];
+      oArr.push(pt);
+      paidTxByOh.set(pt.ownership_history_id, oArr);
+    }
+  }
+
+  const caseRowsAll = scopedCases
+    .map((c) => {
+      const client = store.clients.find((cl) => cl.id === c.client_id);
+      const intervals = (ohByCase.get(c.id) ?? [])
+        .slice()
+        .sort((a, b) => Date.parse(a.assigned_at) - Date.parse(b.assigned_at) || a.id - b.id);
+
+      const formattedIntervals = intervals.map((oh) => {
+        const u = store.users.find((usr) => usr.id === oh.owner_id);
+        const ohTxs = paidTxByOh.get(oh.id) ?? [];
+        const dac = sumTx(ohTxs.filter((t) => t.payment_type === 'DAC'));
+        const ecs = sumTx(ohTxs.filter((t) => t.payment_type === 'ECS'));
+        const spl = sumTx(ohTxs.filter((t) => t.payment_type === 'SPECIAL'));
+        const tot = paiseToDecimal(toPaise(dac) + toPaise(ecs) + toPaise(spl));
+        return {
+          interval_id: oh.id,
+          interval_ref: `OH-${oh.id}`,
+          case_id: c.id,
+          agreement_id: c.agreement_id,
+          customer_name: c.customer_name,
+          city: c.city,
+          bucket: c.bucket,
+          client_name: client?.name ?? 'Unknown',
+          executive_id: oh.owner_id,
+          executive_name: u?.full_name ?? `User #${oh.owner_id}`,
+          employee_code: u?.employee_code ?? '',
+          assignment_type: oh.assignment_type,
+          assigned_at: oh.assigned_at,
+          released_at: oh.released_at,
+          assigned_ist: toIstDateTimeDisplay(oh.assigned_at),
+          released_ist: oh.released_at ? toIstDateTimeDisplay(oh.released_at) : 'Active Now',
+          duration_days: calcDaysBetween(oh.assigned_at, oh.released_at),
+          interval_dac: dac,
+          interval_ecs: ecs,
+          interval_special: spl,
+          interval_total_paid: tot,
+          state: (oh.released_at === null ? 'OPEN' : 'CLOSED') as 'OPEN' | 'CLOSED',
+        };
+      });
+
+      const currentOh = formattedIntervals.find((i) => i.state === 'OPEN') ?? null;
+      const currentOwner = c.current_owner_id ? store.users.find((u) => u.id === c.current_owner_id) : null;
+      const caseTxs = paidTxByCase.get(c.id) ?? [];
+      const totalPaid = sumTx(caseTxs);
+      const chain = formattedIntervals.map((i) => `${i.executive_name} (${i.assigned_ist.slice(0, 10)})`).join(' → ');
+
+      return {
+        case_id: c.id,
+        agreement_id: c.agreement_id,
+        customer_name: c.customer_name,
+        mobile_number: c.mobile_number,
+        city: c.city,
+        bucket: c.bucket,
+        client_id: c.client_id,
+        client_name: client?.name ?? 'Unknown',
+        case_status: c.case_status,
+        settlement_status: c.settlement_status,
+        principal_outstanding: c.principal_outstanding,
+        emi_amount: c.emi_amount,
+        owner_count: formattedIntervals.length,
+        never_assigned: formattedIntervals.length === 0,
+        current_owner_id: c.current_owner_id,
+        current_owner_name: currentOwner?.full_name ?? null,
+        current_owner_code: currentOwner?.employee_code ?? null,
+        first_assigned_at: formattedIntervals[0]?.assigned_at ?? null,
+        current_assigned_at: currentOh?.assigned_at ?? null,
+        days_with_current_owner: currentOh ? currentOh.duration_days : 0,
+        prior_owners_chain: chain,
+        total_paid: totalPaid,
+        is_paid_case: paidCaseIds.has(c.id),
+        intervals: formattedIntervals,
+      };
+    })
+    .filter((row) => {
+      if (execFilterId && !row.intervals.some((i) => i.executive_id === execFilterId)) {
+        return false;
+      }
+      if (assignTypeFilter && !row.intervals.some((i) => i.assignment_type === assignTypeFilter)) {
+        return false;
+      }
+      if (df || dt) {
+        const matchesDate = row.intervals.some((i) => {
+          const d = toIstDateStr(i.assigned_at);
+          if (!d) return false;
+          if (df && d < df) return false;
+          if (dt && d > dt) return false;
+          return true;
+        });
+        if (!matchesDate) return false;
+      }
+      if (qLower) {
+        const hit =
+          row.agreement_id.toLowerCase().includes(qLower) ||
+          row.customer_name.toLowerCase().includes(qLower) ||
+          row.mobile_number.includes(qLower) ||
+          (row.current_owner_name ?? '').toLowerCase().includes(qLower) ||
+          row.prior_owners_chain.toLowerCase().includes(qLower);
+        if (!hit) return false;
+      }
+      return true;
+    });
+
+  const neverAssignedCount = caseRowsAll.filter((r) => r.owner_count === 0).length;
+  const singleOwnerCount = caseRowsAll.filter((r) => r.owner_count === 1).length;
+  const multiOwnerCount = caseRowsAll.filter((r) => r.owner_count >= 2).length;
+  const allIntervals = caseRowsAll.flatMap((r) => r.intervals);
+
+  const summary = {
+    total_cases: caseRowsAll.length,
+    never_assigned_cases: neverAssignedCount,
+    single_owner_cases: singleOwnerCount,
+    multi_owner_cases: multiOwnerCount,
+    total_intervals: allIntervals.length,
+    open_intervals: allIntervals.filter((i) => i.state === 'OPEN').length,
+    closed_intervals: allIntervals.filter((i) => i.state === 'CLOSED').length,
+    total_pos: sumDecimalStrings(caseRowsAll.map((r) => r.principal_outstanding)),
+  };
+
+  const ownershipFilter = String(query.ownership_filter ?? 'ALL').trim().toUpperCase();
+  const filteredCases = caseRowsAll
+    .filter((r) => {
+      if (ownershipFilter === 'NEVER_ASSIGNED') return r.owner_count === 0;
+      if (ownershipFilter === 'SINGLE_OWNER') return r.owner_count === 1;
+      if (ownershipFilter === 'MULTI_OWNER') return r.owner_count >= 2;
+      return true;
+    })
+    .sort((a, b) => {
+      if (b.owner_count !== a.owner_count) return b.owner_count - a.owner_count;
+      return Number(toPaise(b.principal_outstanding) - toPaise(a.principal_outstanding));
+    });
+
+  const filteredIntervals = filteredCases
+    .flatMap((r) => r.intervals)
+    .filter((i) => {
+      if (execFilterId && i.executive_id !== execFilterId) return false;
+      if (assignTypeFilter && i.assignment_type !== assignTypeFilter) return false;
+      if (df || dt) {
+        const d = toIstDateStr(i.assigned_at);
+        if (!d) return false;
+        if (df && d < df) return false;
+        if (dt && d > dt) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => Date.parse(b.assigned_at) - Date.parse(a.assigned_at) || b.interval_id - a.interval_id);
+
+  const view: 'cases' | 'intervals' =
+    String(query.view ?? 'cases').toLowerCase() === 'intervals' ? 'intervals' : 'cases';
+
+  return {
+    view,
+    summary,
+    facets: { cities, buckets, executives },
+    case_rows: filteredCases,
+    interval_rows: filteredIntervals,
+  };
+}
+
+export function buildPivotMasterRows(
+  orgId: number,
+  authorizedClientIds: number[],
+  params: DashboardQueryParams
+) {
+  const { paidCaseIds, partialCaseIds, unclassifiedCaseIds } = getCasePaymentFlags(orgId);
+  const { cases: scopedCases } = filterCasesByParams(
+    orgId,
+    authorizedClientIds,
+    params,
+    paidCaseIds,
+    unclassifiedCaseIds,
+    partialCaseIds,
+    false
+  );
+  const scopedCaseMap = new Map(scopedCases.map((c) => [c.id, c]));
+  const paidTxs = filterPaymentsByDate(
+    store.paymentTransactions.filter(
+      (pt) => pt.organization_id === orgId && pt.decision_status === 'PAID' && scopedCaseMap.has(pt.case_id)
+    ),
+    params.dateFrom,
+    params.dateTo
+  );
+  const txByCase = new Map<number, PaymentTransactionRecord[]>();
+  for (const pt of paidTxs) {
+    const arr = txByCase.get(pt.case_id) ?? [];
+    arr.push(pt);
+    txByCase.set(pt.case_id, arr);
+  }
+  const ohByCase = new Map<number, typeof store.ownershipHistory>();
+  for (const oh of store.ownershipHistory) {
+    if (oh.organization_id !== orgId || !scopedCaseMap.has(oh.case_id)) continue;
+    const arr = ohByCase.get(oh.case_id) ?? [];
+    arr.push(oh);
+    ohByCase.set(oh.case_id, arr);
+  }
+
+  return [...scopedCases]
+    .sort((a, b) => Number(toPaise(b.principal_outstanding) - toPaise(a.principal_outstanding)) || a.agreement_id.localeCompare(b.agreement_id))
+    .map((c) => {
+      const client = store.clients.find((cl) => cl.id === c.client_id);
+      const owner = c.current_owner_id ? store.users.find((u) => u.id === c.current_owner_id) : null;
+      const evalRes = evaluateCaseEmiAnalytics(orgId, c, txByCase.get(c.id) ?? []);
+      const intervals = (ohByCase.get(c.id) ?? [])
+        .slice()
+        .sort((a, b) => Date.parse(a.assigned_at) - Date.parse(b.assigned_at) || a.id - b.id);
+      const chain = intervals
+        .map((i) => store.users.find((u) => u.id === i.owner_id)?.full_name ?? `User #${i.owner_id}`)
+        .join(' -> ');
+      const openOh = intervals.find((i) => i.released_at === null);
+      const isPaid = paidCaseIds.has(c.id);
+      const isUnc = !isPaid && unclassifiedCaseIds.has(c.id);
+      const paymentState = isPaid ? 'PAID' : isUnc ? 'UNCLASSIFIED' : 'UNPAID';
+      const posBand = getPosBand(toPaise(c.principal_outstanding));
+      const emiBand = getEmiBand(toPaise(c.emi_amount));
+
+      return {
+        agreement_id: c.agreement_id,
+        client_name: client?.name ?? 'Unknown',
+        customer_name: c.customer_name,
+        mobile_number: c.mobile_number,
+        ref1_name: c.ref1_name ?? '',
+        ref1_mobile: c.ref1_mobile ?? '',
+        ref2_name: c.ref2_name ?? '',
+        ref2_mobile: c.ref2_mobile ?? '',
+        city: c.city,
+        bucket: c.bucket,
+        assignment_status: c.current_owner_id ? 'ASSIGNED' : 'UNASSIGNED',
+        current_owner_name: owner?.full_name ?? 'Unassigned',
+        current_owner_code: owner?.employee_code ?? '',
+        owner_count: intervals.length,
+        never_assigned_flag: intervals.length === 0 ? 'YES' : 'NO',
+        first_assigned_date_ist: intervals[0] ? toIstDateStr(intervals[0].assigned_at) ?? '' : '',
+        current_since_date_ist: openOh ? toIstDateStr(openOh.assigned_at) ?? '' : '',
+        prior_owners_chain: chain,
+        payment_state: paymentState,
+        case_status: c.case_status,
+        settlement_status: c.settlement_status,
+        availability: c.last_availability ?? '',
+        standard_feedback: c.last_standard_feedback ?? '',
+        non_contactable_reason: c.last_non_contactable_reason ?? '',
+        detailed_feedback: c.last_feedback_text ?? '',
+        ref1_availability: c.last_ref1_availability ?? '',
+        ref1_standard_feedback: c.last_ref1_standard_feedback ?? '',
+        ref1_non_contactable_reason: c.last_ref1_non_contactable_reason ?? '',
+        ref1_detailed_feedback: c.last_ref1_feedback ?? '',
+        ref2_availability: c.last_ref2_availability ?? '',
+        ref2_standard_feedback: c.last_ref2_standard_feedback ?? '',
+        ref2_non_contactable_reason: c.last_ref2_non_contactable_reason ?? '',
+        ref2_detailed_feedback: c.last_ref2_feedback ?? '',
+        feedback_type: c.last_feedback_type ?? '',
+        reachability_combo: classifyCaseReachability(c),
+        last_feedback_ist: c.last_feedback_at ? toIstDateStr(c.last_feedback_at) ?? '' : '',
+        pos_range_band: posBand.label.replace(/₹/g, '').replace(/–/g, '-'),
+        emi_range_band: emiBand.label.replace(/₹/g, '').replace(/–/g, '-').replace(/≤/g, '<='),
+        emi_amount: c.emi_amount,
+        principal_outstanding: c.principal_outstanding,
+        approximate_foreclosure_amount: c.approximate_foreclosure_amount,
+        dac_paid: evalRes.dac_paid,
+        ecs_paid: evalRes.ecs_paid,
+        special_paid: evalRes.special_paid,
+        total_paid: evalRes.total_paid_amount,
+        remaining_pos: evalRes.remaining_pos,
+        remaining_foreclosure: evalRes.remaining_foreclosure,
+        total_emis: evalRes.total_emis,
+        qualifies_main_paid: evalRes.qualifies_main_paid ? 'YES' : 'NO',
+        qualifies_team_paid: evalRes.qualifies_team_paid ? 'YES' : 'NO',
+        qualifies_main_rollback: evalRes.qualifies_main_rollback ? 'YES' : 'NO',
+        qualifies_team_rollback: evalRes.qualifies_team_rollback ? 'YES' : 'NO',
+        drill_route: `/cases?q=${encodeURIComponent(c.agreement_id)}`,
+      };
+    });
+}
+
+export function buildMisWorkbookData(
+  orgId: number,
+  authorizedClientIds: number[],
+  params: DashboardQueryParams
+) {
+  const dash = buildManagementDashboard(orgId, authorizedClientIds, params);
+  const masterRows = buildPivotMasterRows(orgId, authorizedClientIds, params);
+
+  const bs = dash.banking_summary;
+  const summaryRows = [
+    { metric: 'Total Cases', value: bs.total_cases, category: 'Portfolio' },
+    { metric: 'Assigned Cases', value: dash.kpis.assigned_cases, category: 'Portfolio' },
+    { metric: 'Unassigned Cases', value: dash.kpis.unassigned_cases, category: 'Portfolio' },
+    { metric: 'Paid Cases', value: dash.kpis.paid_cases, category: 'Portfolio' },
+    { metric: 'Unpaid Cases', value: dash.kpis.unpaid_cases, category: 'Portfolio' },
+    { metric: 'Total POS', value: bs.total_pos, category: 'Exposure' },
+    { metric: 'Total Approx Foreclosure', value: bs.total_approx_foreclosure, category: 'Exposure' },
+    { metric: 'DAC Collection (Paid)', value: bs.dac_collection, category: 'Collections (Isolated)' },
+    { metric: 'ECS Collection (Paid)', value: bs.ecs_collection, category: 'Collections (Isolated)' },
+    { metric: 'SPECIAL Collection (Paid)', value: bs.special_collection, category: 'Collections (Isolated)' },
+    { metric: 'Total Paid Collection (DAC+ECS+SPECIAL)', value: bs.total_paid_collection, category: 'Collections (Combined)' },
+    { metric: 'Remaining POS', value: bs.total_remaining_pos, category: 'Collections (Combined)' },
+    { metric: 'Remaining Foreclosure', value: bs.total_remaining_foreclosure, category: 'Collections (Combined)' },
+    { metric: 'Total EMIs (Total / EMI)', value: bs.total_emis_sum, category: 'Resolution' },
+    { metric: 'Main Paid %', value: bs.main_paid_pct, category: 'Resolution' },
+    { metric: 'Team Paid %', value: bs.team_paid_pct, category: 'Resolution' },
+    { metric: 'Main Rollback %', value: bs.main_rollback_pct, category: 'Resolution' },
+    { metric: 'Team Rollback %', value: bs.team_rollback_pct, category: 'Resolution' },
+  ];
+
+  const cityRows = dash.city_performance.map((c) => ({
+    priority_rank: c.priority_rank,
+    city: c.city,
+    case_count: c.case_count,
+    assigned_cases: c.assigned_cases,
+    assigned_pct: c.assigned_pct,
+    unassigned_cases: c.unassigned_cases,
+    paid_cases: c.paid_cases,
+    unpaid_cases: c.unpaid_cases,
+    total_pos: c.total_pos,
+    dac_collection: c.dac_collection,
+    ecs_collection: c.ecs_collection,
+    special_collection: c.special_collection,
+    total_paid_collection: c.total_paid_collection,
+    total_remaining_pos: c.total_remaining_pos,
+    total_emis_sum: c.total_emis_sum,
+    main_paid_pct: c.main_paid_pct,
+    team_paid_pct: c.team_paid_pct,
+    main_rollback_pct: c.main_rollback_pct,
+    team_rollback_pct: c.team_rollback_pct,
+  }));
+
+  const execRows = dash.team_performance.map((e) => {
+    const primaryTarget = e.personal_target_evaluations?.[0];
+    return {
+      employee_code: e.employee_code,
+      executive_name: e.executive_name,
+      city: e.city ?? '',
+      assigned_status: e.is_assigned ? 'ASSIGNED' : 'UNASSIGNED',
+      case_count: e.case_count,
+      paid_cases: e.paid_cases,
+      unpaid_cases: e.unpaid_cases,
+      total_pos: e.total_pos,
+      dac_collection: e.dac_collection,
+      ecs_collection: e.ecs_collection,
+      special_collection: e.special_collection,
+      total_paid_collection: e.total_paid_collection,
+      total_emis_sum: e.total_emis_sum,
+      full_emis_count: e.full_emis_count,
+      team_paid_pct: e.team_paid_pct,
+      team_rollback_pct: e.team_rollback_pct,
+      calls_logged: e.calls_logged ?? 0,
+      calls_today_ist: e.calls_today_ist ?? 0,
+      contactable_pct: e.contactable_pct ?? '0.00',
+      ptps_logged: e.ptps_logged ?? 0,
+      ptps_converted: e.ptps_converted ?? 0,
+      ptp_conversion_pct: e.ptp_conversion_pct ?? '0.00',
+      overdue_followups: e.overdue_followups ?? 0,
+      personal_target_name: primaryTarget?.target_name ?? '',
+      personal_target_pos: primaryTarget?.target_pos ?? '',
+      personal_needed_pos: primaryTarget?.team_needed_pos ?? '',
+      personal_drr: primaryTarget?.team_drr ?? '',
+    };
+  });
+
+  const fa = dash.feedback_analytics;
+  const feedbackRows: Array<Record<string, string | number>> = [];
+  const pushDim = (dimension: string, list: typeof fa.by_main_standard) => {
+    for (const r of list) {
+      feedbackRows.push({
+        dimension,
+        category_key: r.category_key,
+        label: r.label,
+        case_count: r.case_count,
+        case_pct: r.case_pct,
+        total_pos: r.total_pos,
+        pos_pct: r.pos_pct,
+        paid_cases: r.paid_cases,
+        paid_pos: r.paid_pos,
+        unpaid_cases: r.unpaid_cases,
+        unpaid_pos: r.unpaid_pos,
+      });
+    }
+  };
+  pushDim('Main Feedback', fa.by_main_standard);
+  pushDim('REF 1 Feedback', fa.by_ref1_standard);
+  pushDim('REF 2 Feedback', fa.by_ref2_standard);
+  pushDim('Non Contactable Reasons', fa.by_non_contactable_reason);
+  pushDim('Action Type', fa.by_feedback_type);
+  pushDim('Availability', fa.by_availability);
+  pushDim('Reachability Combo', fa.by_reachability_combo);
+
+  return {
+    summaryRows,
+    cityRows,
+    execRows,
+    feedbackRows,
+    masterRows: masterRows.map(({ drill_route: _dr, ...rest }) => rest),
+  };
+}
+
+

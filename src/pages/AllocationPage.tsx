@@ -7,9 +7,13 @@ import {
   ArrowRight,
   ArrowUp,
   Bookmark,
+  CalendarDays,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ClipboardList,
   Download,
+  ExternalLink,
   FileSpreadsheet,
   History,
   Layers,
@@ -26,6 +30,7 @@ import { Button } from '../components/ui/Button';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { DataTable, type DataTableColumn } from '../components/ui/DataTable';
 import { Drawer } from '../components/ui/Drawer';
+import { MultiSelectDropdown } from '../components/ui/MultiSelectDropdown';
 import { StatusBadge, type DomainStatus } from '../components/ui/StatusBadge';
 import { useToast } from '../components/ui/Toast';
 import { useAuth } from '../context/AuthContext';
@@ -40,6 +45,7 @@ import { formatCount, formatINR, formatINRCompact, formatISTDateTime } from '../
 import type {
   AllocationBatchDetailResponse,
   AllocationBatchRecord,
+  AllocationDateLedgerResponse,
   AllocationMethodCode,
   AllocationPreviewResponse,
   AllocationStrategyRecord,
@@ -52,6 +58,7 @@ import type {
 interface CaseFacets {
   buckets: string[];
   cities: string[];
+  states?: string[];
   owners: Array<{ id: number; full_name: string; employee_code: string }>;
 }
 
@@ -137,12 +144,32 @@ export function AllocationPage() {
   const initialStepParam = Number(searchParams.get('step') ?? 1);
   const initialPoolParam = searchParams.get('pool') === '1';
 
-  // Top-level View: Wizard vs History
-  const [activeView, setActiveView] = useState<'WIZARD' | 'HISTORY'>('WIZARD');
+  const initialViewParam = (searchParams.get('view') ?? '').toLowerCase();
+  const initialActiveView: 'WIZARD' | 'LEDGER' | 'HISTORY' =
+    initialViewParam === 'ledger' ? 'LEDGER' : initialViewParam === 'history' ? 'HISTORY' : 'WIZARD';
+
+  // Top-level View: Wizard vs Date-Wise Ledger vs History
+  const [activeView, setActiveView] = useState<'WIZARD' | 'LEDGER' | 'HISTORY'>(initialActiveView);
   const [step, setStep] = useState<WizardStep>(
     initialStepParam >= 1 && initialStepParam <= 5 ? (initialStepParam as WizardStep) : 1
   );
   const [inputTab, setInputTab] = useState<InputTab>(initialPoolParam ? 'READY_POOL' : 'SMART_FILTERS');
+
+  useEffect(() => {
+    const v = (searchParams.get('view') ?? '').toLowerCase();
+    const mapped: 'WIZARD' | 'LEDGER' | 'HISTORY' =
+      v === 'ledger' ? 'LEDGER' : v === 'history' ? 'HISTORY' : 'WIZARD';
+    setActiveView((prev) => (prev === mapped ? prev : mapped));
+  }, [searchParams]);
+
+  const switchTopView = (nextView: 'WIZARD' | 'LEDGER' | 'HISTORY') => {
+    setActiveView(nextView);
+    const next = new URLSearchParams(searchParams);
+    if (nextView === 'WIZARD') next.delete('view');
+    else if (nextView === 'LEDGER') next.set('view', 'ledger');
+    else next.set('view', 'history');
+    setSearchParams(next, { replace: true });
+  };
 
   // Metadata
   const [clients, setClients] = useState<ClientRecord[]>([]);
@@ -152,14 +179,18 @@ export function AllocationPage() {
   const [loadingMeta, setLoadingMeta] = useState(true);
 
   // Step 1: Filter & Candidate Cases
-  const [caseFilters, setCaseFilters] = useState({
-    q: '',
-    client_id: selectedClientId !== 'ALL' ? String(selectedClientId) : '',
-    assignment_state: 'UNASSIGNED',
-    case_status: '',
-    bucket: '',
-    city: '',
-    owner_id: '',
+  const [caseFilters, setCaseFilters] = useState(() => ({
+    q: searchParams.get('q') ?? '',
+    client_id:
+      searchParams.get('client_id') ??
+      (selectedClientId !== 'ALL' ? String(selectedClientId) : ''),
+    assignment_state: searchParams.get('assignment_state') ?? 'UNASSIGNED',
+    case_status: searchParams.get('case_status') ?? '',
+    bucket: searchParams.get('bucket') ?? '',
+    city: searchParams.get('city') ?? '',
+    state: searchParams.get('state') ?? '',
+    exclude_paid: searchParams.get('exclude_paid') === '0' ? '0' : '1',
+    owner_id: searchParams.get('owner_id') ?? '',
     previous_owner_id: '',
     pos_min: '',
     pos_max: '',
@@ -170,10 +201,14 @@ export function AllocationPage() {
     case_age_min: '',
     case_age_max: '',
     released_after: '',
-  });
+  }));
   const [showAdvancedRanges, setShowAdvancedRanges] = useState(false);
   const [candidateCases, setCandidateCases] = useState<CaseRecord[]>([]);
   const [totalCandidateCases, setTotalCandidateCases] = useState(0);
+  const [skippedPaidMeta, setSkippedPaidMeta] = useState<{ count: number; pos: string }>({
+    count: 0,
+    pos: '0.00',
+  });
   const [loadingCases, setLoadingCases] = useState(false);
   const [selectedCaseIds, setSelectedCaseIds] = useState<number[]>([]);
 
@@ -249,7 +284,7 @@ export function AllocationPage() {
     seed_hex?: string | null;
   } | null>(null);
 
-  // History View
+  // History & Date-Wise Ledger State
   const [historyRows, setHistoryRows] = useState<AllocationBatchRecord[]>([]);
   const [historyTotal, setHistoryTotal] = useState(0);
   const [historyPage, setHistoryPage] = useState(1);
@@ -257,6 +292,21 @@ export function AllocationPage() {
   const [inspectBatchId, setInspectBatchId] = useState<number | null>(null);
   const [inspectDetail, setInspectDetail] = useState<AllocationBatchDetailResponse | null>(null);
   const [loadingInspect, setLoadingInspect] = useState(false);
+
+  const [ledgerData, setLedgerData] = useState<AllocationDateLedgerResponse | null>(null);
+  const [loadingLedger, setLoadingLedger] = useState(false);
+  const [ledgerPreset, setLedgerPreset] = useState<'ALL' | 'TODAY' | 'YESTERDAY' | 'LAST_7D' | 'LAST_30D' | 'CUSTOM'>('ALL');
+  const [ledgerDateFrom, setLedgerDateFrom] = useState('');
+  const [ledgerDateTo, setLedgerDateTo] = useState('');
+  const [ledgerClientIds, setLedgerClientIds] = useState<string[]>(() =>
+    selectedClientId !== 'ALL' ? [String(selectedClientId)] : []
+  );
+  const [ledgerBuckets, setLedgerBuckets] = useState<string[]>([]);
+  const [ledgerCities, setLedgerCities] = useState<string[]>([]);
+  const [ledgerStates, setLedgerStates] = useState<string[]>([]);
+  const [ledgerExecIds, setLedgerExecIds] = useState<string[]>([]);
+  const [ledgerSourceMode, setLedgerSourceMode] = useState('');
+  const [expandedDates, setExpandedDates] = useState<Record<string, boolean>>({});
 
   const loadMetadata = useCallback(async () => {
     if (!isManagement) return;
@@ -318,15 +368,25 @@ export function AllocationPage() {
           qs.set('case_status', 'READY_TO_ASSIGN');
           if (caseFilters.client_id) qs.set('client_id', caseFilters.client_id);
           if (caseFilters.city) qs.set('city', caseFilters.city);
+          if (caseFilters.state) qs.set('state', caseFilters.state);
           if (caseFilters.bucket) qs.set('bucket', caseFilters.bucket);
+          if (caseFilters.exclude_paid === '1') qs.set('exclude_paid', '1');
         } else {
           Object.entries(caseFilters).forEach(([k, v]) => {
+            if (k === 'exclude_paid') {
+              if (v === '1') qs.set('exclude_paid', '1');
+              return;
+            }
             if (v) qs.set(k, v);
           });
         }
         const res = await apiRequest<CaseRecord[]>(`/cases?${qs.toString()}`);
         setCandidateCases(res.data);
         setTotalCandidateCases(res.meta?.total ?? res.data.length);
+        setSkippedPaidMeta({
+          count: res.meta?.skipped_paid_count ?? 0,
+          pos: res.meta?.skipped_paid_pos ?? '0.00',
+        });
         setSelectedCaseIds(res.data.map((c) => c.id));
       } catch (err) {
         pushToast({
@@ -372,6 +432,60 @@ export function AllocationPage() {
       loadHistory();
     }
   }, [activeView, loadHistory]);
+
+  const loadDateLedger = useCallback(async () => {
+    if (!isManagement) return;
+    setLoadingLedger(true);
+    try {
+      const qs = new URLSearchParams();
+      if (ledgerPreset === 'CUSTOM') {
+        if (ledgerDateFrom) qs.set('date_from', ledgerDateFrom);
+        if (ledgerDateTo) qs.set('date_to', ledgerDateTo);
+      } else {
+        qs.set('date_preset', ledgerPreset);
+      }
+      if (ledgerClientIds.length > 0) qs.set('client_ids', ledgerClientIds.join(','));
+      if (ledgerBuckets.length > 0) qs.set('buckets', ledgerBuckets.join(','));
+      if (ledgerCities.length > 0) qs.set('cities', ledgerCities.join(','));
+      if (ledgerStates.length > 0) qs.set('states', ledgerStates.join(','));
+      if (ledgerExecIds.length > 0) qs.set('executive_ids', ledgerExecIds.join(','));
+      if (ledgerSourceMode) qs.set('source_mode', ledgerSourceMode);
+
+      const res = await apiRequest<AllocationDateLedgerResponse>(`/allocations/date-ledger?${qs.toString()}`);
+      setLedgerData(res.data);
+      if (res.data.days.length > 0) {
+        setExpandedDates((prev) =>
+          Object.keys(prev).length === 0 ? { [res.data.days[0].date_ist]: true } : prev
+        );
+      }
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Unable to load Date-Wise Ledger',
+        message: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      setLoadingLedger(false);
+    }
+  }, [
+    isManagement,
+    ledgerPreset,
+    ledgerDateFrom,
+    ledgerDateTo,
+    ledgerClientIds,
+    ledgerBuckets,
+    ledgerCities,
+    ledgerStates,
+    ledgerExecIds,
+    ledgerSourceMode,
+    pushToast,
+  ]);
+
+  useEffect(() => {
+    if (activeView === 'LEDGER') {
+      loadDateLedger();
+    }
+  }, [activeView, loadDateLedger]);
 
   const openInspectDrawer = async (batchId: number) => {
     setInspectBatchId(batchId);
@@ -950,10 +1064,10 @@ export function AllocationPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-1">
+        <div className="flex flex-wrap items-center gap-1.5 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-1">
           <button
             type="button"
-            onClick={() => setActiveView('WIZARD')}
+            onClick={() => switchTopView('WIZARD')}
             className={`focus-ring px-3 py-1.5 rounded-[6px] text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer ${
               activeView === 'WIZARD'
                 ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)]'
@@ -965,7 +1079,19 @@ export function AllocationPage() {
           </button>
           <button
             type="button"
-            onClick={() => setActiveView('HISTORY')}
+            onClick={() => switchTopView('LEDGER')}
+            className={`focus-ring px-3 py-1.5 rounded-[6px] text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer ${
+              activeView === 'LEDGER'
+                ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+            }`}
+          >
+            <CalendarDays className="w-3.5 h-3.5" aria-hidden="true" />
+            Date-Wise Ledger (IST)
+          </button>
+          <button
+            type="button"
+            onClick={() => switchTopView('HISTORY')}
             className={`focus-ring px-3 py-1.5 rounded-[6px] text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer ${
               activeView === 'HISTORY'
                 ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)]'
@@ -978,7 +1104,423 @@ export function AllocationPage() {
         </div>
       </div>
 
-      {activeView === 'HISTORY' ? (
+      {activeView === 'LEDGER' ? (
+        <div className="flex flex-col gap-4">
+          {/* Date Presets + Multi-Select Filter Bar */}
+          <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-3.5 flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { key: 'ALL', label: 'All Dates' },
+                    { key: 'TODAY', label: 'Today (IST)' },
+                    { key: 'YESTERDAY', label: 'Yesterday (IST)' },
+                    { key: 'LAST_7D', label: 'Last 7 Days' },
+                    { key: 'LAST_30D', label: 'Last 30 Days' },
+                    { key: 'CUSTOM', label: 'Custom Range' },
+                  ] as const
+                ).map((p) => (
+                  <button
+                    key={p.key}
+                    type="button"
+                    onClick={() => setLedgerPreset(p.key)}
+                    className={`focus-ring px-2.5 py-1.5 rounded-[6px] text-[12px] font-medium cursor-pointer transition-colors ${
+                      ledgerPreset === p.key
+                        ? 'bg-[var(--brand-primary)] text-[var(--brand-on-primary)]'
+                        : 'bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] border border-[var(--border-default)]'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {ledgerData && (
+                  <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                    IST Today: {ledgerData.ist_today}
+                  </span>
+                )}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={loadDateLedger}
+                  loading={loadingLedger}
+                  iconLeft={<RefreshCw className="w-3.5 h-3.5" />}
+                >
+                  Refresh
+                </Button>
+              </div>
+            </div>
+
+            {ledgerPreset === 'CUSTOM' && (
+              <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border-default)]">
+                <label className="text-[12px] text-[var(--text-secondary)] flex items-center gap-1.5">
+                  <span>From (IST):</span>
+                  <input
+                    type="date"
+                    value={ledgerDateFrom}
+                    onChange={(e) => setLedgerDateFrom(e.target.value)}
+                    className="focus-ring px-2 py-1 text-[12px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                  />
+                </label>
+                <label className="text-[12px] text-[var(--text-secondary)] flex items-center gap-1.5">
+                  <span>To (IST):</span>
+                  <input
+                    type="date"
+                    value={ledgerDateTo}
+                    onChange={(e) => setLedgerDateTo(e.target.value)}
+                    className="focus-ring px-2 py-1 text-[12px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                  />
+                </label>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 pt-2 border-t border-[var(--border-default)]">
+              <MultiSelectDropdown
+                ariaLabel="Ledger clients"
+                allLabel="All Clients"
+                placeholder="clients"
+                compact
+                options={(ledgerData?.facets.clients ?? clients).map((c) => ({
+                  value: String(c.id),
+                  label: c.name,
+                  sublabel: c.code,
+                }))}
+                selected={ledgerClientIds}
+                onChange={setLedgerClientIds}
+              />
+              <MultiSelectDropdown
+                ariaLabel="Ledger buckets"
+                allLabel="All Buckets"
+                placeholder="buckets"
+                compact
+                options={(ledgerData?.facets.buckets ?? facets.buckets).map((b) => ({
+                  value: b,
+                  label: b,
+                }))}
+                selected={ledgerBuckets}
+                onChange={setLedgerBuckets}
+              />
+              <MultiSelectDropdown
+                ariaLabel="Ledger cities"
+                allLabel="All Cities"
+                placeholder="cities"
+                compact
+                options={(ledgerData?.facets.cities ?? facets.cities).map((ct) => ({
+                  value: ct,
+                  label: ct,
+                }))}
+                selected={ledgerCities}
+                onChange={setLedgerCities}
+              />
+              <MultiSelectDropdown
+                ariaLabel="Ledger states"
+                allLabel="All States"
+                placeholder="states"
+                compact
+                options={(ledgerData?.facets.states ?? facets.states ?? []).map((st) => ({
+                  value: st,
+                  label: st,
+                }))}
+                selected={ledgerStates}
+                onChange={setLedgerStates}
+              />
+              <MultiSelectDropdown
+                ariaLabel="Ledger executives"
+                allLabel="All Executives"
+                placeholder="executives"
+                compact
+                options={(ledgerData?.facets.executives ?? employees).map((ex) => ({
+                  value: String(ex.id),
+                  label: ex.full_name,
+                  sublabel: ex.employee_code,
+                }))}
+                selected={ledgerExecIds}
+                onChange={setLedgerExecIds}
+              />
+              <select
+                aria-label="Ledger source mode"
+                value={ledgerSourceMode}
+                onChange={(e) => setLedgerSourceMode(e.target.value)}
+                className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+              >
+                <option value="">All Source Modes</option>
+                <option value="ENGINE">Smart Engine</option>
+                <option value="MANUAL">Quick Assign / Manual</option>
+                <option value="BULK_UPLOAD">Bulk Upload</option>
+                <option value="BULK_PASTE">Bulk Paste</option>
+              </select>
+            </div>
+          </div>
+
+          {/* Comparison Summary Strip: Allocated vs Unassigned & Ready Pool */}
+          {ledgerData && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-3.5">
+                <div className="text-[11px] font-medium text-[var(--text-muted)]">Allocated in Date Range</div>
+                <div className="text-[20px] font-semibold tabular-nums mt-0.5 text-[var(--brand-primary)]">
+                  {formatCount(ledgerData.summary.total_allocated_cases)}
+                </div>
+                <div className="text-[12px] text-[var(--text-secondary)] tabular-nums mt-0.5">
+                  {formatINRCompact(ledgerData.summary.total_allocated_pos)} ·{' '}
+                  {formatCount(ledgerData.summary.total_batches)} batches ({ledgerData.summary.distinct_dates_count} IST days)
+                </div>
+              </div>
+
+              <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-3.5">
+                <div className="text-[11px] font-medium text-[var(--text-muted)]">Still Unassigned Backlog</div>
+                <div className="text-[20px] font-semibold tabular-nums mt-0.5 text-[var(--status-warn-fg)]">
+                  {formatCount(ledgerData.summary.still_unassigned_cases)}
+                </div>
+                <div className="text-[12px] text-[var(--text-secondary)] tabular-nums mt-0.5">
+                  {formatINRCompact(ledgerData.summary.still_unassigned_pos)} across matching scope
+                </div>
+              </div>
+
+              <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-3.5 flex flex-col justify-between">
+                <div>
+                  <div className="text-[11px] font-medium text-[var(--text-muted)]">Ready-to-Assign Pool</div>
+                  <div className="text-[20px] font-semibold tabular-nums mt-0.5 text-[var(--status-ok-fg)]">
+                    {formatCount(ledgerData.summary.ready_to_assign_cases)}
+                  </div>
+                  <div className="text-[12px] text-[var(--text-secondary)] tabular-nums mt-0.5">
+                    {formatINRCompact(ledgerData.summary.ready_to_assign_pos)} released cases
+                  </div>
+                </div>
+                {ledgerData.summary.ready_to_assign_cases > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/releases?tab=ready')}
+                    className="focus-ring mt-2 text-[11px] font-medium text-[var(--brand-primary)] inline-flex items-center gap-1 hover:underline cursor-pointer w-fit"
+                  >
+                    Open Ready Pool <ExternalLink className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
+              <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-3.5 flex flex-col justify-between">
+                <div>
+                  <div className="text-[11px] font-medium text-[var(--text-muted)]">Unpaid Unassigned (Allocatable)</div>
+                  <div className="text-[20px] font-semibold tabular-nums mt-0.5">
+                    {formatCount(ledgerData.summary.unpaid_unassigned_cases)}
+                  </div>
+                  <div className="text-[12px] text-[var(--text-secondary)] tabular-nums mt-0.5">
+                    {formatINRCompact(ledgerData.summary.unpaid_unassigned_pos)} ready for distribution
+                  </div>
+                </div>
+                {ledgerData.summary.unpaid_unassigned_cases > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => switchTopView('WIZARD')}
+                    className="focus-ring mt-2 text-[11px] font-medium text-[var(--brand-primary)] inline-flex items-center gap-1 hover:underline cursor-pointer w-fit"
+                  >
+                    Allocate in Wizard <ArrowRight className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Expandable IST Date Accordion */}
+          {loadingLedger && !ledgerData ? (
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-6 animate-pulse flex flex-col gap-3">
+              <div className="h-14 rounded bg-[var(--bg-subtle)]" />
+              <div className="h-14 rounded bg-[var(--bg-subtle)]" />
+            </div>
+          ) : !ledgerData || ledgerData.days.length === 0 ? (
+            <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-10 text-center">
+              <div className="text-[14px] font-semibold text-[var(--text-primary)]">
+                No committed allocations on these IST dates
+              </div>
+              <p className="text-[12px] text-[var(--text-muted)] mt-1 mb-0">
+                Try switching to All Dates or clear filters to review past allocation days.
+              </p>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3">
+              {ledgerData.days.map((day) => {
+                const isOpen = Boolean(expandedDates[day.date_ist]);
+                const isToday = day.date_ist === ledgerData.ist_today;
+                return (
+                  <section
+                    key={day.date_ist}
+                    className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] overflow-hidden"
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedDates((prev) => ({ ...prev, [day.date_ist]: !prev[day.date_ist] }))
+                      }
+                      className="w-full px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-left hover:bg-[var(--bg-subtle)]/60 transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        {isOpen ? (
+                          <ChevronDown className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                        )}
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-[14px] font-semibold text-[var(--text-primary)]">
+                              {day.date_ist} (IST)
+                            </span>
+                            {isToday && (
+                              <span
+                                style={{ backgroundColor: 'var(--status-ok-bg)', color: 'var(--status-ok-fg)' }}
+                                className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold"
+                              >
+                                TODAY IST
+                              </span>
+                            )}
+                            {day.source_modes.map((sm) => (
+                              <span
+                                key={sm}
+                                className="px-1.5 py-0.5 rounded-[4px] bg-[var(--bg-subtle)] text-[10px] font-medium text-[var(--text-secondary)]"
+                              >
+                                {sm}
+                              </span>
+                            ))}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-muted)] mt-0.5">
+                            Buckets: {day.buckets.join(', ') || '—'} · Cities: {day.cities.slice(0, 5).join(', ')}
+                            {day.cities.length > 5 ? ` +${day.cities.length - 5}` : ''}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-4 text-[12px] tabular-nums">
+                        <div className="text-right">
+                          <div className="text-[10px] text-[var(--text-muted)]">Batches</div>
+                          <div className="font-semibold">{day.batches_count}</div>
+                        </div>
+                        <div className="text-right">
+                          <div className="text-[10px] text-[var(--text-muted)]">Allocated Cases</div>
+                          <div className="font-semibold text-[var(--brand-primary)]">
+                            {formatCount(day.allocated_cases_count)}
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <div className="text-[10px] text-[var(--text-muted)]">Allocated POS</div>
+                          <div className="font-semibold" title={formatINR(day.allocated_pos)}>
+                            {formatINRCompact(day.allocated_pos)}
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <div className="text-[10px] text-[var(--text-muted)]">Executives</div>
+                          <div className="font-semibold">{day.executives.length}</div>
+                        </div>
+                      </div>
+                    </button>
+
+                    {isOpen && (
+                      <div className="border-t border-[var(--border-default)] bg-[var(--bg-canvas)] p-4 flex flex-col gap-3">
+                        {/* Executive Daily Totals */}
+                        <div>
+                          <div className="text-[11px] font-semibold text-[var(--text-muted)] uppercase tracking-wide mb-2">
+                            Executive Allocation Split on {day.date_ist}
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {day.executives.map((ex) => (
+                              <div
+                                key={ex.user_id}
+                                className="px-2.5 py-1.5 rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-default)] text-[12px] flex items-center gap-2"
+                              >
+                                <span className="font-medium text-[var(--text-primary)]">{ex.full_name}</span>
+                                <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                                  ({ex.employee_code})
+                                </span>
+                                <span className="tabular-nums font-semibold text-[var(--brand-primary)]">
+                                  {formatCount(ex.cases_count)} cases
+                                </span>
+                                <span className="tabular-nums text-[var(--text-secondary)]">
+                                  · {formatINRCompact(ex.pos)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Individual Committed Batches Table */}
+                        <div className="border border-[var(--border-default)] rounded-[8px] bg-[var(--bg-surface)] overflow-x-auto">
+                          <table className="w-full text-left border-collapse text-[12px]">
+                            <thead>
+                              <tr className="bg-[var(--bg-canvas)] border-b border-[var(--border-default)] text-[11px] font-semibold text-[var(--text-muted)]">
+                                <th className="py-2 px-3">Batch</th>
+                                <th className="py-2 px-3">Time (IST)</th>
+                                <th className="py-2 px-3">Method / Source</th>
+                                <th className="py-2 px-3">Client / Scope</th>
+                                <th className="py-2 px-3 text-right">Cases</th>
+                                <th className="py-2 px-3 text-right">POS</th>
+                                <th className="py-2 px-3 text-right">CV %</th>
+                                <th className="py-2 px-3">By</th>
+                                <th className="py-2 px-3 text-right">Actions</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-[var(--border-default)]">
+                              {day.batches.map((b) => (
+                                <tr key={b.id} className="hover:bg-[var(--bg-subtle)]/50">
+                                  <td className="py-2 px-3 font-mono font-semibold text-[var(--brand-primary)]">
+                                    #{b.id}
+                                  </td>
+                                  <td className="py-2 px-3 tabular-nums">{b.committed_time_ist}</td>
+                                  <td className="py-2 px-3">
+                                    <div className="font-medium text-[var(--text-primary)]">{b.method_code}</div>
+                                    <div className="text-[10px] text-[var(--text-muted)]">{b.source_mode}</div>
+                                  </td>
+                                  <td className="py-2 px-3">
+                                    <div className="text-[var(--text-primary)]">{b.client_name}</div>
+                                    <div className="text-[10px] text-[var(--text-muted)]">
+                                      {b.buckets.join(', ')} · {b.cities.slice(0, 3).join(', ')}
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-3 text-right tabular-nums font-semibold">
+                                    {formatCount(b.allocated_cases_count)}
+                                  </td>
+                                  <td className="py-2 px-3 text-right tabular-nums font-semibold" title={formatINR(b.allocated_pos)}>
+                                    {formatINR(b.allocated_pos)}
+                                  </td>
+                                  <td className="py-2 px-3 text-right tabular-nums text-[var(--text-muted)]">
+                                    {b.imbalance_cv_pct}%
+                                  </td>
+                                  <td className="py-2 px-3 text-[var(--text-secondary)]">{b.created_by_name}</td>
+                                  <td className="py-2 px-3 text-right whitespace-nowrap">
+                                    <div className="inline-flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => openInspectDrawer(b.id)}
+                                        className="focus-ring px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--brand-primary)] hover:border-[var(--brand-primary)] cursor-pointer"
+                                      >
+                                        Inspect
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          downloadAuthenticatedFile(
+                                            `/allocations/${b.id}/sheet`,
+                                            `allocation_sheet_batch_${b.id}.csv`
+                                          )
+                                        }
+                                        className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                                      >
+                                        <Download className="w-3 h-3" /> CSV
+                                      </button>
+                                    </div>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : activeView === 'HISTORY' ? (
         <div className="flex flex-col gap-4">
           <div className="flex items-center justify-between">
             <div className="text-[13px] text-[var(--text-muted)]">
@@ -1023,167 +1565,6 @@ export function AllocationPage() {
               </div>
             )}
           />
-
-          <Drawer
-            open={inspectBatchId !== null}
-            onClose={() => setInspectBatchId(null)}
-            title={inspectBatchId ? `Allocation Batch #${inspectBatchId}` : 'Batch Details'}
-            subtitle={
-              inspectDetail
-                ? `${inspectDetail.batch.method_code} · ${inspectDetail.batch.source_mode} · ${inspectDetail.batch.status}`
-                : undefined
-            }
-            widthClass="w-full sm:w-[680px] lg:w-[760px]"
-            footer={
-              inspectDetail && (
-                <div className="flex items-center justify-between w-full gap-2">
-                  <Button variant="secondary" onClick={() => setInspectBatchId(null)}>
-                    Close
-                  </Button>
-                  <div className="flex items-center gap-2">
-                    {inspectDetail.errors.length > 0 && (
-                      <Button
-                        variant="secondary"
-                        iconLeft={<Download className="w-3.5 h-3.5" />}
-                        onClick={() =>
-                          downloadAuthenticatedFile(
-                            `/allocations/${inspectDetail.batch.id}/errors`,
-                            `allocation_errors_batch_${inspectDetail.batch.id}.csv`
-                          )
-                        }
-                      >
-                        Error CSV
-                      </Button>
-                    )}
-                    <Button
-                      variant="primary"
-                      iconLeft={<Download className="w-3.5 h-3.5" />}
-                      onClick={() =>
-                        downloadAuthenticatedFile(
-                          `/allocations/${inspectDetail.batch.id}/sheet`,
-                          `allocation_sheet_batch_${inspectDetail.batch.id}.csv`
-                        )
-                      }
-                    >
-                      Assignment Sheet CSV
-                    </Button>
-                  </div>
-                </div>
-              )
-            }
-          >
-            {loadingInspect || !inspectDetail ? (
-              <div className="py-10 text-center text-[13px] text-[var(--text-muted)]">
-                Loading batch details…
-              </div>
-            ) : (
-              <div className="flex flex-col gap-5">
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div className="p-3 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)]">
-                    <div className="text-[11px] text-[var(--text-muted)]">Allocated Cases</div>
-                    <div className="text-[16px] font-semibold tabular-nums mt-0.5">
-                      {formatCount(inspectDetail.batch.allocated_cases_count)}
-                    </div>
-                  </div>
-                  <div className="p-3 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)]">
-                    <div className="text-[11px] text-[var(--text-muted)]">Allocated POS</div>
-                    <div className="text-[16px] font-semibold tabular-nums mt-0.5">
-                      {formatINRCompact(inspectDetail.batch.allocated_pos)}
-                    </div>
-                  </div>
-                  <div className="p-3 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)]">
-                    <div className="text-[11px] text-[var(--text-muted)]">POS Spread / CV</div>
-                    <div className="text-[14px] font-semibold tabular-nums mt-0.5">
-                      {formatINRCompact(inspectDetail.batch.imbalance_spread_pos)} ({inspectDetail.batch.imbalance_cv_pct}%)
-                    </div>
-                  </div>
-                  <div className="p-3 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)]">
-                    <div className="text-[11px] text-[var(--text-muted)]">Seed Hex</div>
-                    <div className="text-[12px] font-mono truncate mt-1">
-                      {inspectDetail.batch.seed_hex ?? '—'}
-                    </div>
-                  </div>
-                </div>
-
-                <div>
-                  <h3 className="text-[14px] font-semibold m-0 mb-2">Executive Impact Breakdown</h3>
-                  <div className="border border-[var(--border-default)] rounded-[8px] overflow-x-auto">
-                    <table className="w-full text-[12px] border-collapse">
-                      <thead>
-                        <tr className="bg-[var(--bg-canvas)] border-b border-[var(--border-default)] text-left text-[var(--text-muted)]">
-                          <th className="px-3 py-2 font-medium">Executive</th>
-                          <th className="px-3 py-2 font-medium text-right">+Cases</th>
-                          <th className="px-3 py-2 font-medium text-right">Projected Cases</th>
-                          <th className="px-3 py-2 font-medium text-right">+POS</th>
-                          <th className="px-3 py-2 font-medium text-right">Projected POS</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[var(--border-default)]">
-                        {inspectDetail.executives.map((ex) => (
-                          <tr key={ex.user_id}>
-                            <td className="px-3 py-2 font-medium">
-                              {ex.full_name}{' '}
-                              <span className="text-[11px] font-mono text-[var(--text-muted)]">
-                                ({ex.employee_code})
-                              </span>
-                            </td>
-                            <td className="px-3 py-2 text-right tabular-nums text-[var(--brand-primary)] font-semibold">
-                              +{ex.new_cases}
-                            </td>
-                            <td className="px-3 py-2 text-right tabular-nums">
-                              {ex.projected_cases} / {ex.max_cases}
-                            </td>
-                            <td className="px-3 py-2 text-right tabular-nums">
-                              {formatINR(ex.new_pos)}
-                            </td>
-                            <td className="px-3 py-2 text-right tabular-nums font-medium">
-                              {formatINR(ex.projected_pos)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-
-                <div>
-                  <h3 className="text-[14px] font-semibold m-0 mb-2">
-                    Assignments ({inspectDetail.preview_results.length})
-                  </h3>
-                  <div className="border border-[var(--border-default)] rounded-[8px] overflow-x-auto max-h-[280px] overflow-y-auto">
-                    <table className="w-full text-[12px] border-collapse">
-                      <thead>
-                        <tr className="bg-[var(--bg-canvas)] border-b border-[var(--border-default)] text-left text-[var(--text-muted)] sticky top-0">
-                          <th className="px-3 py-2 font-medium">#</th>
-                          <th className="px-3 py-2 font-medium">Agreement ID</th>
-                          <th className="px-3 py-2 font-medium">City / Bucket</th>
-                          <th className="px-3 py-2 font-medium text-right">POS</th>
-                          <th className="px-3 py-2 font-medium">Assigned To</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[var(--border-default)]">
-                        {inspectDetail.preview_results.slice(0, 100).map((r) => (
-                          <tr key={r.sequence_order}>
-                            <td className="px-3 py-1.5 tabular-nums text-[var(--text-muted)]">
-                              {r.sequence_order}
-                            </td>
-                            <td className="px-3 py-1.5 font-mono font-medium">{r.agreement_id}</td>
-                            <td className="px-3 py-1.5">
-                              {r.city} · {r.bucket}
-                            </td>
-                            <td className="px-3 py-1.5 text-right tabular-nums">
-                              {formatINR(r.principal_outstanding)}
-                            </td>
-                            <td className="px-3 py-1.5">{r.executive_name}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-            )}
-          </Drawer>
         </div>
       ) : (
         /* WIZARD VIEW */
@@ -1369,10 +1750,37 @@ export function AllocationPage() {
                           </option>
                         ))}
                       </select>
+
+                      <select
+                        aria-label="State"
+                        value={caseFilters.state}
+                        onChange={(e) => setCaseFilters((f) => ({ ...f, state: e.target.value }))}
+                        className="focus-ring min-h-[38px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                      >
+                        <option value="">All States</option>
+                        {(facets.states ?? []).map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <label className="inline-flex items-center gap-2 text-[12.5px] font-medium text-[var(--text-primary)] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={caseFilters.exclude_paid === '1'}
+                            onChange={(e) =>
+                              setCaseFilters((f) => ({
+                                ...f,
+                                exclude_paid: e.target.checked ? '1' : '0',
+                              }))
+                            }
+                          />
+                          <span>Protect Paid Cases (Skip Already Paid / Settled)</span>
+                        </label>
                         <Button
                           variant="ghost"
                           size="sm"
@@ -1490,6 +1898,35 @@ export function AllocationPage() {
                       </div>
                     )}
                   </div>
+
+                  {/* Pre-Allocation Paid-Case Protection Guardrail Banner */}
+                  {caseFilters.exclude_paid === '1' && skippedPaidMeta.count > 0 && !preselectedIdsParam && (
+                    <div
+                      style={{
+                        backgroundColor: 'var(--status-ok-bg)',
+                        color: 'var(--status-ok-fg)',
+                      }}
+                      className="rounded-[8px] px-4 py-2.5 border border-[var(--border-default)] flex flex-wrap items-center justify-between gap-2 text-[12.5px]"
+                    >
+                      <div className="flex items-center gap-2">
+                        <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        <span>
+                          <strong>Paid-Case Guardrail Active:</strong> Automatically skipped{' '}
+                          <strong className="tabular-nums">{formatCount(skippedPaidMeta.count)}</strong>{' '}
+                          settled/paid case(s) (
+                          <strong className="tabular-nums">{formatINR(skippedPaidMeta.pos)}</strong>{' '}
+                          POS) so paid accounts are not allocated.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setCaseFilters((f) => ({ ...f, exclude_paid: '0' }))}
+                        className="underline font-medium cursor-pointer text-[12px]"
+                      >
+                        Show Paid Cases in List
+                      </button>
+                    </div>
+                  )}
 
                   {/* Candidate Cases Selection Table */}
                   <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] overflow-hidden">
@@ -2822,6 +3259,26 @@ export function AllocationPage() {
                 )}
               </div>
 
+              {/* Paid-Case Skip Guardrail Summary */}
+              {enginePreview && (enginePreview.skipped_paid_count ?? 0) > 0 && (
+                <div
+                  style={{
+                    backgroundColor: 'var(--status-ok-bg)',
+                    color: 'var(--status-ok-fg)',
+                  }}
+                  className="rounded-[8px] px-4 py-3 flex items-start gap-2.5 text-[13px]"
+                >
+                  <ShieldCheck className="w-4 h-4 mt-0.5 shrink-0" />
+                  <div>
+                    <strong>Paid-Case Guardrail:</strong> Protected and skipped{' '}
+                    <strong className="tabular-nums">{formatCount(enginePreview.skipped_paid_count ?? 0)}</strong>{' '}
+                    already paid / confirmed settled case(s) (
+                    <strong className="tabular-nums">{formatINR(enginePreview.skipped_paid_pos ?? '0.00')}</strong>{' '}
+                    POS) from allocation.
+                  </div>
+                </div>
+              )}
+
               {/* Capacity Warning Banner */}
               {activeHasCapViolation && (
                 <div
@@ -3348,6 +3805,168 @@ export function AllocationPage() {
           />
         </div>
       )}
+
+      {/* Shared Batch Inspect Drawer (for both Date-Wise Ledger and Allocation History) */}
+      <Drawer
+        open={inspectBatchId !== null}
+        onClose={() => setInspectBatchId(null)}
+        title={inspectBatchId ? `Allocation Batch #${inspectBatchId}` : 'Batch Details'}
+        subtitle={
+          inspectDetail
+            ? `${inspectDetail.batch.method_code} · ${inspectDetail.batch.source_mode} · ${inspectDetail.batch.status}`
+            : undefined
+        }
+        widthClass="w-full sm:w-[680px] lg:w-[760px]"
+        footer={
+          inspectDetail && (
+            <div className="flex items-center justify-between w-full gap-2">
+              <Button variant="secondary" onClick={() => setInspectBatchId(null)}>
+                Close
+              </Button>
+              <div className="flex items-center gap-2">
+                {inspectDetail.errors.length > 0 && (
+                  <Button
+                    variant="secondary"
+                    iconLeft={<Download className="w-3.5 h-3.5" />}
+                    onClick={() =>
+                      downloadAuthenticatedFile(
+                        `/allocations/${inspectDetail.batch.id}/errors`,
+                        `allocation_errors_batch_${inspectDetail.batch.id}.csv`
+                      )
+                    }
+                  >
+                    Error CSV
+                  </Button>
+                )}
+                <Button
+                  variant="primary"
+                  iconLeft={<Download className="w-3.5 h-3.5" />}
+                  onClick={() =>
+                    downloadAuthenticatedFile(
+                      `/allocations/${inspectDetail.batch.id}/sheet`,
+                      `allocation_sheet_batch_${inspectDetail.batch.id}.csv`
+                    )
+                  }
+                >
+                  Assignment Sheet CSV
+                </Button>
+              </div>
+            </div>
+          )
+        }
+      >
+        {loadingInspect || !inspectDetail ? (
+          <div className="py-10 text-center text-[13px] text-[var(--text-muted)]">
+            Loading batch details…
+          </div>
+        ) : (
+          <div className="flex flex-col gap-5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="p-3 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)]">
+                <div className="text-[11px] text-[var(--text-muted)]">Allocated Cases</div>
+                <div className="text-[16px] font-semibold tabular-nums mt-0.5">
+                  {formatCount(inspectDetail.batch.allocated_cases_count)}
+                </div>
+              </div>
+              <div className="p-3 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)]">
+                <div className="text-[11px] text-[var(--text-muted)]">Allocated POS</div>
+                <div className="text-[16px] font-semibold tabular-nums mt-0.5">
+                  {formatINRCompact(inspectDetail.batch.allocated_pos)}
+                </div>
+              </div>
+              <div className="p-3 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)]">
+                <div className="text-[11px] text-[var(--text-muted)]">POS Spread / CV</div>
+                <div className="text-[14px] font-semibold tabular-nums mt-0.5">
+                  {formatINRCompact(inspectDetail.batch.imbalance_spread_pos)} ({inspectDetail.batch.imbalance_cv_pct}%)
+                </div>
+              </div>
+              <div className="p-3 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)]">
+                <div className="text-[11px] text-[var(--text-muted)]">Seed Hex</div>
+                <div className="text-[12px] font-mono truncate mt-1">
+                  {inspectDetail.batch.seed_hex ?? '—'}
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <h3 className="text-[14px] font-semibold m-0 mb-2">Executive Impact Breakdown</h3>
+              <div className="border border-[var(--border-default)] rounded-[8px] overflow-x-auto">
+                <table className="w-full text-[12px] border-collapse">
+                  <thead>
+                    <tr className="bg-[var(--bg-canvas)] border-b border-[var(--border-default)] text-left text-[var(--text-muted)]">
+                      <th className="px-3 py-2 font-medium">Executive</th>
+                      <th className="px-3 py-2 font-medium text-right">+Cases</th>
+                      <th className="px-3 py-2 font-medium text-right">Projected Cases</th>
+                      <th className="px-3 py-2 font-medium text-right">+POS</th>
+                      <th className="px-3 py-2 font-medium text-right">Projected POS</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-default)]">
+                    {inspectDetail.executives.map((ex) => (
+                      <tr key={ex.user_id}>
+                        <td className="px-3 py-2 font-medium">
+                          {ex.full_name}{' '}
+                          <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                            ({ex.employee_code})
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums text-[var(--brand-primary)] font-semibold">
+                          +{ex.new_cases}
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums">
+                          {ex.projected_cases} / {ex.max_cases}
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums">
+                          {formatINR(ex.new_pos)}
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums font-medium">
+                          {formatINR(ex.projected_pos)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div>
+              <h3 className="text-[14px] font-semibold m-0 mb-2">
+                Assignments ({inspectDetail.preview_results.length})
+              </h3>
+              <div className="border border-[var(--border-default)] rounded-[8px] overflow-x-auto max-h-[280px] overflow-y-auto">
+                <table className="w-full text-[12px] border-collapse">
+                  <thead>
+                    <tr className="bg-[var(--bg-canvas)] border-b border-[var(--border-default)] text-left text-[var(--text-muted)] sticky top-0">
+                      <th className="px-3 py-2 font-medium">#</th>
+                      <th className="px-3 py-2 font-medium">Agreement ID</th>
+                      <th className="px-3 py-2 font-medium">City / Bucket</th>
+                      <th className="px-3 py-2 font-medium text-right">POS</th>
+                      <th className="px-3 py-2 font-medium">Assigned To</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-default)]">
+                    {inspectDetail.preview_results.slice(0, 100).map((r) => (
+                      <tr key={r.sequence_order}>
+                        <td className="px-3 py-1.5 tabular-nums text-[var(--text-muted)]">
+                          {r.sequence_order}
+                        </td>
+                        <td className="px-3 py-1.5 font-mono font-medium">{r.agreement_id}</td>
+                        <td className="px-3 py-1.5">
+                          {r.city} · {r.bucket}
+                        </td>
+                        <td className="px-3 py-1.5 text-right tabular-nums">
+                          {formatINR(r.principal_outstanding)}
+                        </td>
+                        <td className="px-3 py-1.5">{r.executive_name}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+      </Drawer>
     </div>
   );
 }

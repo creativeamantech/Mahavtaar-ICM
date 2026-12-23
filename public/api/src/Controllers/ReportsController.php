@@ -41,6 +41,7 @@ final class ReportsController
         ['key' => 'city_emi_performance', 'category' => 'Banking EMI & DRR', 'title' => 'City Priority Main vs Team EMI Performance', 'description' => 'Cities sorted by Loan Count DESC showing Main Paid POS/%, Team Paid POS/%, and 2-EMI Rollback KPIs.', 'has_payment_columns' => true],
         ['key' => 'emi_shortfall_analysis', 'category' => 'Banking EMI & DRR', 'title' => '1-5 EMI Shortfall & Foreclosure Ledger', 'description' => 'Agreement-level POS, EMI, BCC/Penal, Approx Foreclosure, POS-capped Full EMIs, and 1-5 EMI Shortfall.', 'has_payment_columns' => true],
         ['key' => 'target_drr_tracker', 'category' => 'Banking EMI & DRR', 'title' => 'Multi-Target Needed POS & DRR Tracker', 'description' => 'Monthly target milestones evaluated per City priority row with Needed POS and Daily Run Rate (DRR).', 'has_payment_columns' => true],
+        ['key' => 'pivot_master_portfolio', 'category' => 'Audit & Operational Analytics', 'title' => 'Excel Pivot-Ready Master Portfolio', 'description' => 'Flat 1-row-per-case dataset with POS/EMI size bands, owner handover counts, and separated DAC/ECS/SPECIAL.', 'has_payment_columns' => true],
     ];
 
     public static function catalog(PDO $pdo): never
@@ -1068,6 +1069,50 @@ final class ReportsController
                     'active_targets' => count($bundle['active_targets']),
                     'total_pos' => $bundle['banking_summary']['total_pos'],
                     'main_paid_pos' => $bundle['banking_summary']['main_paid_pos'],
+                ],
+                'chart' => null,
+            ];
+        } elseif ($key === 'pivot_master_portfolio') {
+            $pivotRows = OwnershipLedgerController::buildPivotMasterRows($pdo, $ctx, $query);
+            $totalPosP = 0;
+            $totalPaidP = 0;
+            foreach ($pivotRows as $pr) {
+                $totalPosP += AllocationEngine::toPaise((string)$pr['principal_outstanding']);
+                $totalPaidP += AllocationEngine::toPaise((string)$pr['total_paid']);
+            }
+            return [
+                'columns' => [
+                    ['key' => 'agreement_id', 'label' => 'Agreement ID', 'type' => 'code'],
+                    ['key' => 'client_name', 'label' => 'Client', 'type' => 'text'],
+                    ['key' => 'customer_name', 'label' => 'Customer', 'type' => 'text'],
+                    ['key' => 'city', 'label' => 'City', 'type' => 'text'],
+                    ['key' => 'bucket', 'label' => 'Bucket', 'type' => 'code'],
+                    ['key' => 'assignment_status', 'label' => 'Assignment', 'type' => 'text'],
+                    ['key' => 'current_owner_name', 'label' => 'Current Owner', 'type' => 'text'],
+                    ['key' => 'owner_count', 'label' => 'Owners (#)', 'type' => 'count'],
+                    ['key' => 'never_assigned_flag', 'label' => 'Never Assigned', 'type' => 'code'],
+                    ['key' => 'first_assigned_date_ist', 'label' => 'First Assigned (IST)', 'type' => 'code'],
+                    ['key' => 'current_since_date_ist', 'label' => 'Current Since (IST)', 'type' => 'code'],
+                    ['key' => 'prior_owners_chain', 'label' => 'Owners Chain', 'type' => 'text'],
+                    ['key' => 'payment_state', 'label' => 'Payment State', 'type' => 'text'],
+                    ['key' => 'pos_range_band', 'label' => 'POS Band', 'type' => 'text'],
+                    ['key' => 'emi_range_band', 'label' => 'EMI Band', 'type' => 'text'],
+                    ['key' => 'emi_amount', 'label' => 'EMI', 'type' => 'currency'],
+                    ['key' => 'principal_outstanding', 'label' => 'POS', 'type' => 'currency'],
+                    ['key' => 'dac_paid', 'label' => 'DAC Paid', 'type' => 'currency'],
+                    ['key' => 'ecs_paid', 'label' => 'ECS Paid', 'type' => 'currency'],
+                    ['key' => 'special_paid', 'label' => 'SPECIAL Paid', 'type' => 'currency'],
+                    ['key' => 'total_paid', 'label' => 'Total Paid', 'type' => 'currency'],
+                    ['key' => 'remaining_pos', 'label' => 'Rem. POS', 'type' => 'currency'],
+                    ['key' => 'total_emis', 'label' => 'Total EMIs', 'type' => 'decimal'],
+                    ['key' => 'qualifies_main_paid', 'label' => 'Main Paid', 'type' => 'code'],
+                    ['key' => 'qualifies_team_paid', 'label' => 'Team Paid', 'type' => 'code'],
+                ],
+                'rows' => $pivotRows,
+                'summary' => [
+                    'total_cases' => count($pivotRows),
+                    'total_pos' => AllocationEngine::paiseToDecimal($totalPosP),
+                    'total_paid' => AllocationEngine::paiseToDecimal($totalPaidP),
                 ],
                 'chart' => null,
             ];

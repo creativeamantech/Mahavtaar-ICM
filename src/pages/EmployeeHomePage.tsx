@@ -5,10 +5,15 @@ import {
   ArrowRightLeft,
   Briefcase,
   Building2,
+  CalendarClock,
   IndianRupee,
   MapPin,
+  Phone,
+  PhoneCall,
   RefreshCw,
+  Send,
   Shield,
+  Target,
   UploadCloud,
   UserCheck,
   Wallet,
@@ -18,6 +23,11 @@ import { KpiCard } from '../components/ui/KpiCard';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { useAuth } from '../context/AuthContext';
 import { ApiRequestError, apiRequest } from '../lib/api';
+import {
+  buildTelHref,
+  buildWhatsAppReminderMessage,
+  normalizeIndianMobile,
+} from '../lib/contactActions';
 import { formatCount, formatINR, formatINRCompact, formatISTDateTime } from '../lib/format';
 import type { EmployeeDashboardResponse } from '../types/domain';
 
@@ -300,6 +310,209 @@ export function EmployeeHomePage() {
           </Button>
         </div>
       </section>
+
+      {/* My Calling Scorecard, Personal Targets + DRR, and Today PTP / Overdue Follow-Ups (Own Data Only) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        <section className="lg:col-span-6 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-5 flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0 flex items-center gap-2">
+                <PhoneCall className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />
+                My Calling Scorecard
+              </h2>
+              <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5">
+                Private to your profile · Calls, Contactability &amp; PTP-to-Paid Conversion
+              </p>
+            </div>
+            <Button variant="secondary" size="sm" onClick={() => navigate('/telecalling')}>
+              Open Queue
+            </Button>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-[12px]">
+            <div className="p-3 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)]">
+              <div className="text-[var(--text-muted)]">Calls Today (IST)</div>
+              <div className="text-[18px] font-semibold tabular-nums mt-0.5 text-[var(--text-primary)]">
+                {formatCount(dashboard?.calling_scorecard?.calls_today_ist ?? 0)}
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                {formatCount(dashboard?.calling_scorecard?.calls_logged ?? 0)} total calls
+              </div>
+            </div>
+            <div className="p-3 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)]">
+              <div className="text-[var(--text-muted)]">Contactable %</div>
+              <div className="text-[18px] font-semibold tabular-nums mt-0.5 text-[var(--brand-primary)]">
+                {dashboard?.calling_scorecard?.contactable_pct ?? '0.00'}%
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                {formatCount(dashboard?.calling_scorecard?.contactable_calls ?? 0)} connected
+              </div>
+            </div>
+            <div className="p-3 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)]">
+              <div className="text-[var(--text-muted)]">PTP → Paid %</div>
+              <div className="text-[18px] font-semibold tabular-nums mt-0.5 text-[var(--status-ok-fg)]">
+                {dashboard?.calling_scorecard?.ptp_conversion_pct ?? '0.00'}%
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                {formatCount(dashboard?.calling_scorecard?.ptps_converted ?? 0)} / {formatCount(dashboard?.calling_scorecard?.ptps_logged ?? 0)} PTPs paid
+              </div>
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-[var(--border-default)] flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[13px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                <Target className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />
+                My Monthly Targets &amp; Daily Run Rate
+              </span>
+            </div>
+            {!dashboard?.personal_targets || dashboard.personal_targets.length === 0 ? (
+              <p className="text-[12px] text-[var(--text-muted)] m-0">
+                No personal monthly POS target assigned to your executive profile yet.
+              </p>
+            ) : (
+              <div className="flex flex-col gap-2">
+                {dashboard.personal_targets.map((t) => (
+                  <div
+                    key={t.target_id}
+                    className="p-3 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] flex flex-wrap items-center justify-between gap-2 text-[12px]"
+                  >
+                    <div>
+                      <div className="font-semibold text-[var(--text-primary)]">
+                        {t.target_name} ({t.target_percentage}%)
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                        Target POS: {formatINRCompact(t.target_pos)} · {t.remaining_days}d left (until {t.end_date})
+                      </div>
+                    </div>
+                    <div className="text-right tabular-nums">
+                      <div className="font-semibold text-[var(--brand-primary)]">
+                        DRR: {formatINRCompact(t.team_drr)}/day
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        Needed: {formatINRCompact(t.team_needed_pos)}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+
+        <section className="lg:col-span-6 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-5 flex flex-col gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0 flex items-center gap-2">
+                <CalendarClock className="w-4 h-4 text-[var(--status-warn-fg)]" aria-hidden="true" />
+                Today&apos;s PTP &amp; Overdue Follow-Ups
+              </h2>
+              <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5 tabular-nums">
+                <span className="font-semibold text-[var(--status-danger-fg)]">
+                  {formatCount(dashboard?.ptp_followups?.overdue_count ?? 0)} Overdue
+                </span>{' '}
+                ·{' '}
+                <span className="font-semibold text-[var(--status-warn-fg)]">
+                  {formatCount(dashboard?.ptp_followups?.due_today_count ?? 0)} Due Today
+                </span>{' '}
+                · {formatCount(dashboard?.ptp_followups?.upcoming_count ?? 0)} Upcoming
+              </p>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => navigate('/telecalling?feedback_filter=FOLLOW_UP_DUE')}
+            >
+              Call Due Queue
+            </Button>
+          </div>
+
+          {!dashboard?.ptp_followups || dashboard.ptp_followups.items.length === 0 ? (
+            <p className="text-[13px] text-[var(--text-muted)] py-6 text-center m-0">
+              No scheduled PTP or callback follow-ups right now.
+            </p>
+          ) : (
+            <div className="flex flex-col gap-2 max-h-[300px] overflow-y-auto">
+              {dashboard.ptp_followups.items.map((fu) => {
+                const telHref = buildTelHref(fu.mobile_number);
+                const cleanMob = normalizeIndianMobile(fu.mobile_number);
+                const waText = buildWhatsAppReminderMessage({
+                  customer_name: fu.customer_name,
+                  agreement_id: fu.agreement_id,
+                  emi_amount: fu.emi_amount,
+                  principal_outstanding: fu.principal_outstanding,
+                  client_name: fu.client_name,
+                });
+                const waHref = cleanMob
+                  ? `https://wa.me/91${cleanMob}?text=${encodeURIComponent(waText)}`
+                  : null;
+                const badgeStyle =
+                  fu.schedule_bucket === 'OVERDUE'
+                    ? 'bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]'
+                    : fu.schedule_bucket === 'TODAY'
+                    ? 'bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)]'
+                    : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]';
+                return (
+                  <div
+                    key={fu.case_id}
+                    className="p-3 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] flex flex-wrap items-center justify-between gap-2 text-[12px]"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-semibold text-[var(--brand-primary)]">
+                          {fu.agreement_id}
+                        </span>
+                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${badgeStyle}`}>
+                          {fu.schedule_bucket}
+                        </span>
+                        {fu.last_standard_feedback && (
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            {fu.last_standard_feedback}
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-medium text-[var(--text-primary)] truncate mt-0.5">
+                        {fu.customer_name} · {fu.city} · POS {formatINRCompact(fu.principal_outstanding)}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                        Due: {formatISTDateTime(fu.next_follow_up_at)}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {telHref && (
+                        <a
+                          href={telHref}
+                          className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                        >
+                          <Phone className="w-3 h-3" aria-hidden="true" /> Call
+                        </a>
+                      )}
+                      {waHref && (
+                        <a
+                          href={waHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                        >
+                          <Send className="w-3 h-3" aria-hidden="true" /> WA
+                        </a>
+                      )}
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => navigate(`/telecalling?q=${encodeURIComponent(fu.agreement_id)}`)}
+                      >
+                        Log
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
 
       {/* Bucket Breakdown + City Breakdown (N2) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">

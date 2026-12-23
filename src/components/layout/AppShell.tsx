@@ -1,14 +1,18 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowRightLeft,
+  Bell,
   Briefcase,
   Building2,
+  CalendarDays,
+  CheckCheck,
   ChevronLeft,
   ChevronRight,
   Component,
   FileBarChart2,
   FileClock,
+  History,
   Home,
   IndianRupee,
   Layers,
@@ -17,6 +21,7 @@ import {
   Menu,
   Monitor,
   Moon,
+  PhoneCall,
   Search,
   Shuffle,
   Sun,
@@ -30,8 +35,8 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import { apiRequest } from '../../lib/api';
-import { getInitials } from '../../lib/format';
-import type { QueueCounts } from '../../types/domain';
+import { formatRelativeTime, getInitials } from '../../lib/format';
+import type { NotificationRecord, QueueCounts } from '../../types/domain';
 import { CommandPalette } from './CommandPalette';
 
 interface NavItem {
@@ -48,6 +53,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     useAuth();
   const { preference, setThemePreference } = useTheme();
   const location = useLocation();
+  const navigate = useNavigate();
 
   const [collapsed, setCollapsed] = useState<boolean>(
     () => localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1'
@@ -63,6 +69,13 @@ export function AppShell({ children }: { children: ReactNode }) {
     reassigned_paid_cases: 0,
   });
 
+  // Notification Bell state
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [notifBusy, setNotifBusy] = useState(false);
+  const notifContainerRef = useRef<HTMLDivElement | null>(null);
+
   const refreshQueueCounts = useCallback(async () => {
     if (!user) return;
     try {
@@ -73,15 +86,62 @@ export function AppShell({ children }: { children: ReactNode }) {
     }
   }, [user]);
 
-  useEffect(() => {
-    refreshQueueCounts();
-  }, [refreshQueueCounts, location.pathname]);
+  const refreshNotifications = useCallback(async () => {
+    if (!user) return;
+    try {
+      const res = await apiRequest<NotificationRecord[]>('/notifications');
+      setNotifications(res.data);
+      const countFromMeta =
+        typeof res.meta?.unread_count === 'number'
+          ? res.meta.unread_count
+          : res.data.filter((n) => !n.is_read).length;
+      setUnreadCount(countFromMeta);
+    } catch {
+      // Non-fatal
+    }
+  }, [user]);
 
   useEffect(() => {
-    const onUpdated = () => refreshQueueCounts();
+    refreshQueueCounts();
+    refreshNotifications();
+  }, [refreshQueueCounts, refreshNotifications, location.pathname]);
+
+  useEffect(() => {
+    const onUpdated = () => {
+      refreshQueueCounts();
+      refreshNotifications();
+    };
     window.addEventListener('mahavtaar:queues-updated', onUpdated);
     return () => window.removeEventListener('mahavtaar:queues-updated', onUpdated);
-  }, [refreshQueueCounts]);
+  }, [refreshQueueCounts, refreshNotifications]);
+
+  useEffect(() => {
+    if (!user) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshNotifications();
+      }
+    }, 30000);
+    return () => window.clearInterval(timer);
+  }, [user, refreshNotifications]);
+
+  useEffect(() => {
+    if (!notifOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (notifContainerRef.current && !notifContainerRef.current.contains(e.target as Node)) {
+        setNotifOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setNotifOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [notifOpen]);
 
   useEffect(() => {
     localStorage.setItem(SIDEBAR_STORAGE_KEY, collapsed ? '1' : '0');
@@ -89,7 +149,8 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     setMobileMenuOpen(false);
-  }, [location.pathname]);
+    setNotifOpen(false);
+  }, [location.pathname, location.search]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -106,33 +167,20 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const navGroups = useMemo(() => {
     if (isManagement) {
-      const mainItems: NavItem[] = [
+      const dailyCommandItems: NavItem[] = [
         { to: '/', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
-        { to: '/cases', label: 'Case Register', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
-        { to: '/allocation', label: 'Allocation Engine', icon: <Shuffle className="w-4 h-4 shrink-0" /> },
-        {
-          to: '/payments',
-          label: 'Payments & Collections',
-          icon: <IndianRupee className="w-4 h-4 shrink-0" />,
-          badge: queueCounts.pending_payments + queueCounts.unattributed_payments,
-        },
-        {
-          to: '/reports',
-          label: 'Collection Reports',
-          icon: <FileBarChart2 className="w-4 h-4 shrink-0" />,
-        },
+        { to: '/telecalling', label: 'Telecalling Queue', icon: <PhoneCall className="w-4 h-4 shrink-0" /> },
       ];
 
-      const opsItems: NavItem[] = [
-        {
-          to: '/transfers',
-          label: 'Transfers',
-          icon: <ArrowRightLeft className="w-4 h-4 shrink-0" />,
-          badge: queueCounts.pending_transfers,
-        },
+      const portfolioItems: NavItem[] = [
+        { to: '/imports', label: 'Master Imports', icon: <Upload className="w-4 h-4 shrink-0" /> },
+        { to: '/cases', label: 'Case Register', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
+      ];
+
+      const releasesPoolItems: NavItem[] = [
         {
           to: '/releases',
-          label: 'Release Requests',
+          label: 'Release & Disposition Hub',
           icon: <UploadCloud className="w-4 h-4 shrink-0" />,
           badge: queueCounts.pending_releases,
         },
@@ -143,19 +191,51 @@ export function AppShell({ children }: { children: ReactNode }) {
           badge: queueCounts.ready_to_assign,
         },
         {
+          to: '/transfers',
+          label: 'Transfers',
+          icon: <ArrowRightLeft className="w-4 h-4 shrink-0" />,
+          badge: queueCounts.pending_transfers,
+        },
+      ];
+
+      const allocationItems: NavItem[] = [
+        { to: '/allocation', label: 'Allocation Engine', icon: <Shuffle className="w-4 h-4 shrink-0" /> },
+        {
+          to: '/allocation?view=ledger',
+          label: 'Date-Wise Ledger',
+          icon: <CalendarDays className="w-4 h-4 shrink-0" />,
+        },
+        { to: '/ownership-ledger', label: 'Ownership Ledger', icon: <History className="w-4 h-4 shrink-0" /> },
+      ];
+
+      const collectionsItems: NavItem[] = [
+        {
+          to: '/payments',
+          label: 'Payments & Collections',
+          icon: <IndianRupee className="w-4 h-4 shrink-0" />,
+          badge: queueCounts.pending_payments + queueCounts.unattributed_payments,
+        },
+        {
           to: '/reassign-paid-cases',
           label: 'Reassign Paid Cases',
           icon: <UserCheck className="w-4 h-4 shrink-0" />,
           badge: queueCounts.reassigned_paid_cases,
         },
+      ];
+
+      const reportsSetupItems: NavItem[] = [
+        {
+          to: '/reports',
+          label: 'Collection Reports',
+          icon: <FileBarChart2 className="w-4 h-4 shrink-0" />,
+        },
         { to: '/employees', label: 'Employees', icon: <Users className="w-4 h-4 shrink-0" /> },
-        { to: '/imports', label: 'Master Imports', icon: <Upload className="w-4 h-4 shrink-0" /> },
         { to: '/clients', label: 'Clients', icon: <Building2 className="w-4 h-4 shrink-0" /> },
         { to: '/audit', label: 'Audit Log', icon: <FileClock className="w-4 h-4 shrink-0" /> },
       ];
 
       if (organization?.is_demo) {
-        opsItems.push({
+        reportsSetupItems.push({
           to: '/design-system',
           label: 'Design System',
           icon: <Component className="w-4 h-4 shrink-0" />,
@@ -163,8 +243,12 @@ export function AppShell({ children }: { children: ReactNode }) {
       }
 
       return [
-        { heading: 'Main', items: mainItems },
-        { heading: 'Operations & Admin', items: opsItems },
+        { heading: '1. Daily Command', items: dailyCommandItems },
+        { heading: '2. Portfolio & Calling', items: portfolioItems },
+        { heading: '3. Releases & Pool', items: releasesPoolItems },
+        { heading: '4. Allocation & Date Ledger', items: allocationItems },
+        { heading: '5. Collections', items: collectionsItems },
+        { heading: '6. Reports & Setup', items: reportsSetupItems },
       ];
     }
 
@@ -174,6 +258,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         items: [
           { to: '/employee', label: 'Home', icon: <Home className="w-4 h-4 shrink-0" /> },
           { to: '/my-cases', label: 'My Cases', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
+          { to: '/telecalling', label: 'Telecalling Queue', icon: <PhoneCall className="w-4 h-4 shrink-0" /> },
           {
             to: '/transfers',
             label: 'Transfers',
@@ -210,10 +295,26 @@ export function AppShell({ children }: { children: ReactNode }) {
     const path = location.pathname;
     if (path === '/') return 'Overview';
     if (path.startsWith('/cases')) return 'Case Register';
-    if (path.startsWith('/allocation')) return 'Allocation Engine';
+    if (path.startsWith('/telecalling')) return 'Telecalling Queue';
+    if (path.startsWith('/ownership-ledger')) return 'Ownership Ledger';
+    if (path.startsWith('/allocation')) {
+      const sp = new URLSearchParams(location.search);
+      const v = (sp.get('view') ?? '').toLowerCase();
+      if (v === 'ledger') return 'Date-Wise Allocation Ledger';
+      if (v === 'history') return 'Allocation History';
+      return 'Allocation Engine';
+    }
     if (path.startsWith('/releases')) {
-      if (isManagement && location.search.includes('tab=ready')) return 'Ready to Assign';
-      return isManagement ? 'Release Requests' : 'My Releases';
+      if (isManagement) {
+        const sp = new URLSearchParams(location.search);
+        const tab = (sp.get('tab') ?? '').toLowerCase();
+        if (tab === 'ready') return 'Ready to Assign';
+        if (tab === 'paid') return 'Paid Disposition Hub';
+        if (tab === 'hold') return 'Hold & Restricted Hub';
+        if (tab === 'shuffle') return 'Shuffle History';
+        return 'Release & Disposition Hub';
+      }
+      return 'My Releases';
     }
     if (path.startsWith('/transfers')) return 'Transfers';
     if (path.startsWith('/payments')) return isManagement ? 'Payments & Collections' : 'Collection';
@@ -240,6 +341,38 @@ export function AppShell({ children }: { children: ReactNode }) {
       });
     } catch {
       // Non-blocking preference sync
+    }
+  };
+
+  const handleNotificationClick = async (n: NotificationRecord) => {
+    if (!n.is_read) {
+      setNotifications((prev) =>
+        prev.map((item) => (item.id === n.id ? { ...item, is_read: true } : item))
+      );
+      setUnreadCount((c) => Math.max(0, c - 1));
+      try {
+        await apiRequest(`/notifications/${n.id}/read`, { method: 'POST', body: {} });
+      } catch {
+        // Non-blocking mark-read
+      }
+    }
+    setNotifOpen(false);
+    if (n.route) {
+      navigate(n.route);
+    }
+  };
+
+  const handleMarkAllNotificationsRead = async () => {
+    if (unreadCount === 0 || notifBusy) return;
+    setNotifBusy(true);
+    try {
+      await apiRequest('/notifications/read-all', { method: 'POST', body: {} });
+      setNotifications((prev) => prev.map((n) => ({ ...n, is_read: true })));
+      setUnreadCount(0);
+    } catch {
+      // Non-fatal
+    } finally {
+      setNotifBusy(false);
     }
   };
 
@@ -312,13 +445,17 @@ export function AppShell({ children }: { children: ReactNode }) {
                     ? location.pathname === '/releases' && location.search.includes('tab=ready')
                     : item.to === '/releases'
                       ? location.pathname === '/releases' && !location.search.includes('tab=ready')
-                      : location.pathname.startsWith(item.to);
+                      : item.to === '/allocation?view=ledger'
+                        ? location.pathname === '/allocation' && location.search.includes('view=ledger')
+                        : item.to === '/allocation'
+                          ? location.pathname === '/allocation' && !location.search.includes('view=ledger')
+                          : location.pathname.startsWith(item.to);
               return (
                 <Link
                   key={item.to}
                   to={item.to}
                   title={collapsed ? item.label : undefined}
-                  className={`focus-ring flex items-center justify-between gap-2 px-2.5 min-h-[40px] rounded-[6px] text-[13px] font-medium whitespace-nowrap transition-colors no-underline ${
+                  className={`focus-ring flex items-center justify-between gap-2 px-2.5 min-h-[38px] rounded-[6px] text-[13px] font-medium whitespace-nowrap shrink-0 transition-colors no-underline ${
                     isActive
                       ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)]'
                       : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
@@ -471,6 +608,104 @@ export function AppShell({ children }: { children: ReactNode }) {
                 DEMO DATA
               </span>
             )}
+
+            {/* Notification Center Bell */}
+            <div ref={notifContainerRef} className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setNotifOpen((o) => {
+                    const next = !o;
+                    if (next) refreshNotifications();
+                    return next;
+                  });
+                }}
+                aria-label={`Notifications (${unreadCount} unread)`}
+                aria-expanded={notifOpen}
+                className="relative focus-ring min-h-[36px] min-w-[36px] px-2 inline-flex items-center justify-center rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+              >
+                <Bell className="w-4 h-4 shrink-0" aria-hidden="true" />
+                {unreadCount > 0 && (
+                  <span
+                    style={{ backgroundColor: 'var(--status-danger-fg)', color: '#fff' }}
+                    className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full text-[10px] font-bold inline-flex items-center justify-center tabular-nums"
+                  >
+                    {unreadCount > 99 ? '99+' : unreadCount}
+                  </span>
+                )}
+              </button>
+
+              {notifOpen && (
+                <div
+                  role="dialog"
+                  aria-label="Notifications"
+                  style={{ boxShadow: 'var(--shadow-overlay)' }}
+                  className="absolute right-0 mt-1.5 w-[340px] max-w-[calc(100vw-24px)] z-50 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-surface)] overflow-hidden"
+                >
+                  <div className="px-3.5 py-2.5 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] flex items-center justify-between gap-2">
+                    <div className="text-[12px] font-semibold text-[var(--text-primary)] tabular-nums">
+                      Notifications {unreadCount > 0 ? `(${unreadCount} unread)` : ''}
+                    </div>
+                    {unreadCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleMarkAllNotificationsRead}
+                        disabled={notifBusy}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--brand-primary)] hover:underline cursor-pointer disabled:opacity-50"
+                      >
+                        <CheckCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                        Mark all read
+                      </button>
+                    )}
+                  </div>
+
+                  {notifications.length === 0 ? (
+                    <div className="px-4 py-8 text-center text-[12px] text-[var(--text-muted)]">
+                      No workflow notifications yet. Release alerts, clarifications, and Ready Pool updates appear here.
+                    </div>
+                  ) : (
+                    <div className="max-h-[380px] overflow-y-auto divide-y divide-[var(--border-default)]">
+                      {notifications.map((n) => (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => handleNotificationClick(n)}
+                          className={`w-full px-3.5 py-2.5 text-left flex items-start gap-2.5 transition-colors cursor-pointer ${
+                            n.is_read
+                              ? 'bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)]'
+                              : 'bg-[var(--brand-tint)]/45 hover:bg-[var(--brand-tint)]/70'
+                          }`}
+                        >
+                          <span
+                            className={`mt-1.5 w-2 h-2 rounded-full shrink-0 ${
+                              n.is_read ? 'bg-transparent border border-[var(--border-strong)]' : 'bg-[var(--brand-primary)]'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-start justify-between gap-2">
+                              <span
+                                className={`text-[12px] leading-snug ${
+                                  n.is_read ? 'font-medium text-[var(--text-primary)]' : 'font-semibold text-[var(--text-primary)]'
+                                }`}
+                              >
+                                {n.title}
+                              </span>
+                              <span className="text-[10px] text-[var(--text-muted)] tabular-nums shrink-0">
+                                {formatRelativeTime(n.created_at)}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-[var(--text-secondary)] mt-0.5 mb-0 line-clamp-2">
+                              {n.message}
+                            </p>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
 
             <button
               type="button"

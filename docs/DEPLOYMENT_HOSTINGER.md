@@ -11,7 +11,7 @@ Inside your Hostinger domain root (`/home/<USER>/domains/<DOMAIN>/`):
 ```text
 /home/<USER>/domains/<DOMAIN>/
 ├── database/                      # ABOVE public_html (never web-accessible)
-│   ├── migrations/                # 001_phase1_foundation.sql .. 007_phase7_intelligence_and_reports.sql
+│   ├── migrations/                # 001_phase1_foundation.sql .. 013_workflow_hierarchy_and_state.sql
 │   └── seeds/                     # Optional clearly-labelled Demo seeds (do NOT run in production unless testing)
 ├── storage/                       # ABOVE public_html (chmod 750, protected by Deny-all .htaccess)
 │   ├── uploads/
@@ -75,7 +75,7 @@ php public_html/api/install.php
    ```bash
    curl -H "X-Install-Token: your-one-time-random-token" "https://<DOMAIN>/api/install.php"
    ```
-3. `install.php` verifies PHP >= 8.2, `pdo_mysql`, `openssl`, `mbstring`, runs migrations `001`–`007` inside `schema_migrations`, creates `storage/` with `Deny from all`, and writes `storage/install.lock` so `install.php` permanently locks itself (`403 INSTALLER_LOCKED`).
+3. `install.php` verifies PHP >= 8.2, `pdo_mysql`, `openssl`, `mbstring`, runs migrations `001`–`013` inside `schema_migrations`, creates `storage/` with `Deny from all`, and writes `storage/install.lock` so `install.php` permanently locks itself (`403 INSTALLER_LOCKED`).
 4. Remove `INSTALL_TOKEN` from `.htaccess` and delete `public_html/api/install.php` after verification.
 
 ---
