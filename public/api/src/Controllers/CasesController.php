@@ -192,6 +192,28 @@ final class CasesController
             $params[':emi_max'] = $emiMax;
         }
 
+        $sizeClass = strtoupper(trim((string)($src['size_class'] ?? '')));
+        if ($sizeClass === 'SMALL') {
+            $where[] = "(CASE WHEN COALESCE(cs.small_case_rule_mode, 'AND') = 'OR' THEN (c.principal_outstanding <= COALESCE(cs.small_case_pos_limit, 25000) OR c.emi_amount <= COALESCE(cs.small_case_emi_limit, 3500)) ELSE (c.principal_outstanding <= COALESCE(cs.small_case_pos_limit, 25000) AND c.emi_amount <= COALESCE(cs.small_case_emi_limit, 3500)) END)";
+        } elseif ($sizeClass === 'LARGE') {
+            $where[] = "(CASE WHEN COALESCE(cs.small_case_rule_mode, 'AND') = 'OR' THEN NOT (c.principal_outstanding <= COALESCE(cs.small_case_pos_limit, 25000) OR c.emi_amount <= COALESCE(cs.small_case_emi_limit, 3500)) ELSE NOT (c.principal_outstanding <= COALESCE(cs.small_case_pos_limit, 25000) AND c.emi_amount <= COALESCE(cs.small_case_emi_limit, 3500)) END)";
+        }
+
+        $posRange = strtoupper(trim((string)($src['pos_range'] ?? '')));
+        if ($posRange === '0_10K') {
+            $where[] = 'c.principal_outstanding <= 10000';
+        } elseif ($posRange === '10K_25K') {
+            $where[] = 'c.principal_outstanding > 10000 AND c.principal_outstanding <= 25000';
+        } elseif ($posRange === '25K_50K') {
+            $where[] = 'c.principal_outstanding > 25000 AND c.principal_outstanding <= 50000';
+        } elseif ($posRange === '50K_1L') {
+            $where[] = 'c.principal_outstanding > 50000 AND c.principal_outstanding <= 100000';
+        } elseif ($posRange === '1L_5L') {
+            $where[] = 'c.principal_outstanding > 100000 AND c.principal_outstanding <= 500000';
+        } elseif ($posRange === '5L_PLUS') {
+            $where[] = 'c.principal_outstanding > 500000';
+        }
+
         $q = trim((string)($src['q'] ?? ''));
         if ($q !== '') {
             $where[] = '(c.agreement_id LIKE :q OR c.customer_name LIKE :q OR c.mobile_number LIKE :q OR c.ref1_name LIKE :q OR c.ref1_mobile LIKE :q OR c.ref2_name LIKE :q OR c.ref2_mobile LIKE :q OR u.full_name LIKE :q)';
@@ -308,6 +330,7 @@ final class CasesController
             $skipStmt = $pdo->prepare(
                 "SELECT COUNT(*) AS cnt, COALESCE(SUM(c.principal_outstanding), 0.00) AS pos
                  FROM cases c
+                 LEFT JOIN client_settings cs ON cs.client_id = c.client_id
                  LEFT JOIN users u ON u.id = c.current_owner_id
                  WHERE {$whereSql} AND (c.case_status = 'ALREADY_PAID' OR c.settlement_status = 'CONFIRMED_SETTLED')"
             );
@@ -326,6 +349,7 @@ final class CasesController
         $aggStmt = $pdo->prepare(
             "SELECT COUNT(*) AS total, COALESCE(SUM(c.principal_outstanding), 0.00) AS total_pos
              FROM cases c
+             LEFT JOIN client_settings cs ON cs.client_id = c.client_id
              LEFT JOIN users u ON u.id = c.current_owner_id
              WHERE $whereSql"
         );
@@ -336,6 +360,9 @@ final class CasesController
 
         $sql = "SELECT
                   c.id, c.client_id, cl.name AS client_name, cl.code AS client_code,
+                  COALESCE(cs.small_case_pos_limit, 25000.00) AS small_pos_limit,
+                  COALESCE(cs.small_case_emi_limit, 3500.00) AS small_emi_limit,
+                  COALESCE(cs.small_case_rule_mode, 'AND') AS small_rule_mode,
                   c.agreement_id, c.customer_name, c.mobile_number, c.ref1_name, c.ref1_mobile, c.ref2_name, c.ref2_mobile,
                   c.city, c.state, c.bucket,
                   c.emi_amount, c.principal_outstanding, c.bcc_pending, c.penal_pending, c.approximate_foreclosure_amount,
@@ -356,6 +383,7 @@ final class CasesController
                    WHERE coh4.case_id = c.id) AS prior_owner_names
                 FROM cases c
                 INNER JOIN clients cl ON cl.id = c.client_id
+                LEFT JOIN client_settings cs ON cs.client_id = c.client_id
                 LEFT JOIN users u ON u.id = c.current_owner_id
                 WHERE $whereSql
                 ORDER BY $sortCol $sortOrder, c.agreement_id ASC
@@ -373,6 +401,15 @@ final class CasesController
         foreach ($rows as &$row) {
             $row['state'] = EmiAnalyticsService::inferStateFromCity($row['city'] ?? null, $row['state'] ?? null);
             $row['reachability_combo'] = EmiAnalyticsService::classifyCaseReachability($row);
+            $posVal = (float)($row['principal_outstanding'] ?? 0);
+            $emiVal = (float)($row['emi_amount'] ?? 0);
+            $posLim = (float)($row['small_pos_limit'] ?? 25000);
+            $emiLim = (float)($row['small_emi_limit'] ?? 3500);
+            $mode = strtoupper((string)($row['small_rule_mode'] ?? 'AND')) === 'OR' ? 'OR' : 'AND';
+            $row['is_small_case'] = $mode === 'OR'
+                ? ($posVal <= $posLim || $emiVal <= $emiLim)
+                : ($posVal <= $posLim && $emiVal <= $emiLim);
+            unset($row['small_pos_limit'], $row['small_emi_limit'], $row['small_rule_mode']);
         }
         unset($row);
 
@@ -581,6 +618,57 @@ final class CasesController
         $reasStmt->execute([':cid' => $caseId, ':org_id' => $ctx['organization_id']]);
         $reassignmentHistory = $reasStmt->fetchAll();
 
+        $csStmt = $pdo->prepare(
+            'SELECT ccs.*, u.full_name AS user_name, u.employee_code
+             FROM case_call_sessions ccs
+             INNER JOIN users u ON u.id = ccs.user_id
+             WHERE ccs.case_id = :cid AND ccs.organization_id = :org_id
+             ORDER BY ccs.started_at DESC LIMIT 30'
+        );
+        $csStmt->execute([':cid' => $caseId, ':org_id' => $ctx['organization_id']]);
+        $callSessions = $csStmt->fetchAll();
+
+        $clSt = $pdo->prepare('SELECT * FROM client_settings WHERE organization_id = :org_id AND client_id = :cid LIMIT 1');
+        $clSt->execute([':org_id' => $ctx['organization_id'], ':cid' => $case['client_id']]);
+        $clSettings = $clSt->fetch() ?: [];
+        $posLim = (float)($clSettings['small_case_pos_limit'] ?? 25000);
+        $emiLim = (float)($clSettings['small_case_emi_limit'] ?? 5000);
+        $ruleMode = strtoupper((string)($clSettings['small_case_rule_mode'] ?? 'AND'));
+        $cPos = (float)$case['principal_outstanding'];
+        $cEmi = (float)$case['emi_amount'];
+        $case['is_small_case'] = $ruleMode === 'OR'
+            ? (($posLim > 0 && $cPos <= $posLim) || ($emiLim > 0 && $cEmi <= $emiLim))
+            : (($posLim <= 0 || $cPos <= $posLim) && ($emiLim <= 0 || $cEmi <= $emiLim));
+        $case['small_case_rule_summary'] = 'POS ≤ ₹' . number_format($posLim, 0) . ' ' . $ruleMode . ' EMI ≤ ₹' . number_format($emiLim, 0);
+
+        $todayIst = gmdate('Y-m-d', time() + 19800);
+        $revealedSlots = [];
+        foreach ($callSessions as $csRow) {
+            if ((int)$csRow['user_id'] === (int)$ctx['user_id']) {
+                $dIst = gmdate('Y-m-d', strtotime((string)$csRow['started_at']) + 19800);
+                if ($csRow['status'] === 'OPEN' || $dIst === $todayIst) {
+                    $revealedSlots[] = $csRow['phone_slot'];
+                }
+            }
+        }
+        $revealedSlots = array_values(array_unique($revealedSlots));
+        $maskedMain = WorkActivityController::maskPhone($case['mobile_number'] ?? null) ?? '';
+        $maskedR1 = WorkActivityController::maskPhone($case['ref1_mobile'] ?? null);
+        $maskedR2 = WorkActivityController::maskPhone($case['ref2_mobile'] ?? null);
+        $maskedAlt = WorkActivityController::maskPhone($case['alternate_mobile'] ?? null);
+        $case['masked_mobile_number'] = $maskedMain;
+        $case['masked_ref1_mobile'] = $maskedR1;
+        $case['masked_ref2_mobile'] = $maskedR2;
+        $case['masked_alternate_mobile'] = $maskedAlt;
+        $case['revealed_slots'] = $ctx['role_code'] === 'MANAGEMENT' ? ['MAIN', 'REF1', 'REF2', 'ALT'] : $revealedSlots;
+        $case['phone_revealed'] = $ctx['role_code'] === 'MANAGEMENT' || $revealedSlots !== [];
+        if ($ctx['role_code'] !== 'MANAGEMENT') {
+            if (!in_array('MAIN', $revealedSlots, true)) $case['mobile_number'] = $maskedMain;
+            if (!in_array('REF1', $revealedSlots, true)) $case['ref1_mobile'] = $maskedR1;
+            if (!in_array('REF2', $revealedSlots, true)) $case['ref2_mobile'] = $maskedR2;
+            if (!in_array('ALT', $revealedSlots, true)) $case['alternate_mobile'] = $maskedAlt;
+        }
+
         $emiAnalytics = EmiAnalyticsService::evaluateCaseById($pdo, (int)$ctx['organization_id'], $case);
 
         Http::success([
@@ -589,6 +677,7 @@ final class CasesController
             'ownership_history' => $ownership,
             'attribute_history' => $attributes,
             'case_status_history' => $statusHistory,
+            'call_sessions' => $callSessions,
             'feedback' => $feedback,
             'notes' => $notes,
             'audit_logs' => $audits,
@@ -988,11 +1077,22 @@ final class CasesController
                     );
                     $rrStmt->execute([':org_id' => $ctx['organization_id']]);
                     $reasons = $rrStmt->fetchAll();
+                    $requestedReasonId = (int)($body['release_reason_id'] ?? 0);
                     $matchedReason = null;
-                    foreach ($reasons as $r) {
-                        if ($standardFeedback === 'Non Contactable' && str_contains(strtolower((string)$r['label']), 'unreachable')) {
-                            $matchedReason = $r;
-                            break;
+                    if ($requestedReasonId > 0) {
+                        foreach ($reasons as $r) {
+                            if ((int)$r['id'] === $requestedReasonId) {
+                                $matchedReason = $r;
+                                break;
+                            }
+                        }
+                    }
+                    if (!$matchedReason) {
+                        foreach ($reasons as $r) {
+                            if ($standardFeedback === 'Non Contactable' && str_contains(strtolower((string)$r['label']), 'unreachable')) {
+                                $matchedReason = $r;
+                                break;
+                            }
                         }
                     }
                     if (!$matchedReason) {
@@ -1084,19 +1184,59 @@ final class CasesController
                 }
             }
 
+            // Compute Reveal-to-Dial call duration & Break/Idle-adjusted inter-feedback gap
+            $csStmt = $pdo->prepare(
+                "SELECT * FROM case_call_sessions
+                 WHERE organization_id = :org_id AND case_id = :cid AND user_id = :uid AND status = 'OPEN'
+                 ORDER BY started_at DESC, id DESC LIMIT 1 FOR UPDATE"
+            );
+            $csStmt->execute([':org_id' => $ctx['organization_id'], ':cid' => $caseId, ':uid' => $ctx['user_id']]);
+            $openCs = $csStmt->fetch() ?: null;
+            $callSessionId = $openCs ? (int)$openCs['id'] : null;
+            $dialedSlot = $openCs ? (string)$openCs['phone_slot'] : null;
+            $callDurationSec = $openCs ? max(1, time() - (int)strtotime((string)$openCs['started_at'])) : null;
+
+            $prevFbStmt = $pdo->prepare(
+                "SELECT created_at FROM case_feedback
+                 WHERE organization_id = :org_id AND user_id = :uid
+                   AND DATE(CONVERT_TZ(created_at, '+00:00', '+05:30')) = DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'))
+                 ORDER BY created_at DESC, id DESC LIMIT 1"
+            );
+            $prevFbStmt->execute([':org_id' => $ctx['organization_id'], ':uid' => $ctx['user_id']]);
+            $prevFbAt = $prevFbStmt->fetchColumn();
+            $feedbackGapSec = null;
+            if ($prevFbAt) {
+                $prevTs = (int)strtotime((string)$prevFbAt);
+                $rawGap = max(0, time() - $prevTs);
+                $brkStmt = $pdo->prepare(
+                    "SELECT started_at, COALESCE(ended_at, UTC_TIMESTAMP(6)) AS eff_end
+                     FROM user_work_sessions
+                     WHERE organization_id = :org_id AND user_id = :uid AND state IN ('ON_BREAK','IDLE')
+                       AND COALESCE(ended_at, UTC_TIMESTAMP(6)) > :prev_at"
+                );
+                $brkStmt->execute([':org_id' => $ctx['organization_id'], ':uid' => $ctx['user_id'], ':prev_at' => $prevFbAt]);
+                $pauseSec = 0;
+                foreach ($brkStmt->fetchAll() as $b) {
+                    $sTs = max($prevTs, (int)strtotime((string)$b['started_at']));
+                    $eTs = min(time(), (int)strtotime((string)$b['eff_end']));
+                    if ($eTs > $sTs) $pauseSec += ($eTs - $sTs);
+                }
+                $feedbackGapSec = max(0, $rawGap - $pauseSec);
+            }
+
             $ins = $pdo->prepare(
                 'INSERT INTO case_feedback
                  (organization_id, client_id, case_id, user_id, contact_status, feedback_code, remarks,
                   availability, standard_feedback, non_contactable_reason, detailed_feedback,
                   ref1_availability, ref1_standard_feedback, ref1_non_contactable_reason, ref1_detailed_feedback,
                   ref2_availability, ref2_standard_feedback, ref2_non_contactable_reason, ref2_detailed_feedback,
-                  feedback_type, auto_release_request_id, next_follow_up_at)
+                  feedback_type, auto_release_request_id, call_session_id, call_duration_seconds, feedback_gap_seconds, dialed_slot, next_follow_up_at)
                  VALUES
                  (:org_id, :cid, :case_id, :uid, :cs, :fc, :rem,
                   :avail, :std_fb, :nc_res, :det_fb,
                   :r1_avail, :r1_std, :r1_nc, :r1_det,
                   :r2_avail, :r2_std, :r2_nc, :r2_det,
-                  :ftype, :auto_rr, :fup)'
+                  :ftype, :auto_rr, :csid, :cdur, :fgap, :dslot, :fup)'
             );
             $ins->execute([
                 ':org_id' => $ctx['organization_id'],
@@ -1120,9 +1260,19 @@ final class CasesController
                 ':r2_det' => $ref2DetailedFeedback,
                 ':ftype' => $feedbackType,
                 ':auto_rr' => $autoReleaseRequestId,
+                ':csid' => $callSessionId,
+                ':cdur' => $callDurationSec,
+                ':fgap' => $feedbackGapSec,
+                ':dslot' => $dialedSlot,
                 ':fup' => $followUp !== '' ? $followUp : null,
             ]);
             $fid = (int)$pdo->lastInsertId();
+
+            if ($openCs) {
+                $pdo->prepare(
+                    "UPDATE case_call_sessions SET ended_at = UTC_TIMESTAMP(6), duration_seconds = :dur, feedback_id = :fid, status = 'COMPLETED' WHERE id = :id"
+                )->execute([':dur' => $callDurationSec, ':fid' => $fid, ':id' => $callSessionId]);
+            }
 
             $ncText = $nonContactableReason ? " ({$nonContactableReason})" : '';
             $summary = mb_substr("{$standardFeedback}{$ncText}: {$detailedFeedback}", 0, 255);

@@ -41,6 +41,7 @@ import {
   generateIdempotencyKey,
 } from '../lib/api';
 import { parseDelimitedText } from '../lib/csv';
+import { parseSpreadsheetFile } from '../lib/spreadsheet';
 import { formatCount, formatINR, formatINRCompact, formatISTDateTime } from '../lib/format';
 import type {
   AllocationBatchDetailResponse,
@@ -834,22 +835,29 @@ export function AllocationPage() {
   const handleBulkFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const text = await file.text();
-    const { headers, rows } = parseDelimitedText(text);
-    setBulkFileName(file.name);
-    setUploadHeaders(headers);
-    setUploadRows(rows);
-    const aidIdx = headers.findIndex((h) => /agreement/i.test(h));
-    const exIdx = headers.findIndex((h) => /exec|owner|user|employee/i.test(h));
-    setUploadAidCol(aidIdx >= 0 ? aidIdx : 0);
-    if (exIdx >= 0) {
-      setUploadExecCol(exIdx);
-      setUploadUseSingleExec(false);
-    } else {
-      setUploadExecCol(headers.length > 1 ? 1 : 0);
-      setUploadUseSingleExec(headers.length <= 1);
+    try {
+      const { headers, rows, sheetName } = await parseSpreadsheetFile(file);
+      setBulkFileName(sheetName ? `${file.name} (${sheetName})` : file.name);
+      setUploadHeaders(headers);
+      setUploadRows(rows);
+      const aidIdx = headers.findIndex((h) => /agreement/i.test(h));
+      const exIdx = headers.findIndex((h) => /exec|owner|user|employee/i.test(h));
+      setUploadAidCol(aidIdx >= 0 ? aidIdx : 0);
+      if (exIdx >= 0) {
+        setUploadExecCol(exIdx);
+        setUploadUseSingleExec(false);
+      } else {
+        setUploadExecCol(headers.length > 1 ? 1 : 0);
+        setUploadUseSingleExec(headers.length <= 1);
+      }
+      pushToast({ kind: 'info', title: `Parsed ${rows.length} rows from ${file.name}` });
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Could not read spreadsheet',
+        message: err instanceof Error ? err.message : 'Unsupported or corrupt file.',
+      });
     }
-    pushToast({ kind: 'info', title: `Parsed ${rows.length} rows from ${file.name}` });
   };
 
   const runBulkPreview = async (
@@ -1099,7 +1107,7 @@ export function AllocationPage() {
             }`}
           >
             <History className="w-3.5 h-3.5" aria-hidden="true" />
-            Allocation History
+            Batch &amp; Shuffle History
           </button>
         </div>
       </div>
@@ -2201,14 +2209,14 @@ export function AllocationPage() {
                     <div className="text-[13px] font-medium">
                       {bulkFileName
                         ? `${bulkFileName} (${uploadRows.length} rows parsed)`
-                        : 'Click to choose a CSV or TSV file'}
+                        : 'Click to choose an Excel (.xlsx / .xls) or CSV / TSV file'}
                     </div>
                     <div className="text-[11px] text-[var(--text-muted)] mt-1">
-                      Supports comma, semicolon, or tab-separated files
+                      Supports Excel workbooks (.xlsx, .xls) and comma, semicolon, or tab-separated files
                     </div>
                     <input
                       type="file"
-                      accept=".csv,.tsv,.txt"
+                      accept=".xlsx,.xls,.csv,.tsv,.txt"
                       onChange={handleBulkFileChange}
                       className="sr-only"
                     />

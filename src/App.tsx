@@ -63,6 +63,23 @@ const TransfersPage = lazy(() =>
   import('./pages/TransfersPage').then((m) => ({ default: m.TransfersPage }))
 );
 
+function RequireRole({
+  allowed,
+  currentRole,
+  fallback,
+  children,
+}: {
+  allowed: Array<'MANAGEMENT' | 'EMPLOYEE'>;
+  currentRole: 'MANAGEMENT' | 'EMPLOYEE';
+  fallback: string;
+  children: React.ReactElement;
+}) {
+  if (!allowed.includes(currentRole)) {
+    return <Navigate to={fallback} replace />;
+  }
+  return children;
+}
+
 function AppRoutes() {
   const { loading, user } = useAuth();
 
@@ -100,40 +117,104 @@ function AppRoutes() {
   }
 
   const isManagement = user.role === 'MANAGEMENT';
+  const homePath = isManagement ? '/' : '/employee';
 
   return (
     <AppShell>
       <Suspense fallback={<LoadingState variant="page" label="Loading screen" />}>
         <Routes>
-          <Route path="/login" element={<Navigate to={isManagement ? '/' : '/employee'} replace />} />
+          <Route path="/login" element={<Navigate to={homePath} replace />} />
           <Route
             path="/"
-            element={isManagement ? <ManagementOverviewPage /> : <Navigate to="/employee" replace />}
+            element={
+              <RequireRole allowed={['MANAGEMENT']} currentRole={user.role} fallback="/employee">
+                <ManagementOverviewPage />
+              </RequireRole>
+            }
           />
           <Route path="/employee" element={<EmployeeHomePage />} />
           <Route path="/my-cases" element={<MyCasesPage />} />
           <Route path="/profile" element={<EmployeeProfilePage />} />
-          <Route path="/cases" element={<CasesPage />} />
+          <Route
+            path="/cases"
+            element={
+              <RequireRole allowed={['MANAGEMENT']} currentRole={user.role} fallback="/my-cases">
+                <CasesPage />
+              </RequireRole>
+            }
+          />
           <Route path="/telecalling" element={<TelecallingPage />} />
           <Route
             path="/ownership-ledger"
-            element={isManagement ? <OwnershipLedgerPage /> : <Navigate to="/employee" replace />}
+            element={
+              <RequireRole allowed={['MANAGEMENT']} currentRole={user.role} fallback="/employee">
+                <OwnershipLedgerPage />
+              </RequireRole>
+            }
           />
-          <Route path="/allocation" element={<AllocationPage />} />
+          <Route
+            path="/allocation"
+            element={
+              <RequireRole allowed={['MANAGEMENT']} currentRole={user.role} fallback="/employee">
+                <AllocationPage />
+              </RequireRole>
+            }
+          />
           <Route path="/releases" element={<ReleasesPage />} />
           <Route path="/transfers" element={<TransfersPage />} />
           <Route path="/payments" element={<PaymentsPage />} />
-          <Route path="/reports" element={<ReportsPage />} />
+          <Route
+            path="/reports"
+            element={
+              <RequireRole allowed={['MANAGEMENT']} currentRole={user.role} fallback="/employee">
+                <ReportsPage />
+              </RequireRole>
+            }
+          />
           <Route
             path="/reassign-paid-cases"
-            element={isManagement ? <ReassignPaidCasesPage /> : <Navigate to="/employee" replace />}
+            element={
+              <RequireRole allowed={['MANAGEMENT']} currentRole={user.role} fallback="/employee">
+                <ReassignPaidCasesPage />
+              </RequireRole>
+            }
           />
-          <Route path="/imports" element={<ImportsPage />} />
+          <Route
+            path="/imports"
+            element={
+              <RequireRole allowed={['MANAGEMENT']} currentRole={user.role} fallback="/employee">
+                <ImportsPage />
+              </RequireRole>
+            }
+          />
           <Route path="/clients" element={<ClientsPage />} />
-          <Route path="/employees" element={<EmployeesPage />} />
-          <Route path="/audit" element={<AuditLogPage />} />
-          <Route path="/design-system" element={<DesignSystemPage />} />
-          <Route path="*" element={<Navigate to={isManagement ? '/' : '/employee'} replace />} />
+          <Route
+            path="/employees"
+            element={
+              <RequireRole allowed={['MANAGEMENT']} currentRole={user.role} fallback="/employee">
+                <EmployeesPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="/audit"
+            element={
+              <RequireRole allowed={['MANAGEMENT']} currentRole={user.role} fallback="/employee">
+                <AuditLogPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="/design-system"
+            element={
+              import.meta.env.DEV && isManagement ? (
+                <DesignSystemPage />
+              ) : (
+                <Navigate to={homePath} replace />
+              )
+            }
+          />
+          <Route path="*" element={<Navigate to={homePath} replace />} />
         </Routes>
       </Suspense>
     </AppShell>

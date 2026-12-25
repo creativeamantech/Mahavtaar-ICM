@@ -36,6 +36,7 @@ use Mahavtaar\Controllers\TargetsController;
 use Mahavtaar\Controllers\TelecallingController;
 use Mahavtaar\Controllers\TransfersController;
 use Mahavtaar\Controllers\UsersController;
+use Mahavtaar\Controllers\WorkActivityController;
 use Mahavtaar\Support\Http;
 
 Http::initRequestId();
@@ -104,6 +105,8 @@ try {
     // Phase 2: Imports
     if ($method === 'GET' && $route === '/imports') ImportsController::index($pdo);
     if ($method === 'GET' && $route === '/imports/template') ImportsController::template();
+    if ($method === 'GET' && preg_match('#^/imports/client-schema/(\d+)$#', $route, $m) === 1) ImportsController::clientSchema($pdo, (int)$m[1]);
+    if ($method === 'POST' && $route === '/imports/vlookup-enrich') ImportsController::vlookupEnrich($pdo);
     if ($method === 'POST' && $route === '/imports/master/upload') ImportsController::uploadMaster($pdo);
     if ($method === 'GET' && preg_match('#^/imports/(\d+)$#', $route, $m) === 1) ImportsController::show($pdo, (int)$m[1]);
     if ($method === 'POST' && preg_match('#^/imports/(\d+)/validate$#', $route, $m) === 1) ImportsController::validateAndPreview($pdo, (int)$m[1]);
@@ -203,6 +206,13 @@ try {
     if ($method === 'GET' && $route === '/notifications') DashboardController::notifications($pdo);
     if ($method === 'POST' && $route === '/notifications/read-all') DashboardController::markAllNotificationsRead($pdo);
     if ($method === 'POST' && preg_match('#^/notifications/(\d+)/read$#', $route, $m) === 1) DashboardController::markNotificationRead($pdo, (int)$m[1]);
+
+    // Reveal-to-Dial, Working/Break/Idle Mode, Master Pivot Matrix
+    if ($method === 'POST' && preg_match('#^/cases/(\d+)/reveal-phone$#', $route, $m) === 1) WorkActivityController::revealPhone($pdo, (int)$m[1]);
+    if ($method === 'GET' && $route === '/work-mode') WorkActivityController::getWorkMode($pdo);
+    if ($method === 'POST' && $route === '/work-mode') WorkActivityController::setWorkMode($pdo);
+    if ($method === 'GET' && $route === '/work-mode/monitor') WorkActivityController::monitor($pdo);
+    if ($method === 'GET' && $route === '/dashboard/master-pivot') WorkActivityController::masterPivot($pdo);
 
     Http::error(404, 'ROUTE_NOT_FOUND', "Endpoint {$method} /api/v1{$route} was not found.");
 } catch (\Throwable $e) {

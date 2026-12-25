@@ -91,6 +91,23 @@ final class TelecallingController
             $row['is_locked'] = (bool)$row['is_locked'];
             $row['feedback_attempts_count'] = (int)($row['feedback_attempts_count'] ?? 0);
             $row['owner_count'] = (int)($row['owner_count'] ?? 0);
+            if ($ctx['role_code'] !== 'MANAGEMENT') {
+                $maskFn = static function (?string $p): ?string {
+                    if ($p === null || $p === '') return $p;
+                    $d = preg_replace('/\D+/', '', $p) ?? '';
+                    if (strlen($d) <= 4) return 'XXXX';
+                    return str_repeat('X', strlen($d) - 4) . substr($d, -4);
+                };
+                $row['mobile_number'] = $maskFn($row['mobile_number'] ?? null);
+                $row['ref1_mobile'] = $maskFn($row['ref1_mobile'] ?? null);
+                $row['ref2_mobile'] = $maskFn($row['ref2_mobile'] ?? null);
+                if (isset($row['alternate_mobile'])) $row['alternate_mobile'] = $maskFn($row['alternate_mobile']);
+                if (isset($row['co_borrower_mobile'])) $row['co_borrower_mobile'] = $maskFn($row['co_borrower_mobile']);
+                if (isset($row['guarantor_mobile'])) $row['guarantor_mobile'] = $maskFn($row['guarantor_mobile']);
+                $row['is_phone_masked'] = true;
+            } else {
+                $row['is_phone_masked'] = false;
+            }
             $combo = EmiAnalyticsService::classifyCaseReachability($row);
             $row['reachability_combo'] = $combo;
 

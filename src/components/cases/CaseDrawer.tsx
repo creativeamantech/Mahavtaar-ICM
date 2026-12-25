@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  AlertTriangle,
   ArrowRightLeft,
+  Car,
   CheckCircle2,
+  Clock,
   Copy,
+  Eye,
   FileClock,
   History,
   IndianRupee,
@@ -12,8 +16,10 @@ import {
   Phone,
   Send,
   ShieldCheck,
+  Sparkles,
   Unlock,
   UploadCloud,
+  User,
   UserCheck,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -54,6 +60,21 @@ function formatIntervalDuration(startIso: string, endIso: string | null): string
   return `${days}d`;
 }
 
+function formatDurationSeconds(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '—';
+  const s = Math.max(0, Math.round(seconds));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m ${rem}s`;
+  if (mins > 0) return `${mins}m ${String(rem).padStart(2, '0')}s`;
+  return `${rem}s`;
+}
+
+function isMaskedDisplay(val: string | null | undefined): boolean {
+  return Boolean(val && (val.includes('X') || val.includes('*')));
+}
+
 function notifyQueuesUpdated() {
   window.dispatchEvent(new CustomEvent('mahavtaar:queues-updated'));
 }
@@ -80,6 +101,13 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState('overview');
+
+  // Reveal-to-Dial phone & active call timer state
+  const [revealedPhones, setRevealedPhones] = useState<Record<string, string>>({});
+  const [revealingSlot, setRevealingSlot] = useState<string | null>(null);
+  const [activeCallStartedAt, setActiveCallStartedAt] = useState<string | null>(null);
+  const [callElapsedSec, setCallElapsedSec] = useState(0);
+  const [journeyFilter, setJourneyFilter] = useState<string>('ALL');
 
   // Notes form
   const [noteText, setNoteText] = useState('');
@@ -127,6 +155,8 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
     try {
       const res = await apiRequest<CaseDetailResponse>(`/cases/${caseId}`);
       setDetail(res.data);
+      const openSession = (res.data.call_sessions ?? []).find((s) => s.status === 'OPEN');
+      setActiveCallStartedAt(openSession ? openSession.started_at : null);
       if (res.data.case.last_feedback_text && !relLastFeedback) {
         setRelLastFeedback(res.data.case.last_feedback_text);
       }
@@ -140,6 +170,10 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
   useEffect(() => {
     if (caseId) {
       setActiveTab('overview');
+      setRevealedPhones({});
+      setActiveCallStartedAt(null);
+      setCallElapsedSec(0);
+      setJourneyFilter('ALL');
       setRelReasonId('');
       setRelRemarks('');
       setRelLastFeedback('');
@@ -153,6 +187,53 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
       setDetail(null);
     }
   }, [caseId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!activeCallStartedAt) {
+      setCallElapsedSec(0);
+      return;
+    }
+    const updateTick = () => {
+      const diff = Math.max(0, Math.floor((Date.now() - Date.parse(activeCallStartedAt)) / 1000));
+      setCallElapsedSec(diff);
+    };
+    updateTick();
+    const t = setInterval(updateTick, 1000);
+    return () => clearInterval(t);
+  }, [activeCallStartedAt]);
+
+  const handleRevealPhone = async (slot: 'MAIN' | 'REF1' | 'REF2' | 'ALT') => {
+    if (!detail) return;
+    setRevealingSlot(slot);
+    try {
+      const res = await apiRequest<{
+        session_id: number;
+        case_id: number;
+        slot: string;
+        phone_number: string;
+        started_at: string;
+      }>(`/cases/${detail.case.id}/reveal-phone`, {
+        method: 'POST',
+        body: { slot },
+      });
+      setRevealedPhones((prev) => ({ ...prev, [slot]: res.data.phone_number }));
+      setActiveCallStartedAt(res.data.started_at);
+      window.dispatchEvent(new CustomEvent('mahavtaar:work-mode-refresh'));
+      pushToast({
+        kind: 'info',
+        title: `Number revealed (${slot}) · Call timer started`,
+        message: 'Dial now. Submitting feedback automatically logs your exact call duration.',
+      });
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Could not reveal number',
+        message: err instanceof Error ? err.message : 'Unable to unmask phone number.',
+      });
+    } finally {
+      setRevealingSlot(null);
+    }
+  };
 
   useEffect(() => {
     if (!caseId || activeTab !== 'workflows') return;
@@ -444,49 +525,162 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
     return recipients.filter((r) => r.authorized_client_ids.includes(c.client_id));
   }, [recipients, c]);
 
-  const recentTimeline = useMemo(() => {
+  const unifiedJourney = useMemo(() => {
     if (!detail || !c) return [];
-    const items: Array<{ id: string; title: string; subtitle: string; ts: number }> = [];
+    const entries: Array<{
+      id: string;
+      category: 'CALLS' | 'OWNERSHIP' | 'RELEASES' | 'PAYMENTS' | 'DATA';
+      badge: string;
+      title: string;
+      subtitle: string;
+      meta?: string;
+      ts: number;
+      iso: string;
+    }> = [];
 
-    if (detail.feedback[0]) {
-      const f = detail.feedback[0];
-      items.push({
+    for (const cs of detail.call_sessions ?? []) {
+      entries.push({
+        id: `call-${cs.id}`,
+        category: 'CALLS',
+        badge: 'Call Reveal',
+        title: `${cs.phone_slot} number revealed for dial (${cs.status})`,
+        subtitle: `By ${cs.user_name ?? 'Executive'} · Started ${formatISTDateTime(cs.started_at)}`,
+        meta: cs.duration_seconds !== null && cs.duration_seconds !== undefined
+          ? `Call Duration: ${formatDurationSeconds(cs.duration_seconds)}`
+          : 'Call in progress',
+        ts: new Date(cs.started_at).getTime(),
+        iso: cs.started_at,
+      });
+    }
+
+    for (const f of detail.feedback) {
+      entries.push({
         id: `fb-${f.id}`,
-        title: `Feedback logged · ${f.standard_feedback ?? f.contact_status}`,
-        subtitle: `${f.user_name} (${f.employee_code}) · ${formatISTDateTime(f.created_at)}`,
+        category: 'CALLS',
+        badge: 'Feedback',
+        title: `${f.standard_feedback ?? f.contact_status}${f.feedback_type ? ` · ${f.feedback_type}` : ''}`,
+        subtitle: `${f.user_name} (${f.employee_code}) · ${f.detailed_feedback ?? f.remarks}`,
+        meta: [
+          f.call_duration_seconds ? `Call: ${formatDurationSeconds(f.call_duration_seconds)}` : null,
+          f.feedback_gap_seconds ? `Work Gap: ${formatDurationSeconds(f.feedback_gap_seconds)}` : null,
+          formatISTDateTime(f.created_at),
+        ]
+          .filter(Boolean)
+          .join(' · '),
         ts: new Date(f.created_at).getTime(),
+        iso: f.created_at,
       });
     }
-    if (casePayments[0]) {
-      const p = casePayments[0];
-      items.push({
-        id: `pay-${p.id}`,
-        title: `Payment ${p.payment_type} · ${formatINR(p.amount)} (${p.decision_status})`,
-        subtitle: `${p.attributed_owner_name ?? 'Pending attribution'} · ${formatISTDateTime(p.payment_ts ?? p.created_at)}`,
-        ts: new Date(p.payment_ts ?? p.created_at).getTime(),
-      });
-    }
-    if (detail.ownership_history[0]) {
-      const oh = detail.ownership_history[0];
-      items.push({
-        id: `oh-${oh.id}`,
-        title: oh.released_at ? 'Ownership released' : 'Ownership assigned',
-        subtitle: `${oh.owner_name} (${oh.owner_code}) · ${formatISTDateTime(oh.assigned_at)}`,
+
+    for (const oh of detail.ownership_history) {
+      entries.push({
+        id: `oh-a-${oh.id}`,
+        category: 'OWNERSHIP',
+        badge: 'Assigned',
+        title: `Assigned to ${oh.owner_name} (${oh.owner_code})`,
+        subtitle: `By ${oh.assigned_by_name} (${oh.assignment_type})`,
+        meta: formatISTDateTime(oh.assigned_at),
         ts: new Date(oh.assigned_at).getTime(),
+        iso: oh.assigned_at,
+      });
+      if (oh.released_at) {
+        entries.push({
+          id: `oh-r-${oh.id}`,
+          category: 'OWNERSHIP',
+          badge: 'Released',
+          title: `Ownership ended (${oh.release_reference ? `Release #${oh.release_reference}` : oh.transfer_reference ? `Transfer #${oh.transfer_reference}` : 'Released'})`,
+          subtitle: `From ${oh.owner_name} (${oh.owner_code})`,
+          meta: formatISTDateTime(oh.released_at),
+          ts: new Date(oh.released_at).getTime(),
+          iso: oh.released_at,
+        });
+      }
+    }
+
+    for (const sh of detail.case_status_history ?? []) {
+      entries.push({
+        id: `st-${sh.id}`,
+        category: 'RELEASES',
+        badge: 'Status Change',
+        title: `${sh.from_status ?? 'NEW'} → ${sh.to_status}`,
+        subtitle: sh.remarks ?? sh.source_event ?? 'Workflow state transition',
+        meta: formatISTDateTime(sh.created_at),
+        ts: new Date(sh.created_at).getTime(),
+        iso: sh.created_at,
       });
     }
-    items.push({
+
+    for (const rr of detail.release_requests ?? []) {
+      entries.push({
+        id: `rr-${rr.id}`,
+        category: 'RELEASES',
+        badge: 'Release Req',
+        title: `Release #${rr.id} (${rr.status}) · ${rr.reason_text}`,
+        subtitle: `Requested by ${rr.requested_by_name} — ${rr.remarks}`,
+        meta: formatISTDateTime(rr.submitted_at),
+        ts: new Date(rr.submitted_at).getTime(),
+        iso: rr.submitted_at,
+      });
+    }
+
+    for (const tr of detail.transfer_requests ?? []) {
+      entries.push({
+        id: `tr-${tr.id}`,
+        category: 'OWNERSHIP',
+        badge: tr.request_kind === 'MANAGEMENT_DIRECT_REASSIGN' ? 'Mgmt Transfer' : 'Peer Transfer',
+        title: `Transfer #${tr.id} (${tr.status}): ${tr.requesting_user_name} → ${tr.receiving_user_name}`,
+        subtitle: `Reason: ${tr.reason}`,
+        meta: formatISTDateTime(tr.created_at),
+        ts: new Date(tr.created_at).getTime(),
+        iso: tr.created_at,
+      });
+    }
+
+    for (const p of casePayments) {
+      entries.push({
+        id: `pay-${p.id}`,
+        category: 'PAYMENTS',
+        badge: p.payment_type,
+        title: `Payment ${formatINR(p.amount)} · ${p.decision_status} (${p.attribution_status})`,
+        subtitle: `Ref: ${p.source_reference}${p.attributed_owner_name ? ` · Owner: ${p.attributed_owner_name}` : ''}`,
+        meta: formatISTDateTime(p.payment_ts ?? p.created_at),
+        ts: new Date(p.payment_ts ?? p.created_at).getTime(),
+        iso: p.payment_ts ?? p.created_at,
+      });
+    }
+
+    for (const ah of detail.attribute_history) {
+      entries.push({
+        id: `attr-${ah.id}`,
+        category: 'DATA',
+        badge: 'Data Update',
+        title: `${ah.field_name}: ${ah.old_value ?? '—'} → ${ah.new_value ?? '—'}`,
+        subtitle: ah.import_batch_id ? `Master Batch #${ah.import_batch_id}` : 'VLOOKUP / Profile Update',
+        meta: formatISTDateTime(ah.effective_from),
+        ts: new Date(ah.effective_from).getTime(),
+        iso: ah.effective_from,
+      });
+    }
+
+    entries.push({
       id: `created-${c.id}`,
-      title: 'Master record registered',
-      subtitle: `${c.client_name} · ${formatISTDateTime(c.created_at)}`,
+      category: 'DATA',
+      badge: 'Master Import',
+      title: 'Loan Account Registered in CRM',
+      subtitle: `${c.client_name} · Initial POS ${formatINR(c.principal_outstanding)}`,
+      meta: formatISTDateTime(c.created_at),
       ts: new Date(c.created_at).getTime(),
+      iso: c.created_at,
     });
 
-    return items.sort((a, b) => b.ts - a.ts).slice(0, 5);
+    return entries.sort((a, b) => b.ts - a.ts);
   }, [detail, c, casePayments]);
 
+  const recentTimeline = useMemo(() => unifiedJourney.slice(0, 5), [unifiedJourney]);
+
   const tabs = [
-    { key: 'overview', label: 'Overview' },
+    { key: 'overview', label: 'Customer 360°' },
+    { key: 'journey', label: `360° Journey (${unifiedJourney.length})` },
     { key: 'payments', label: `Payments (${casePayments.length})` },
     { key: 'ownership', label: `Ownership (${detail?.ownership_history.length ?? 0})` },
     { key: 'feedback', label: `Feedback & Notes (${(detail?.feedback.length ?? 0) + (detail?.notes.length ?? 0)})` },
@@ -516,7 +710,13 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
       onTabChange={setActiveTab}
       headerActions={
         c ? (
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {activeCallStartedAt && (
+              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-[6px] bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)] text-[11.5px] font-mono font-semibold">
+                <Clock className="w-3 h-3 animate-pulse" />
+                Live Call {formatDurationSeconds(callElapsedSec)}
+              </span>
+            )}
             <Button variant="secondary" size="sm" onClick={handleCopyAgreement} iconLeft={<Copy className="w-3.5 h-3.5" />}>
               Copy ID
             </Button>
@@ -662,88 +862,157 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
             </div>
           )}
 
+          {c.missing_columns_json && c.missing_columns_json.length > 0 && (
+            <div className="p-3 rounded-[8px] bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)] text-[12px] flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div>
+                <strong>Missing information in latest uploaded file:</strong>{' '}
+                <span className="font-mono">{c.missing_columns_json.join(', ')}</span>.
+                Values shown below reflect earlier master/enrichment records where available.
+              </div>
+            </div>
+          )}
+
           {/* Contact & Quick Actions */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="p-3.5 rounded-[8px] border border-[var(--border-default)] flex flex-col gap-2">
-              <div>
-                <div className="text-[12px] text-[var(--text-muted)]">Customer &amp; 3-Contact Directory</div>
-                <div className="text-[15px] font-semibold text-[var(--text-primary)] mt-0.5">
-                  {c.customer_name}
-                </div>
-                <div className="text-[13px] font-mono text-[var(--text-secondary)] mt-0.5">
-                  Main: +91 {c.mobile_number}
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {buildTelHref(c.mobile_number) && (
-                  <a
-                    href={buildTelHref(c.mobile_number)!}
-                    className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
-                  >
-                    <Phone className="w-3.5 h-3.5" aria-hidden="true" /> Call
-                  </a>
-                )}
-                {buildWhatsAppHref(c) ? (
-                  <a
-                    href={buildWhatsAppHref(c)!}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    title="Open pre-filled WhatsApp payment reminder"
-                    className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
-                  >
-                    <Send className="w-3.5 h-3.5" aria-hidden="true" /> WhatsApp Reminder
-                  </a>
-                ) : (
-                  <span
-                    title={canSendWhatsAppReminder(c).reason ?? 'WhatsApp unavailable'}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-subtle)] text-[12px] text-[var(--text-muted)] opacity-60 cursor-not-allowed"
-                  >
-                    <Send className="w-3.5 h-3.5" aria-hidden="true" /> WA Disabled
-                  </span>
-                )}
-              </div>
-              <div className="pt-2 border-t border-[var(--border-default)] text-[12px] text-[var(--text-secondary)] flex flex-col gap-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span>
-                    <span className="text-[var(--text-muted)]">REF 1:</span>{' '}
-                    {c.ref1_name || c.ref1_mobile ? (
-                      <span className="font-mono">
-                        {c.ref1_name ?? 'Unnamed'} · {c.ref1_mobile ? `+91 ${c.ref1_mobile}` : 'No mobile'}
-                      </span>
-                    ) : (
-                      <span className="text-[var(--text-muted)]">Not added</span>
-                    )}
-                  </span>
-                  {buildTelHref(c.ref1_mobile) && (
-                    <a
-                      href={buildTelHref(c.ref1_mobile)!}
-                      className="focus-ring inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--border-default)] text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
-                    >
-                      <Phone className="w-3 h-3" aria-hidden="true" /> Call
-                    </a>
-                  )}
-                </div>
-                <div className="flex items-center justify-between gap-2">
-                  <span>
-                    <span className="text-[var(--text-muted)]">REF 2:</span>{' '}
-                    {c.ref2_name || c.ref2_mobile ? (
-                      <span className="font-mono">
-                        {c.ref2_name ?? 'Unnamed'} · {c.ref2_mobile ? `+91 ${c.ref2_mobile}` : 'No mobile'}
-                      </span>
-                    ) : (
-                      <span className="text-[var(--text-muted)]">Not added</span>
-                    )}
-                  </span>
-                  {buildTelHref(c.ref2_mobile) && (
-                    <a
-                      href={buildTelHref(c.ref2_mobile)!}
-                      className="focus-ring inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--border-default)] text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
-                    >
-                      <Phone className="w-3 h-3" aria-hidden="true" /> Call
-                    </a>
-                  )}
-                </div>
-              </div>
+              {(() => {
+                const mainNum = revealedPhones.MAIN ?? c.mobile_number;
+                const ref1Num = revealedPhones.REF1 ?? c.ref1_mobile;
+                const ref2Num = revealedPhones.REF2 ?? c.ref2_mobile;
+                const mainMasked = isMaskedDisplay(mainNum);
+                const ref1Masked = isMaskedDisplay(ref1Num);
+                const ref2Masked = isMaskedDisplay(ref2Num);
+                const waCase = { ...c, mobile_number: mainNum };
+                return (
+                  <>
+                    <div>
+                      <div className="text-[12px] text-[var(--text-muted)] flex items-center justify-between gap-2">
+                        <span>Customer &amp; 3-Contact Directory</span>
+                        {c.is_small_case && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-[var(--brand-tint)] text-[var(--brand-primary)]">
+                            Small Case Rule
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[15px] font-semibold text-[var(--text-primary)] mt-0.5">
+                        {c.customer_name}
+                      </div>
+                      <div className="text-[13px] font-mono text-[var(--text-secondary)] mt-0.5 flex flex-wrap items-center gap-2">
+                        <span>Main: +91 {mainNum}</span>
+                        {mainMasked && (
+                          <button
+                            type="button"
+                            disabled={revealingSlot === 'MAIN'}
+                            onClick={() => handleRevealPhone('MAIN')}
+                            className="focus-ring inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] bg-[var(--brand-primary)] text-[var(--brand-on-primary)] text-[11px] font-sans font-medium cursor-pointer"
+                          >
+                            <Eye className="w-3 h-3" />
+                            {revealingSlot === 'MAIN' ? 'Revealing…' : 'Reveal & Dial'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!mainMasked && buildTelHref(mainNum) && (
+                        <a
+                          href={buildTelHref(mainNum)!}
+                          onClick={() => {
+                            if (!activeCallStartedAt && !isManagement) {
+                              void handleRevealPhone('MAIN');
+                            }
+                          }}
+                          className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                        >
+                          <Phone className="w-3.5 h-3.5" aria-hidden="true" /> Call
+                        </a>
+                      )}
+                      {!mainMasked && buildWhatsAppHref(waCase) ? (
+                        <a
+                          href={buildWhatsAppHref(waCase)!}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Open pre-filled WhatsApp payment reminder"
+                          className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-strong)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                        >
+                          <Send className="w-3.5 h-3.5" aria-hidden="true" /> WhatsApp Reminder
+                        </a>
+                      ) : (
+                        <span
+                          title={mainMasked ? 'Click Reveal & Dial first to unlock WhatsApp' : (canSendWhatsAppReminder(c).reason ?? 'WhatsApp unavailable')}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-subtle)] text-[12px] text-[var(--text-muted)] opacity-60 cursor-not-allowed"
+                        >
+                          <Send className="w-3.5 h-3.5" aria-hidden="true" /> WA Disabled
+                        </span>
+                      )}
+                    </div>
+                    <div className="pt-2 border-t border-[var(--border-default)] text-[12px] text-[var(--text-secondary)] flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span>
+                          <span className="text-[var(--text-muted)]">REF 1:</span>{' '}
+                          {c.ref1_name || ref1Num ? (
+                            <span className="font-mono">
+                              {c.ref1_name ?? 'Unnamed'} · {ref1Num ? `+91 ${ref1Num}` : 'No mobile'}
+                            </span>
+                          ) : (
+                            <span className="text-[var(--text-muted)]">Not added</span>
+                          )}
+                        </span>
+                        {ref1Num && (
+                          ref1Masked ? (
+                            <button
+                              type="button"
+                              disabled={revealingSlot === 'REF1'}
+                              onClick={() => handleRevealPhone('REF1')}
+                              className="focus-ring inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--brand-primary)] text-[11px] text-[var(--brand-primary)] hover:bg-[var(--brand-tint)] cursor-pointer"
+                            >
+                              <Eye className="w-3 h-3" /> {revealingSlot === 'REF1' ? '…' : 'Reveal'}
+                            </button>
+                          ) : buildTelHref(ref1Num) ? (
+                            <a
+                              href={buildTelHref(ref1Num)!}
+                              className="focus-ring inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--border-default)] text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                            >
+                              <Phone className="w-3 h-3" aria-hidden="true" /> Call
+                            </a>
+                          ) : null
+                        )}
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span>
+                          <span className="text-[var(--text-muted)]">REF 2:</span>{' '}
+                          {c.ref2_name || ref2Num ? (
+                            <span className="font-mono">
+                              {c.ref2_name ?? 'Unnamed'} · {ref2Num ? `+91 ${ref2Num}` : 'No mobile'}
+                            </span>
+                          ) : (
+                            <span className="text-[var(--text-muted)]">Not added</span>
+                          )}
+                        </span>
+                        {ref2Num && (
+                          ref2Masked ? (
+                            <button
+                              type="button"
+                              disabled={revealingSlot === 'REF2'}
+                              onClick={() => handleRevealPhone('REF2')}
+                              className="focus-ring inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--brand-primary)] text-[11px] text-[var(--brand-primary)] hover:bg-[var(--brand-tint)] cursor-pointer"
+                            >
+                              <Eye className="w-3 h-3" /> {revealingSlot === 'REF2' ? '…' : 'Reveal'}
+                            </button>
+                          ) : buildTelHref(ref2Num) ? (
+                            <a
+                              href={buildTelHref(ref2Num)!}
+                              className="focus-ring inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--border-default)] text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                            >
+                              <Phone className="w-3 h-3" aria-hidden="true" /> Call
+                            </a>
+                          ) : null
+                        )}
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
             </div>
 
             <div className="p-3.5 rounded-[8px] border border-[var(--border-default)] flex flex-col justify-between">
@@ -913,6 +1182,211 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
             </div>
           )}
 
+          {/* Customer 360° Master Profile Cards (Borrower, Contacts, Asset/Vehicle & Extra VLOOKUP Fields) */}
+          {(() => {
+            const missingSet = new Set((c.missing_columns_json ?? []).map((s) => s.toLowerCase()));
+            const renderVal = (val: string | number | null | undefined, colKey?: string, isMoney = false) => {
+              if (val !== null && val !== undefined && String(val).trim() !== '') {
+                return <span className="font-medium text-[var(--text-primary)]">{isMoney ? formatINR(String(val)) : String(val)}</span>;
+              }
+              if (colKey && missingSet.has(colKey.toLowerCase())) {
+                return (
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)] text-[10.5px] font-medium">
+                    Missing information in file
+                  </span>
+                );
+              }
+              return <span className="text-[var(--text-muted)]">—</span>;
+            };
+            const altNum = revealedPhones.ALT ?? c.alternate_mobile;
+            const altMasked = isMaskedDisplay(altNum);
+            const extraEntries = Object.entries(c.extra_attributes_json ?? {});
+
+            return (
+              <div className="flex flex-col gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  {/* Borrower, Relations & Address */}
+                  <div className="border border-[var(--border-default)] rounded-[8px] overflow-hidden">
+                    <div className="px-3.5 py-2 bg-[var(--bg-subtle)] border-b border-[var(--border-default)] text-[12px] font-semibold text-[var(--text-muted)] flex items-center gap-1.5">
+                      <User className="w-3.5 h-3.5 text-[var(--brand-primary)]" />
+                      Borrower, Relations &amp; Addresses
+                    </div>
+                    <div className="p-3.5 grid grid-cols-2 gap-2.5 text-[12px]">
+                      <div>
+                        <span className="text-[var(--text-muted)] block">Father / Spouse</span>
+                        {renderVal(c.father_or_spouse_name, 'father_or_spouse_name')}
+                      </div>
+                      <div>
+                        <span className="text-[var(--text-muted)] block">Alternate Mobile</span>
+                        {altNum ? (
+                          <div className="flex items-center gap-1.5 font-mono">
+                            <span className="font-medium text-[var(--text-primary)]">+91 {altNum}</span>
+                            {altMasked && (
+                              <button
+                                type="button"
+                                disabled={revealingSlot === 'ALT'}
+                                onClick={() => handleRevealPhone('ALT')}
+                                className="px-1.5 py-0.5 rounded border border-[var(--brand-primary)] text-[var(--brand-primary)] text-[10.5px] font-sans cursor-pointer"
+                              >
+                                {revealingSlot === 'ALT' ? '…' : 'Reveal'}
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          renderVal(null, 'alternate_mobile')
+                        )}
+                      </div>
+                      <div>
+                        <span className="text-[var(--text-muted)] block">Email</span>
+                        {renderVal(c.email, 'email')}
+                      </div>
+                      <div>
+                        <span className="text-[var(--text-muted)] block">Employer / Business</span>
+                        {renderVal(c.employer_name, 'employer_name')}
+                      </div>
+                      <div>
+                        <span className="text-[var(--text-muted)] block">Co-Borrower</span>
+                        {c.co_borrower_name || c.co_borrower_mobile ? (
+                          <span className="font-medium text-[var(--text-primary)]">
+                            {c.co_borrower_name ?? '—'}{c.co_borrower_mobile ? ` (${c.co_borrower_mobile})` : ''}
+                          </span>
+                        ) : (
+                          renderVal(null, 'co_borrower_name')
+                        )}
+                      </div>
+                      <div>
+                        <span className="text-[var(--text-muted)] block">Guarantor</span>
+                        {c.guarantor_name || c.guarantor_mobile ? (
+                          <span className="font-medium text-[var(--text-primary)]">
+                            {c.guarantor_name ?? '—'}{c.guarantor_mobile ? ` (${c.guarantor_mobile})` : ''}
+                          </span>
+                        ) : (
+                          renderVal(null, 'guarantor_name')
+                        )}
+                      </div>
+                      <div className="col-span-2">
+                        <span className="text-[var(--text-muted)] block">Current Address / Landmark / PIN</span>
+                        {renderVal(
+                          [c.current_address, c.landmark, c.pincode].filter(Boolean).join(', '),
+                          'current_address'
+                        )}
+                      </div>
+                      {(c.permanent_address || c.office_address) && (
+                        <div className="col-span-2">
+                          <span className="text-[var(--text-muted)] block">Permanent / Office Address</span>
+                          <span className="text-[var(--text-secondary)]">
+                            {[c.permanent_address, c.office_address].filter(Boolean).join(' · ')}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Loan Terms, Mandate & Vehicle / Asset */}
+                  <div className="border border-[var(--border-default)] rounded-[8px] overflow-hidden">
+                    <div className="px-3.5 py-2 bg-[var(--bg-subtle)] border-b border-[var(--border-default)] text-[12px] font-semibold text-[var(--text-muted)] flex items-center gap-1.5">
+                      <Car className="w-3.5 h-3.5 text-[var(--brand-primary)]" />
+                      Loan Terms, Mandate &amp; Vehicle / Asset
+                    </div>
+                    <div className="p-3.5 grid grid-cols-2 gap-2.5 text-[12px]">
+                      <div>
+                        <span className="text-[var(--text-muted)] block">Product / Scheme</span>
+                        {renderVal(c.product_type, 'product_type')}
+                      </div>
+                      <div>
+                        <span className="text-[var(--text-muted)] block">Branch / Alloc Month</span>
+                        {renderVal(
+                          [c.branch_name, c.allocation_month].filter(Boolean).join(' · '),
+                          'branch_name'
+                        )}
+                      </div>
+                      <div>
+                        <span className="text-[var(--text-muted)] block">Sanctioned Loan</span>
+                        {renderVal(c.sanctioned_loan_amount, 'sanctioned_loan_amount', true)}
+                      </div>
+                      <div>
+                        <span className="text-[var(--text-muted)] block">Overdue / DPD Days</span>
+                        <span className="font-medium text-[var(--text-primary)] tabular-nums">
+                          {c.overdue_amount ? formatINR(c.overdue_amount) : '—'}
+                          {c.dpd_days !== null && c.dpd_days !== undefined ? ` · ${c.dpd_days} DPD` : ''}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[var(--text-muted)] block">EMI Schedule (Paid/Pend)</span>
+                        <span className="font-medium text-[var(--text-primary)] tabular-nums">
+                          {c.tenure_months ? `${c.tenure_months}M` : '—'}
+                          {c.emi_paid_count !== null && c.emi_paid_count !== undefined
+                            ? ` · ${c.emi_paid_count} paid / ${c.emi_pending_count ?? '?'} pend`
+                            : ''}
+                          {c.emi_due_day ? ` · Due ${c.emi_due_day}th` : ''}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[var(--text-muted)] block">NACH / Mandate Status</span>
+                        {renderVal(c.nach_status, 'nach_status')}
+                      </div>
+                      <div>
+                        <span className="text-[var(--text-muted)] block">Disbursal / Maturity</span>
+                        <span className="text-[var(--text-primary)] tabular-nums">
+                          {c.disbursal_date ?? '—'} → {c.maturity_date ?? '—'}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[var(--text-muted)] block">Last Bank Payment</span>
+                        <span className="text-[var(--text-primary)] tabular-nums">
+                          {c.last_bank_payment_amount ? formatINR(c.last_bank_payment_amount) : '—'}
+                          {c.last_bank_payment_date ? ` (${c.last_bank_payment_date})` : ''}
+                        </span>
+                      </div>
+                      <div className="col-span-2">
+                        <span className="text-[var(--text-muted)] block">Asset / Vehicle Details</span>
+                        {c.asset_description || c.registration_number ? (
+                          <span className="font-medium text-[var(--text-primary)]">
+                            {[c.asset_description, c.registration_number].filter(Boolean).join(' · ')}
+                            {c.engine_number || c.chassis_number
+                              ? ` [Eng: ${c.engine_number ?? '—'} / Ch: ${c.chassis_number ?? '—'}]`
+                              : ''}
+                          </span>
+                        ) : (
+                          renderVal(null, 'asset_description')
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* VLOOKUP / Extra Spreadsheet Columns */}
+                {extraEntries.length > 0 && (
+                  <div className="border border-[var(--border-default)] rounded-[8px] overflow-hidden">
+                    <div className="px-3.5 py-2 bg-[var(--brand-tint)]/35 border-b border-[var(--border-default)] text-[12px] font-semibold text-[var(--brand-primary)] flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5" />
+                        Extended Spreadsheet &amp; VLOOKUP Fields ({extraEntries.length})
+                      </span>
+                      {c.last_enriched_at && (
+                        <span className="text-[11px] font-normal text-[var(--text-muted)] tabular-nums">
+                          Enriched {formatISTDateTime(c.last_enriched_at)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="p-3.5 grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-[12px] bg-[var(--bg-canvas)]">
+                      {extraEntries.map(([k, v]) => (
+                        <div key={k}>
+                          <span className="text-[var(--text-muted)] block truncate" title={k}>
+                            {k}
+                          </span>
+                          <span className="font-medium text-[var(--text-primary)] break-words">
+                            {v || 'Missing in file'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Latest Feedback & Metadata */}
           <div className="text-[13px] border border-[var(--border-default)] rounded-[8px] p-4 flex flex-col gap-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1014,6 +1488,74 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
                   View Audit Log
                 </Button>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {!loading && detail && c && activeTab === 'journey' && (
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                Complete Case 360&deg; Lifecycle Journey ({unifiedJourney.length} events)
+              </div>
+              <div className="text-[11.5px] text-[var(--text-muted)]">
+                Chronological trace of Call Reveals, Feedback, Ownership, Transfers, Releases, Payments &amp; Data Enrichments.
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {[
+                { key: 'ALL', label: 'All Events' },
+                { key: 'CALLS', label: 'Calls & Feedback' },
+                { key: 'OWNERSHIP', label: 'Ownership & Transfers' },
+                { key: 'RELEASES', label: 'Releases & Status' },
+                { key: 'PAYMENTS', label: 'Payments' },
+                { key: 'DATA', label: 'Master & VLOOKUP' },
+              ].map((flt) => (
+                <button
+                  key={flt.key}
+                  type="button"
+                  onClick={() => setJourneyFilter(flt.key)}
+                  className={`focus-ring px-2.5 py-1 rounded-[6px] text-[11.5px] font-medium cursor-pointer border ${
+                    journeyFilter === flt.key
+                      ? 'border-[var(--brand-primary)] bg-[var(--brand-tint)] text-[var(--brand-primary)] font-semibold'
+                      : 'border-[var(--border-default)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                  }`}
+                >
+                  {flt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="border border-[var(--border-default)] rounded-[8px] p-4 bg-[var(--bg-canvas)]">
+            <div className="border-l-2 border-[var(--brand-tint)] ml-1.5 pl-4 flex flex-col gap-3.5">
+              {unifiedJourney
+                .filter((ev) => journeyFilter === 'ALL' || ev.category === journeyFilter)
+                .map((ev) => (
+                  <div key={ev.id} className="relative text-[12.5px]">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full bg-[var(--brand-primary)] border-2 border-[var(--bg-canvas)] absolute -left-[22px] top-1"
+                      aria-hidden="true"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-default)] text-[10px] font-semibold uppercase text-[var(--text-secondary)]">
+                          {ev.badge}
+                        </span>
+                        <span className="font-semibold text-[var(--text-primary)]">{ev.title}</span>
+                      </div>
+                      <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                        {formatISTDateTime(ev.iso)}
+                      </span>
+                    </div>
+                    <div className="text-[12px] text-[var(--text-secondary)] mt-0.5">{ev.subtitle}</div>
+                    {ev.meta && (
+                      <div className="text-[11px] text-[var(--text-muted)] tabular-nums mt-0.5">{ev.meta}</div>
+                    )}
+                  </div>
+                ))}
             </div>
           </div>
         </div>
@@ -1321,6 +1863,8 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
               onUpdated?.();
             }}
             onSaved={async (result) => {
+              setActiveCallStartedAt(null);
+              window.dispatchEvent(new CustomEvent('mahavtaar:work-mode-refresh'));
               if (result.feedback.auto_release_status === 'OPENED') {
                 notifyQueuesUpdated();
               }
@@ -1351,6 +1895,21 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
                     </span>
                   </div>
                   <p className="my-0 text-[var(--text-secondary)]">{f.detailed_feedback ?? f.remarks}</p>
+                  {(f.call_duration_seconds !== null && f.call_duration_seconds !== undefined) ||
+                  (f.feedback_gap_seconds !== null && f.feedback_gap_seconds !== undefined) ? (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px]">
+                      {f.call_duration_seconds !== null && f.call_duration_seconds !== undefined && (
+                        <span className="px-2 py-0.5 rounded bg-[var(--brand-tint)] text-[var(--brand-primary)] font-medium tabular-nums">
+                          Call Duration: {formatDurationSeconds(f.call_duration_seconds)}
+                        </span>
+                      )}
+                      {f.feedback_gap_seconds !== null && f.feedback_gap_seconds !== undefined && (
+                        <span className="px-2 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)] font-medium tabular-nums">
+                          Active Work Gap: {formatDurationSeconds(f.feedback_gap_seconds)}
+                        </span>
+                      )}
+                    </div>
+                  ) : null}
                   {(f.ref1_standard_feedback || f.ref2_standard_feedback) && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1.5 text-[12px] text-[var(--text-muted)] border-t border-[var(--border-default)]">
                       <div>

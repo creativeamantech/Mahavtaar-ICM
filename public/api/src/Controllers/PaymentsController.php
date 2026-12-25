@@ -145,7 +145,7 @@ final class PaymentsController
     {
         $ctx = AuthMiddleware::requireAuth($pdo, false);
         $orgId = (int)$ctx['organization_id'];
-        $isMgmt = $ctx['role'] === 'MANAGEMENT';
+        $isMgmt = $ctx['role_code'] === 'MANAGEMENT';
 
         $where = ['pt.organization_id = :org_id'];
         $params = [':org_id' => $orgId];
@@ -237,7 +237,7 @@ final class PaymentsController
         $where = ['pt.organization_id = :org_id'];
         $params = [':org_id' => (int)$ctx['organization_id']];
 
-        if ($ctx['role'] !== 'MANAGEMENT') {
+        if ($ctx['role_code'] !== 'MANAGEMENT') {
             $where[] = 'pt.attributed_owner_id = :self_uid';
             $params[':self_uid'] = (int)$ctx['user_id'];
         } else {
@@ -423,16 +423,18 @@ final class PaymentsController
             ]);
         }
 
-        AuditService::record($pdo, [
-            'organization_id' => $ctx['organization_id'],
-            'client_id' => $clientId,
-            'user_id' => $ctx['user_id'],
-            'role_code' => $ctx['role'],
-            'action' => 'PAYMENT_IMPORT_UPLOADED',
-            'entity_type' => 'payment_upload_batch',
-            'entity_id' => (string)$batchId,
-            'after' => ['file_name' => $filename, 'total_rows' => count($rows)],
-        ]);
+        AuditService::log(
+            $pdo,
+            (int)$ctx['organization_id'],
+            $clientId,
+            (int)$ctx['user_id'],
+            (string)$ctx['role_code'],
+            'PAYMENT_IMPORT_UPLOADED',
+            'payment_upload_batch',
+            (string)$batchId,
+            null,
+            ['file_name' => $filename, 'total_rows' => count($rows)]
+        );
 
         Http::success(['batch_id' => $batchId, 'detected_headers' => $headers, 'total_rows' => count($rows)], null, 201);
     }
@@ -783,16 +785,18 @@ final class PaymentsController
             )->execute([':st' => $finalStatus, ':uid' => $ctx['user_id'], ':id' => $batchId]);
 
             $payload = ['batch_id' => $batchId, 'status' => $finalStatus, 'inserted_transactions' => $inserted];
-            AuditService::record($pdo, [
-                'organization_id' => $ctx['organization_id'],
-                'client_id' => (int)$batch['client_id'],
-                'user_id' => $ctx['user_id'],
-                'role_code' => $ctx['role'],
-                'action' => 'PAYMENT_IMPORT_COMMITTED',
-                'entity_type' => 'payment_upload_batch',
-                'entity_id' => (string)$batchId,
-                'after' => $payload,
-            ]);
+            AuditService::log(
+                $pdo,
+                (int)$ctx['organization_id'],
+                (int)$batch['client_id'],
+                (int)$ctx['user_id'],
+                (string)$ctx['role_code'],
+                'PAYMENT_IMPORT_COMMITTED',
+                'payment_upload_batch',
+                (string)$batchId,
+                null,
+                $payload
+            );
             Http::storeIdempotency($pdo, (int)$ctx['organization_id'], (int)$ctx['user_id'], "POST /api/v1/payments/import/{$batchId}/commit", $idemKey, $body, 200, ['ok' => true, 'data' => $payload]);
             $pdo->commit();
             Http::success($payload);
@@ -848,7 +852,7 @@ final class PaymentsController
         if (!$tx) {
             Http::error(404, 'PAYMENT_NOT_FOUND', 'Payment transaction not found.');
         }
-        if ($ctx['role'] !== 'MANAGEMENT' && (int)$tx['attributed_owner_id'] !== (int)$ctx['user_id']) {
+        if ($ctx['role_code'] !== 'MANAGEMENT' && (int)$tx['attributed_owner_id'] !== (int)$ctx['user_id']) {
             Http::error(403, 'FORBIDDEN_ROLE', 'Employees may only view payments attributed to them.');
         }
 
@@ -963,17 +967,18 @@ final class PaymentsController
             self::recomputeCaseSettlementFlag($pdo, (int)$tx['case_id']);
         }
 
-        AuditService::record($pdo, [
-            'organization_id' => $ctx['organization_id'],
-            'client_id' => (int)$tx['client_id'],
-            'user_id' => $ctx['user_id'],
-            'role_code' => $ctx['role'],
-            'action' => 'PAYMENT_DECISION_RECORDED',
-            'entity_type' => 'payment_transaction',
-            'entity_id' => (string)$txId,
-            'before' => ['decision_status' => $prev, 'attribution_status' => $tx['attribution_status']],
-            'after' => ['decision_status' => $decision, 'attribution_status' => $finalAttrStatus, 'payment_type' => $tx['payment_type'], 'amount' => $tx['amount'], 'reason' => $reason],
-        ]);
+        AuditService::log(
+            $pdo,
+            (int)$ctx['organization_id'],
+            (int)$tx['client_id'],
+            (int)$ctx['user_id'],
+            (string)$ctx['role_code'],
+            'PAYMENT_DECISION_RECORDED',
+            'payment_transaction',
+            (string)$txId,
+            ['decision_status' => $prev, 'attribution_status' => $tx['attribution_status']],
+            ['decision_status' => $decision, 'attribution_status' => $finalAttrStatus, 'payment_type' => $tx['payment_type'], 'amount' => $tx['amount'], 'reason' => $reason]
+        );
 
         return ['id' => $txId, 'transaction_code' => $tx['transaction_code'], 'decision_status' => $decision, 'attribution_status' => $finalAttrStatus, 'payment_type' => $tx['payment_type'], 'amount' => $tx['amount']];
     }
@@ -1092,17 +1097,18 @@ final class PaymentsController
                  WHERE id = :txid"
             )->execute([':aoid' => $ownerId, ':ohid' => $ohId, ':txid' => $txId]);
 
-            AuditService::record($pdo, [
-                'organization_id' => $ctx['organization_id'],
-                'client_id' => (int)$tx['client_id'],
-                'user_id' => $ctx['user_id'],
-                'role_code' => $ctx['role'],
-                'action' => 'PAYMENT_ATTRIBUTION_RESOLVED',
-                'entity_type' => 'payment_transaction',
-                'entity_id' => (string)$txId,
-                'before' => ['attribution_status' => $tx['attribution_status'], 'attributed_owner_id' => $tx['attributed_owner_id']],
-                'after' => ['attribution_status' => 'MANUAL_RESOLVED', 'attributed_owner_id' => $ownerId, 'reason' => $reason],
-            ]);
+            AuditService::log(
+                $pdo,
+                (int)$ctx['organization_id'],
+                (int)$tx['client_id'],
+                (int)$ctx['user_id'],
+                (string)$ctx['role_code'],
+                'PAYMENT_ATTRIBUTION_RESOLVED',
+                'payment_transaction',
+                (string)$txId,
+                ['attribution_status' => $tx['attribution_status'], 'attributed_owner_id' => $tx['attributed_owner_id']],
+                ['attribution_status' => 'MANUAL_RESOLVED', 'attributed_owner_id' => $ownerId, 'reason' => $reason]
+            );
 
             $pdo->commit();
             Http::success(['id' => $txId, 'attribution_status' => 'MANUAL_RESOLVED', 'attributed_owner_id' => $ownerId]);
@@ -1161,17 +1167,18 @@ final class PaymentsController
 
             self::recomputeCaseSettlementFlag($pdo, (int)$tx['case_id']);
 
-            AuditService::record($pdo, [
-                'organization_id' => $ctx['organization_id'],
-                'client_id' => (int)$tx['client_id'],
-                'user_id' => $ctx['user_id'],
-                'role_code' => $ctx['role'],
-                'action' => 'PAYMENT_REVERSED',
-                'entity_type' => 'payment_transaction',
-                'entity_id' => (string)$txId,
-                'before' => ['decision_status' => 'PAID'],
-                'after' => ['decision_status' => 'REVERSED', 'reversal_reference' => $revRef, 'reason' => $reason],
-            ]);
+            AuditService::log(
+                $pdo,
+                (int)$ctx['organization_id'],
+                (int)$tx['client_id'],
+                (int)$ctx['user_id'],
+                (string)$ctx['role_code'],
+                'PAYMENT_REVERSED',
+                'payment_transaction',
+                (string)$txId,
+                ['decision_status' => 'PAID'],
+                ['decision_status' => 'REVERSED', 'reversal_reference' => $revRef, 'reason' => $reason]
+            );
 
             $payload = ['id' => $txId, 'decision_status' => 'REVERSED', 'reversal_reference' => $revRef];
             Http::storeIdempotency($pdo, (int)$ctx['organization_id'], (int)$ctx['user_id'], "POST /api/v1/payments/{$txId}/reverse", $idemKey, $body, 200, ['ok' => true, 'data' => $payload]);
@@ -1282,17 +1289,18 @@ final class PaymentsController
                 ':uid' => $ctx['user_id'],
             ]);
 
-            AuditService::record($pdo, [
-                'organization_id' => $ctx['organization_id'],
-                'client_id' => (int)$c['client_id'],
-                'user_id' => $ctx['user_id'],
-                'role_code' => $ctx['role'],
-                'action' => 'CASE_SETTLEMENT_CONFIRMED',
-                'entity_type' => 'case',
-                'entity_id' => (string)$caseId,
-                'before' => ['case_status' => $c['case_status'], 'settlement_status' => $c['settlement_status']],
-                'after' => ['case_status' => 'ALREADY_PAID', 'settlement_status' => 'CONFIRMED_SETTLED', 'confirmed_paid_total' => $paidTotal, 'notes' => $notes],
-            ]);
+            AuditService::log(
+                $pdo,
+                (int)$ctx['organization_id'],
+                (int)$c['client_id'],
+                (int)$ctx['user_id'],
+                (string)$ctx['role_code'],
+                'CASE_SETTLEMENT_CONFIRMED',
+                'case',
+                (string)$caseId,
+                ['case_status' => $c['case_status'], 'settlement_status' => $c['settlement_status']],
+                ['case_status' => 'ALREADY_PAID', 'settlement_status' => 'CONFIRMED_SETTLED', 'confirmed_paid_total' => $paidTotal, 'notes' => $notes]
+            );
 
             $payload = ['case_id' => $caseId, 'case_status' => 'ALREADY_PAID', 'settlement_status' => 'CONFIRMED_SETTLED'];
             Http::storeIdempotency($pdo, (int)$ctx['organization_id'], (int)$ctx['user_id'], "POST /api/v1/cases/{$caseId}/settle", $idemKey, $body, 200, ['ok' => true, 'data' => $payload]);

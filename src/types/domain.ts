@@ -42,6 +42,10 @@ export interface ClientRecord {
   status: RecordStatus;
   transfer_requires_management_approval: boolean;
   confirm_word_case_threshold: number;
+  small_case_pos_limit?: string;
+  small_case_emi_limit?: string;
+  small_case_rule_mode?: 'AND' | 'OR';
+  expected_master_headers?: string[] | null;
   total_cases: number;
   total_pos: string;
   assigned_users_count: number;
@@ -92,14 +96,60 @@ export interface CaseRecord {
   client_code: string;
   agreement_id: string;
   customer_name: string;
+  father_or_spouse_name?: string | null;
   mobile_number: string;
+  alternate_mobile?: string | null;
+  masked_mobile_number?: string;
+  masked_ref1_mobile?: string | null;
+  masked_ref2_mobile?: string | null;
+  masked_alternate_mobile?: string | null;
+  revealed_slots?: Array<'MAIN' | 'REF1' | 'REF2' | 'ALT'>;
+  phone_revealed?: boolean;
+  last_call_duration_seconds?: number | null;
+  last_feedback_gap_seconds?: number | null;
+  is_small_case?: boolean;
+  small_case_rule_summary?: string;
+  email?: string | null;
   ref1_name: string | null;
   ref1_mobile: string | null;
   ref2_name: string | null;
   ref2_mobile: string | null;
+  co_borrower_name?: string | null;
+  co_borrower_mobile?: string | null;
+  guarantor_name?: string | null;
+  guarantor_mobile?: string | null;
   city: string;
   state?: string | null;
+  current_address?: string | null;
+  permanent_address?: string | null;
+  office_address?: string | null;
+  pincode?: string | null;
+  landmark?: string | null;
+  employer_name?: string | null;
   bucket: string;
+  product_type?: string | null;
+  branch_name?: string | null;
+  sanctioned_loan_amount?: string | null;
+  tenure_months?: number | null;
+  emi_paid_count?: number | null;
+  emi_pending_count?: number | null;
+  dpd_days?: number | null;
+  emi_due_day?: number | null;
+  overdue_amount?: string | null;
+  disbursal_date?: string | null;
+  first_emi_date?: string | null;
+  maturity_date?: string | null;
+  nach_status?: string | null;
+  last_bank_payment_date?: string | null;
+  last_bank_payment_amount?: string | null;
+  allocation_month?: string | null;
+  asset_description?: string | null;
+  registration_number?: string | null;
+  engine_number?: string | null;
+  chassis_number?: string | null;
+  extra_attributes_json?: Record<string, string> | null;
+  missing_columns_json?: string[] | null;
+  last_enriched_at?: string | null;
   emi_amount: string;
   principal_outstanding: string;
   bcc_pending: string;
@@ -183,6 +233,10 @@ export interface CaseFeedbackRecord {
   ref2_detailed_feedback: string | null;
   feedback_type: 'Paid' | 'Hold' | 'Release' | null;
   auto_release_request_id?: number | null;
+  call_session_id?: number | null;
+  call_duration_seconds?: number | null;
+  feedback_gap_seconds?: number | null;
+  dialed_slot?: 'MAIN' | 'REF1' | 'REF2' | 'ALT' | null;
   next_follow_up_at: string | null;
   created_at: string;
 }
@@ -228,6 +282,7 @@ export interface CaseDetailResponse {
   ownership_history: OwnershipInterval[];
   attribute_history: AttributeHistoryRecord[];
   case_status_history?: CaseStatusHistoryRecord[];
+  call_sessions?: CaseCallSessionRecord[];
   feedback: CaseFeedbackRecord[];
   notes: CaseNoteRecord[];
   audit_logs: AuditEntry[];
@@ -245,8 +300,11 @@ export interface ImportBatchRecord {
   client_name: string;
   client_code?: string;
   import_type: 'MASTER_ALLOCATION' | 'PAYMENT';
+  import_mode?: 'MASTER_ALLOCATION' | 'VLOOKUP_ENRICH';
   original_filename: string;
   status: string;
+  source_headers?: string[] | null;
+  missing_expected_columns?: string[] | null;
   total_rows: number;
   valid_rows: number;
   error_rows: number;
@@ -254,6 +312,8 @@ export interface ImportBatchRecord {
   new_cases_count: number;
   updated_cases_count: number;
   skipped_unchanged_count: number;
+  enriched_cases_count?: number;
+  unmatched_rows_count?: number;
   uploaded_by_name?: string;
   confirmed_at: string | null;
   completed_at: string | null;
@@ -697,6 +757,7 @@ export interface TransferRequestRecord {
   organization_id: number;
   requesting_user_id: number;
   receiving_user_id: number;
+  request_kind?: 'PEER_TRANSFER' | 'MANAGEMENT_DIRECT_REASSIGN';
   reason: string;
   status: TransferRequestStatus;
   requires_management_approval: boolean;
@@ -1880,6 +1941,127 @@ export interface ReleaseHubResponse {
   };
   items: ReleaseHubItem[];
 }
+
+export interface ClientSmallCaseRules {
+  small_case_pos_limit?: string;
+  small_case_emi_limit?: string;
+  small_case_rule_mode?: 'AND' | 'OR';
+  expected_master_headers?: string[] | null;
+}
+
+export interface CaseCallSessionRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  case_id: number;
+  user_id: number;
+  user_name?: string;
+  employee_code?: string;
+  phone_slot: 'MAIN' | 'REF1' | 'REF2' | 'ALT';
+  masked_number: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_seconds: number | null;
+  feedback_id: number | null;
+  status: 'OPEN' | 'COMPLETED' | 'ABANDONED';
+}
+
+export type WorkStateCode = 'WORKING' | 'ON_BREAK' | 'IDLE';
+
+export interface WorkModeSession {
+  id: number;
+  organization_id: number;
+  user_id: number;
+  state: WorkStateCode;
+  reason: string | null;
+  started_at: string;
+  ended_at: string | null;
+  duration_seconds: number | null;
+  last_heartbeat_at: string;
+}
+
+export interface WorkModeResponse {
+  state: WorkStateCode;
+  current_session: WorkModeSession | null;
+  today: {
+    working_seconds: number;
+    break_seconds: number;
+    idle_seconds: number;
+    calls_revealed_today: number;
+    feedback_submitted_today: number;
+    avg_call_duration_seconds: number | null;
+    avg_feedback_gap_seconds: number | null;
+  };
+}
+
+export interface WorkActivityMonitorRow {
+  user_id: number;
+  full_name: string;
+  employee_code: string;
+  city: string | null;
+  current_state: WorkStateCode | 'OFFLINE';
+  current_reason: string | null;
+  state_since: string | null;
+  working_seconds_today: number;
+  break_seconds_today: number;
+  idle_seconds_today: number;
+  calls_revealed_today: number;
+  feedback_count_today: number;
+  last_feedback_at: string | null;
+  avg_call_duration_seconds: number | null;
+  avg_feedback_gap_seconds: number | null;
+}
+
+export interface MasterPivotResponse {
+  funnel: {
+    total_uploaded: number;
+    total_uploaded_pos: string;
+    assigned_active: number;
+    assigned_active_pos: string;
+    unassigned_remaining: number;
+    unassigned_remaining_pos: string;
+    fresh_unassigned: number;
+    ready_to_assign: number;
+    release_requested: number;
+    already_paid_or_settled: number;
+    already_paid_pos: string;
+    small_cases_count: number;
+    small_cases_pos: string;
+    large_cases_count: number;
+    large_cases_pos: string;
+  };
+  small_rule_summary: string;
+  bucket_pivot: Array<{
+    bucket: string;
+    total_cases: number;
+    total_pos: string;
+    unassigned_cases: number;
+    ready_pool_cases: number;
+    active_pending_cases: number;
+    release_requested_cases: number;
+    closed_paid_cases: number;
+    small_cases: number;
+    large_cases: number;
+  }>;
+  size_ranges: Array<{
+    range_key: string;
+    label: string;
+    case_count: number;
+    total_pos: string;
+    pending_count: number;
+    closed_paid_count: number;
+    unassigned_count: number;
+    small_rule_matched_count: number;
+  }>;
+  date_assignments: Array<{
+    date_ist: string;
+    assigned_cases: number;
+    assigned_pos: string;
+    batches_count: number;
+    executives_count: number;
+  }>;
+}
+
 
 
 

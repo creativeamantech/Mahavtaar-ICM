@@ -236,6 +236,8 @@ export function CasesPage() {
   const posMaxParam = searchParams.get('pos_max') ?? '';
   const emiMinParam = searchParams.get('emi_min') ?? '';
   const emiMaxParam = searchParams.get('emi_max') ?? '';
+  const sizeClassParam = searchParams.get('size_class') ?? '';
+  const posRangeParam = searchParams.get('pos_range') ?? '';
   const stdFbParam = searchParams.get('standard_feedback') ?? '';
   const ncReasonParam = searchParams.get('non_contactable_reason') ?? '';
   const availParam = searchParams.get('availability') ?? '';
@@ -271,6 +273,8 @@ export function CasesPage() {
       posMaxParam ||
       emiMinParam ||
       emiMaxParam ||
+      sizeClassParam ||
+      posRangeParam ||
       stdFbParam ||
       ncReasonParam ||
       availParam ||
@@ -390,6 +394,8 @@ export function CasesPage() {
     if (posMaxParam) qs.set('pos_max', posMaxParam);
     if (emiMinParam) qs.set('emi_min', emiMinParam);
     if (emiMaxParam) qs.set('emi_max', emiMaxParam);
+    if (sizeClassParam) qs.set('size_class', sizeClassParam);
+    if (posRangeParam) qs.set('pos_range', posRangeParam);
     if (stdFbParam) qs.set('standard_feedback', stdFbParam);
     if (ncReasonParam) qs.set('non_contactable_reason', ncReasonParam);
     if (availParam) qs.set('availability', availParam);
@@ -418,6 +424,8 @@ export function CasesPage() {
     posMaxParam,
     emiMinParam,
     emiMaxParam,
+    sizeClassParam,
+    posRangeParam,
     stdFbParam,
     ncReasonParam,
     availParam,
@@ -785,6 +793,20 @@ export function CasesPage() {
         clear: () => updateParams({ emi_min: null, emi_max: null }),
       });
     }
+    if (sizeClassParam) {
+      chips.push({
+        key: 'size_class',
+        label: `Size: ${sizeClassParam === 'SMALL' ? 'Small Cases Only' : 'Large Cases Only'}`,
+        clear: () => updateParams({ size_class: null }),
+      });
+    }
+    if (posRangeParam) {
+      chips.push({
+        key: 'pos_range',
+        label: `POS Range: ${posRangeParam.replace('_', '–')}`,
+        clear: () => updateParams({ pos_range: null }),
+      });
+    }
     if (stdFbParam) {
       chips.push({ key: 'std_fb', label: `Feedback: ${stdFbParam}`, clear: () => updateParams({ standard_feedback: null }) });
     }
@@ -828,6 +850,8 @@ export function CasesPage() {
     posMaxParam,
     emiMinParam,
     emiMaxParam,
+    sizeClassParam,
+    posRangeParam,
     stdFbParam,
     ncReasonParam,
     availParam,
@@ -850,6 +874,8 @@ export function CasesPage() {
     if (settlementParam) count++;
     if (posMinParam || posMaxParam) count++;
     if (emiMinParam || emiMaxParam) count++;
+    if (sizeClassParam) count++;
+    if (posRangeParam) count++;
     if (stdFbParam || ncReasonParam || availParam || fbTypeParam || ref1FbParam || ref2FbParam || reachComboParam) {
       count++;
     }
@@ -865,6 +891,8 @@ export function CasesPage() {
     posMaxParam,
     emiMinParam,
     emiMaxParam,
+    sizeClassParam,
+    posRangeParam,
     stdFbParam,
     ncReasonParam,
     availParam,
@@ -966,9 +994,16 @@ export function CasesPage() {
       sortable: true,
       hideable: false,
       render: (r) => (
-        <span className="font-semibold tabular-nums text-[var(--text-primary)]">
-          {formatINR(r.principal_outstanding)}
-        </span>
+        <div className="flex flex-col items-end">
+          <span className="font-semibold tabular-nums text-[var(--text-primary)]">
+            {formatINR(r.principal_outstanding)}
+          </span>
+          {r.is_small_case && (
+            <span className="mt-0.5 px-1.5 py-0.2 rounded text-[10px] font-semibold bg-[var(--brand-tint)] text-[var(--brand-primary)]">
+              Small Case
+            </span>
+          )}
+        </div>
       ),
       footerRender: () => (
         <span className="tabular-nums text-[var(--brand-primary)]">{formatINR(totalPos)}</span>
@@ -1715,7 +1750,31 @@ export function CasesPage() {
                 </select>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
+                <select
+                  aria-label="Filter by case size rule"
+                  value={sizeClassParam}
+                  onChange={(e) => updateParams({ size_class: e.target.value || null })}
+                  className="focus-ring min-h-[36px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                >
+                  <option value="">All Sizes (Small + Large)</option>
+                  <option value="SMALL">Small Cases Only (Rule)</option>
+                  <option value="LARGE">Large Cases Only</option>
+                </select>
+                <select
+                  aria-label="Filter by POS range bracket"
+                  value={posRangeParam}
+                  onChange={(e) => updateParams({ pos_range: e.target.value || null })}
+                  className="focus-ring min-h-[36px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                >
+                  <option value="">All POS Brackets</option>
+                  <option value="0_10K">₹0 – ₹10K</option>
+                  <option value="10K_25K">₹10K – ₹25K</option>
+                  <option value="25K_50K">₹25K – ₹50K</option>
+                  <option value="50K_1L">₹50K – ₹1L</option>
+                  <option value="1L_5L">₹1L – ₹5L</option>
+                  <option value="5L_PLUS">₹5L+</option>
+                </select>
                 <input
                   type="number"
                   min="0"

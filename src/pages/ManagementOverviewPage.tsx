@@ -36,6 +36,7 @@ import { ClientBucketRulesDrawer } from '../components/banking/ClientBucketRules
 import { MonthlyTargetsDrawer } from '../components/banking/MonthlyTargetsDrawer';
 import { FeedbackAnalyticsSection } from '../components/cases/FeedbackAnalyticsSection';
 import { BucketCityMatrix } from '../components/dashboard/BucketCityMatrix';
+import { MasterPivotSection } from '../components/dashboard/MasterPivotSection';
 import { useAuth } from '../context/AuthContext';
 import {
   ApiRequestError,
@@ -55,7 +56,7 @@ import type {
 } from '../types/domain';
 
 type DrillLevel = 'AUTO' | 'ASSIGNMENT' | 'BUCKET' | 'CITY' | 'EXECUTIVE' | 'PAYMENT_STATE' | 'AGREEMENTS';
-type OverviewTab = 'summary' | 'cities' | 'executives' | 'feedback' | 'hierarchy' | 'targets';
+type OverviewTab = 'summary' | 'pivot' | 'cities' | 'executives' | 'feedback' | 'hierarchy' | 'targets';
 
 function getCurrentIstMonth(): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -108,6 +109,7 @@ export function ManagementOverviewPage() {
   const targetMonth = searchParams.get('target_month') ?? getCurrentIstMonth();
   const rawTab = (searchParams.get('tab') ?? 'summary').toLowerCase();
   const activeTab: OverviewTab =
+    rawTab === 'pivot' ||
     rawTab === 'cities' ||
     rawTab === 'executives' ||
     rawTab === 'feedback' ||
@@ -1049,6 +1051,7 @@ export function ManagementOverviewPage() {
       >
         {[
           { key: 'summary' as OverviewTab, label: 'Summary & Bucket Matrix' },
+          { key: 'pivot' as OverviewTab, label: 'Master Pivot & Small Rules' },
           {
             key: 'cities' as OverviewTab,
             label: `Cities & POS/EMI Ranges (${dashboard?.city_performance.length ?? 0})`,
@@ -1080,6 +1083,15 @@ export function ManagementOverviewPage() {
           </button>
         ))}
       </nav>
+
+      {/* TAB 1b: Master Pivot Matrix & Small Case Rules */}
+      {activeTab === 'pivot' && (
+        <MasterPivotSection
+          clientId={effectiveClientId}
+          bucket={bucket}
+          onDrillCases={(params) => navigate(buildCaseRegisterLink(params))}
+        />
+      )}
 
       {/* TAB 1: Summary, Bucket Matrix & Intelligence */}
       {activeTab === 'summary' && (

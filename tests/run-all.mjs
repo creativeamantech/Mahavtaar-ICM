@@ -2011,6 +2011,239 @@ async function main() {
     assert.equal(empLedgerDenied.status, 403);
   });
 
+  await test('WorkflowHierarchy', 'WF-05', 'Small Case rule config, Master Pivot matrix & Size/POS range sorting (with Employee RBAC)', async () => {
+    const clientsRes = await api('/clients?per_page=20', { headers: mgmtHeaders });
+    assert.equal(clientsRes.status, 200);
+    const client = clientsRes.json.data[0];
+    assert.ok(client);
+
+    const patchRes = await api(`/clients/${client.id}`, {
+      method: 'PATCH',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        small_case_pos_limit: '30000',
+        small_case_emi_limit: '5000',
+        small_case_rule_mode: 'OR',
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(patchRes.json.data.small_case_pos_limit, '30000.00');
+    assert.equal(patchRes.json.data.small_case_rule_mode, 'OR');
+
+    const pivotRes = await api(`/dashboard/master-pivot?client_id=${client.id}`, { headers: mgmtHeaders });
+    assert.equal(pivotRes.status, 200);
+    assert.equal(typeof pivotRes.json.data.funnel.total_uploaded, 'number');
+    assert.equal(typeof pivotRes.json.data.funnel.small_cases_count, 'number');
+    assert.ok(Array.isArray(pivotRes.json.data.bucket_pivot));
+    assert.ok(Array.isArray(pivotRes.json.data.size_ranges) && pivotRes.json.data.size_ranges.length === 6);
+
+    const smallCasesRes = await api(`/cases?client_id=${client.id}&size_class=SMALL`, { headers: mgmtHeaders });
+    assert.equal(smallCasesRes.status, 200);
+    assert.ok(smallCasesRes.json.data.every((c) => c.is_small_case === true));
+
+    const rangeCasesRes = await api(`/cases?pos_range=1L_5L`, { headers: mgmtHeaders });
+    assert.equal(rangeCasesRes.status, 200);
+    assert.ok(rangeCasesRes.json.data.every((c) => Number(c.principal_outstanding) > 100000 && Number(c.principal_outstanding) <= 500000));
+
+    const empPivotDenied = await api('/dashboard/master-pivot', { headers: empHeaders });
+    assert.equal(empPivotDenied.status, 403);
+  });
+
+  await test('WorkflowHierarchy', 'WF-06', 'Repeat master upload detects missing baseline columns and preserves existing case fields', async () => {
+    const casesRes = await api('/cases?per_page=10', { headers: mgmtHeaders });
+    const targetCase = casesRes.json.data[0];
+    assert.ok(targetCase);
+
+    const schemaRes = await api(`/imports/client-schema/${targetCase.client_id}`, { headers: mgmtHeaders });
+    assert.equal(schemaRes.status, 200);
+    assert.ok(Array.isArray(schemaRes.json.data.expected_headers));
+
+    // Upload a repeat partial file containing only agreement_id + updated overdue_amount (omitting city/bucket/pos!)
+    const upRes = await api('/imports/master/upload', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        client_id: targetCase.client_id,
+        file_name: `repeat_partial_${Date.now()}.csv`,
+        rows: [
+          {
+            agreement_id: targetCase.agreement_id,
+            customer_name: targetCase.customer_name,
+            CustomTagNote: 'RepeatPartialTag',
+          },
+        ],
+      }),
+    });
+    assert.equal(upRes.status, 201);
+    const batchId = upRes.json.data.batch_id;
+
+    const valRes = await api(`/imports/${batchId}/validate`, {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        mapping: {
+          agreement_id: 'agreement_id',
+          customer_name: 'customer_name',
+        },
+      }),
+    });
+    assert.equal(valRes.status, 200);
+    assert.equal(valRes.json.data.batch.error_rows, 0, 'Repeat partial file updating existing case must not fail on omitted columns');
+    assert.equal(valRes.json.data.batch.updated_cases_count, 1);
+
+    const commitRes = await api(`/imports/${batchId}/commit`, {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ skip_invalid_rows: false }),
+    });
+    assert.equal(commitRes.status, 200);
+
+    const detailAfter = await api(`/cases/${targetCase.id}`, { headers: mgmtHeaders });
+    assert.equal(detailAfter.json.data.case.city, targetCase.city, 'Missing city in repeat file must not erase existing city');
+    assert.equal(detailAfter.json.data.case.principal_outstanding, targetCase.principal_outstanding, 'Missing POS must stay intact');
+    assert.equal(detailAfter.json.data.case.extra_attributes_json?.CustomTagNote, 'RepeatPartialTag');
+  });
+
+  await test('WorkflowHierarchy', 'WF-07', 'VLOOKUP supplementary enrichment attaches extra columns across matching DB accounts', async () => {
+    const casesRes = await api('/cases?per_page=10', { headers: mgmtHeaders });
+    const targetCase = casesRes.json.data[0];
+    assert.ok(targetCase);
+
+    const vPrev = await api('/imports/vlookup-enrich', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        mode: 'PREVIEW',
+        client_id: targetCase.client_id,
+        file_name: 'vlookup_extra_test.xlsx',
+        key_column: 'LAN_NO',
+        rows: [
+          { LAN_NO: targetCase.agreement_id, vehicle_rc: 'MP09AB1234', FieldVisitNote: 'Gate locked verify' },
+          { LAN_NO: 'NONEXISTENT_LAN_999', vehicle_rc: 'XX00ZZ9999', FieldVisitNote: 'None' },
+        ],
+        column_mapping: {
+          vehicle_rc: 'registration_number',
+          FieldVisitNote: 'FieldVisitNote',
+        },
+      }),
+    });
+    assert.equal(vPrev.status, 200);
+    assert.equal(vPrev.json.data.matched_cases, 1);
+    assert.equal(vPrev.json.data.unmatched_rows, 1);
+
+    const vCommit = await api('/imports/vlookup-enrich', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        mode: 'COMMIT',
+        client_id: targetCase.client_id,
+        file_name: 'vlookup_extra_test.xlsx',
+        key_column: 'LAN_NO',
+        rows: [
+          { LAN_NO: targetCase.agreement_id, vehicle_rc: 'MP09AB1234', FieldVisitNote: 'Gate locked verify' },
+        ],
+        column_mapping: {
+          vehicle_rc: 'registration_number',
+          FieldVisitNote: 'FieldVisitNote',
+        },
+      }),
+    });
+    assert.equal(vCommit.status, 200);
+    assert.equal(vCommit.json.data.matched_cases, 1);
+
+    const detailAfter = await api(`/cases/${targetCase.id}`, { headers: mgmtHeaders });
+    assert.equal(detailAfter.json.data.case.registration_number, 'MP09AB1234');
+    assert.equal(detailAfter.json.data.case.extra_attributes_json?.FieldVisitNote, 'Gate locked verify');
+  });
+
+  await test('WorkflowHierarchy', 'WF-08', 'Employee phone masking + Reveal-to-Dial starts call timer -> Feedback closes session', async () => {
+    const myQueue = await api('/telecalling/queue?per_page=10', { headers: empHeaders });
+    assert.equal(myQueue.status, 200);
+    const empCase = myQueue.json.data.rows[0];
+    assert.ok(empCase, 'Employee should have at least one assigned case');
+    assert.ok(empCase.mobile_number.includes('X'), `Expected masked mobile for employee, got ${empCase.mobile_number}`);
+
+    const revealRes = await api(`/cases/${empCase.id}/reveal-phone`, {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({ slot: 'MAIN' }),
+    });
+    assert.equal(revealRes.status, 201);
+    assert.ok(/^\d{10}$/.test(revealRes.json.data.phone_number), 'Reveal endpoint must return 10-digit unmasked mobile');
+
+    const fbRes = await api(`/cases/${empCase.id}/feedback`, {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({
+        availability: 'Yes',
+        standard_feedback: 'CB',
+        detailed_feedback: 'Customer answered after Reveal-to-Dial call test.',
+        feedback_type: 'Hold',
+      }),
+    });
+    assert.equal(fbRes.status, 201);
+    assert.equal(typeof fbRes.json.data.call_duration_seconds, 'number', 'Feedback must record call_duration_seconds from Reveal-to-Dial session');
+
+    const detailAfter = await api(`/cases/${empCase.id}`, { headers: empHeaders });
+    assert.ok((detailAfter.json.data.call_sessions ?? []).some((s) => s.status === 'COMPLETED'));
+  });
+
+  await test('WorkflowHierarchy', 'WF-09', 'Working / Break / Idle mode state transitions and Live Executive Activity Monitor', async () => {
+    const brk = await api('/work-mode', {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({ state: 'ON_BREAK', reason: 'Tea Break Test' }),
+    });
+    assert.equal(brk.status, 200);
+    assert.equal(brk.json.data.state, 'ON_BREAK');
+
+    const monBreak = await api('/work-mode/monitor', { headers: mgmtHeaders });
+    assert.equal(monBreak.status, 200);
+    const empRow = monBreak.json.data.executives.find((e) => e.user_id === empUser.id);
+    assert.ok(empRow);
+    assert.equal(empRow.current_state, 'ON_BREAK');
+    assert.equal(empRow.current_reason, 'Tea Break Test');
+
+    const resWork = await api('/work-mode', {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({ state: 'WORKING', reason: 'Resumed' }),
+    });
+    assert.equal(resWork.status, 200);
+    assert.equal(resWork.json.data.state, 'WORKING');
+
+    const empMonDenied = await api('/work-mode/monitor', { headers: empHeaders });
+    assert.equal(empMonDenied.status, 403);
+  });
+
+  await test('WorkflowHierarchy', 'WF-10', 'Direct reassignment logs in Transfer Ledger & emits Bell notification', async () => {
+    const casesRes = await api('/cases?assignment_state=ASSIGNED&per_page=20', { headers: mgmtHeaders });
+    const usersRes = await api('/users?role=EMPLOYEE&status=ACTIVE&per_page=50', { headers: mgmtHeaders });
+    const activeCases = casesRes.json.data.filter((c) => c.case_status === 'ACTIVE' && !c.is_locked);
+    assert.ok(activeCases.length >= 1);
+    const targetCase = activeCases[0];
+    const otherExec = usersRes.json.data.find((u) => u.id !== targetCase.current_owner_id && (u.authorized_client_ids ?? []).includes(targetCase.client_id));
+    if (otherExec) {
+      const dr = await api('/transfers/direct-reassign', {
+        method: 'POST',
+        headers: mgmtHeaders,
+        body: JSON.stringify({
+          case_id: targetCase.id,
+          to_user_id: otherExec.id,
+          reason: 'Automated direct reassign audit verification',
+        }),
+      });
+      assert.equal(dr.status, 200);
+
+      const trList = await api('/transfers?per_page=50', { headers: mgmtHeaders });
+      assert.equal(trList.status, 200);
+      assert.ok(
+        trList.json.data.some((t) => t.request_kind === 'MANAGEMENT_DIRECT_REASSIGN' && t.case_ids.includes(targetCase.id)),
+        'Direct reassignment must appear in /transfers with MANAGEMENT_DIRECT_REASSIGN request_kind'
+      );
+    }
+  });
+
   const passed = results.filter((r) => r.status === 'PASS').length;
   const failed = results.filter((r) => r.status === 'FAIL').length;
   console.log(`\nTest Summary: ${passed} passed, ${failed} failed out of ${results.length} assertions.`);

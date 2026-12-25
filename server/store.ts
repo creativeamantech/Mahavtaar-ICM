@@ -50,6 +50,10 @@ export interface ClientRecord {
   status: RecordStatus;
   transfer_requires_management_approval: boolean;
   confirm_word_case_threshold: number;
+  small_case_pos_limit?: string;
+  small_case_emi_limit?: string;
+  small_case_rule_mode?: 'AND' | 'OR';
+  expected_master_headers?: string[] | null;
   created_at: string;
   updated_at: string;
 }
@@ -82,14 +86,50 @@ export interface CaseRecord {
   client_id: number;
   agreement_id: string;
   customer_name: string;
+  father_or_spouse_name?: string | null;
   mobile_number: string;
+  alternate_mobile?: string | null;
+  email?: string | null;
   ref1_name: string | null;
   ref1_mobile: string | null;
   ref2_name: string | null;
   ref2_mobile: string | null;
+  co_borrower_name?: string | null;
+  co_borrower_mobile?: string | null;
+  guarantor_name?: string | null;
+  guarantor_mobile?: string | null;
   city: string;
   state: string | null;
+  current_address?: string | null;
+  permanent_address?: string | null;
+  office_address?: string | null;
+  pincode?: string | null;
+  landmark?: string | null;
+  employer_name?: string | null;
   bucket: string;
+  product_type?: string | null;
+  branch_name?: string | null;
+  sanctioned_loan_amount?: string | null;
+  tenure_months?: number | null;
+  emi_paid_count?: number | null;
+  emi_pending_count?: number | null;
+  dpd_days?: number | null;
+  emi_due_day?: number | null;
+  overdue_amount?: string | null;
+  disbursal_date?: string | null;
+  first_emi_date?: string | null;
+  maturity_date?: string | null;
+  nach_status?: string | null;
+  last_bank_payment_date?: string | null;
+  last_bank_payment_amount?: string | null;
+  allocation_month?: string | null;
+  asset_description?: string | null;
+  registration_number?: string | null;
+  engine_number?: string | null;
+  chassis_number?: string | null;
+  extra_attributes_json?: Record<string, string> | null;
+  missing_columns_json?: string[] | null;
+  last_enriched_at?: string | null;
   emi_amount: string;
   principal_outstanding: string;
   bcc_pending: string;
@@ -170,6 +210,10 @@ export interface CaseFeedbackRecord {
   ref2_detailed_feedback: string | null;
   feedback_type: 'Paid' | 'Hold' | 'Release' | null;
   auto_release_request_id: number | null;
+  call_session_id?: number | null;
+  call_duration_seconds?: number | null;
+  feedback_gap_seconds?: number | null;
+  dialed_slot?: 'MAIN' | 'REF1' | 'REF2' | 'ALT' | null;
   next_follow_up_at: string | null;
   created_at: string;
 }
@@ -190,6 +234,7 @@ export interface ImportBatchRecord {
   organization_id: number;
   client_id: number;
   import_type: 'MASTER_ALLOCATION' | 'PAYMENT';
+  import_mode?: 'MASTER_ALLOCATION' | 'VLOOKUP_ENRICH';
   original_filename: string;
   file_hash: string;
   duplicate_override_reason: string | null;
@@ -205,6 +250,8 @@ export interface ImportBatchRecord {
     | 'FAILED'
     | 'CANCELLED';
   column_mapping: Record<string, string>;
+  source_headers?: string[] | null;
+  missing_expected_columns?: string[] | null;
   total_rows: number;
   valid_rows: number;
   error_rows: number;
@@ -212,6 +259,8 @@ export interface ImportBatchRecord {
   new_cases_count: number;
   updated_cases_count: number;
   skipped_unchanged_count: number;
+  enriched_cases_count?: number;
+  unmatched_rows_count?: number;
   uploaded_by: number;
   confirmed_by: number | null;
   confirmed_at: string | null;
@@ -225,7 +274,7 @@ export interface ImportRowRecord {
   row_number: number;
   agreement_id: string | null;
   row_hash: string | null;
-  action_type: 'INSERT' | 'UPDATE' | 'SKIP_UNCHANGED' | 'DUPLICATE' | 'ERROR';
+  action_type: 'INSERT' | 'UPDATE' | 'ENRICH' | 'UNMATCHED' | 'SKIP_UNCHANGED' | 'DUPLICATE' | 'ERROR';
   raw_json: Record<string, string>;
   diff_json: Record<string, { old: string; new: string }> | null;
 }
@@ -468,6 +517,7 @@ export interface TransferRequestRecord {
   organization_id: number;
   requesting_user_id: number;
   receiving_user_id: number;
+  request_kind?: 'PEER_TRANSFER' | 'MANAGEMENT_DIRECT_REASSIGN';
   reason: string;
   status: TransferRequestStatus;
   requires_management_approval: boolean;
@@ -752,6 +802,55 @@ export interface MonthlyTargetRecord {
   updated_at: string;
 }
 
+export interface CaseCallSessionRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  case_id: number;
+  user_id: number;
+  phone_slot: 'MAIN' | 'REF1' | 'REF2' | 'ALT';
+  masked_number: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_seconds: number | null;
+  feedback_id: number | null;
+  status: 'OPEN' | 'COMPLETED' | 'ABANDONED';
+}
+
+export type WorkStateCode = 'WORKING' | 'ON_BREAK' | 'IDLE';
+
+export interface UserWorkSessionRecord {
+  id: number;
+  organization_id: number;
+  user_id: number;
+  state: WorkStateCode;
+  reason: string | null;
+  started_at: string;
+  ended_at: string | null;
+  duration_seconds: number | null;
+  last_heartbeat_at: string;
+}
+
+export function maskPhoneNumber(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const digits = String(raw).trim();
+  if (!digits) return null;
+  if (digits.length <= 4) return 'XXXX';
+  return `${'X'.repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
+}
+
+export function isSmallCase(c: CaseRecord, client?: ClientRecord | null): boolean {
+  const posLimit = Number(client?.small_case_pos_limit ?? '25000.00');
+  const emiLimit = Number(client?.small_case_emi_limit ?? '5000.00');
+  const mode = client?.small_case_rule_mode ?? 'AND';
+  const pos = Number(c.principal_outstanding);
+  const emi = Number(c.emi_amount);
+  const posOk = posLimit > 0 ? pos <= posLimit : true;
+  const emiOk = emiLimit > 0 ? emi <= emiLimit : true;
+  if (mode === 'OR') return (posLimit > 0 && pos <= posLimit) || (emiLimit > 0 && emi <= emiLimit);
+  return posOk && emiOk;
+}
+
 // ---------------------------------------------------------------------------
 // Helpers: Password & Exact Decimal Addition (Paise BigInt)
 // ---------------------------------------------------------------------------
@@ -916,6 +1015,8 @@ export const store = {
   nextBucketRuleId: 1,
   nextTargetId: 1,
   nextSessionId: 1,
+  nextCallSessionId: 1,
+  nextWorkSessionId: 1,
   nextAuditId: 1,
 
   organizations: [
@@ -942,6 +1043,10 @@ export const store = {
       status: 'ACTIVE',
       transfer_requires_management_approval: false,
       confirm_word_case_threshold: 100,
+      small_case_pos_limit: '25000.00',
+      small_case_emi_limit: '5000.00',
+      small_case_rule_mode: 'AND',
+      expected_master_headers: null,
       created_at: nowIso(),
       updated_at: nowIso(),
     },
@@ -956,6 +1061,10 @@ export const store = {
       status: 'ACTIVE',
       transfer_requires_management_approval: false,
       confirm_word_case_threshold: 100,
+      small_case_pos_limit: '20000.00',
+      small_case_emi_limit: '4500.00',
+      small_case_rule_mode: 'AND',
+      expected_master_headers: null,
       created_at: nowIso(),
       updated_at: nowIso(),
     },
@@ -970,6 +1079,10 @@ export const store = {
       status: 'ACTIVE',
       transfer_requires_management_approval: true,
       confirm_word_case_threshold: 100,
+      small_case_pos_limit: '30000.00',
+      small_case_emi_limit: '6000.00',
+      small_case_rule_mode: 'OR',
+      expected_master_headers: null,
       created_at: nowIso(),
       updated_at: nowIso(),
     },
@@ -1137,6 +1250,8 @@ export const store = {
   notifications: [] as NotificationRecord[],
   clientBucketRules: [] as ClientBucketRuleRecord[],
   monthlyTargets: [] as MonthlyTargetRecord[],
+  callSessions: [] as CaseCallSessionRecord[],
+  workSessions: [] as UserWorkSessionRecord[],
   sessions: new Map<string, SessionRecord>(),
   auditLogs: [] as AuditRecord[],
   idempotencyStore: new Map<string, IdempotencyRecord>(),
@@ -1384,8 +1499,13 @@ function seedDemoCases() {
     const mobile = `98${String(26000000 + i * 419 + Math.floor(rnd() * 80)).padStart(8, '0')}`;
     const city = weightedCities[Math.floor(rnd() * weightedCities.length)];
     const bucket = weightedBuckets[Math.floor(rnd() * weightedBuckets.length)];
-    const emiNum = Math.round((4500 + rnd() * 22000) / 100) * 100;
-    const posNum = Math.round((45000 + rnd() * 850000) / 100) * 100;
+    const isSmallTierSeed = i % 4 === 0;
+    const emiNum = isSmallTierSeed
+      ? Math.round((1800 + rnd() * 3000) / 100) * 100
+      : Math.round((5200 + rnd() * 21000) / 100) * 100;
+    const posNum = isSmallTierSeed
+      ? Math.round((6500 + rnd() * 18000) / 100) * 100
+      : Math.round((32000 + rnd() * 850000) / 100) * 100;
     const bccNum = Math.round((emiNum * 0.12) / 10) * 10;
     const penalNum = Math.round((posNum * 0.025) / 10) * 10;
     const fcNum = posNum + bccNum + penalNum;
@@ -1419,20 +1539,66 @@ function seedDemoCases() {
     const ref2Name = i % 7 === 0 ? null : `${firstNames[(i + 9) % firstNames.length]} ${lastNames[(i * 4 + 2) % lastNames.length]}`;
     const ref2Mobile = i % 7 === 0 ? null : `96${String(31000000 + i * 523 + Math.floor(rnd() * 70)).padStart(8, '0')}`;
 
+    const products = ['Two Wheeler Loan', 'Personal Loan', 'Auto Loan', 'Business Loan', 'Consumer Durable'];
+    const vehicles = ['Honda Activa 6G', 'Bajaj Pulsar 150', 'Maruti Swift VXI', 'Hero Splendor Plus', 'Hyundai i20'];
+    const dpdVal = bucket === 'B0' ? 12 : bucket === 'B1' ? 38 : bucket === 'B2' ? 67 : bucket === 'B3' ? 98 : 135;
+    const productType = products[i % products.length];
+    const isVehicle = productType.includes('Wheeler') || productType.includes('Auto');
+
     const caseRec: CaseRecord = {
       id: caseId,
       organization_id: 1,
       client_id: clientId,
       agreement_id: agreementId,
       customer_name: customerName,
+      father_or_spouse_name: `S/o ${firstNames[(i + 3) % firstNames.length]} ${lastNames[(i * 3) % lastNames.length]}`,
       mobile_number: mobile,
+      alternate_mobile: i % 3 === 0 ? `95${String(12000000 + i * 211).padStart(8, '0')}` : null,
+      email: i % 4 === 0 ? `${customerName.toLowerCase().replace(/\s+/g, '.')}@example.in` : null,
       ref1_name: ref1Name,
       ref1_mobile: ref1Mobile,
       ref2_name: ref2Name,
       ref2_mobile: ref2Mobile,
+      co_borrower_name: i % 5 === 0 ? `${firstNames[(i + 2) % firstNames.length]} ${lastNames[(i * 3) % lastNames.length]}` : null,
+      co_borrower_mobile: i % 5 === 0 ? `94${String(18000000 + i * 193).padStart(8, '0')}` : null,
+      guarantor_name: null,
+      guarantor_mobile: null,
       city,
       state: inferStateFromCity(city),
+      current_address: `Ward ${(i % 24) + 1}, Sector ${((i * 3) % 9) + 1}, Near Main Market, ${city}`,
+      permanent_address: i % 3 === 0 ? `Gram Post ${city} Tehsil, ${inferStateFromCity(city)}` : null,
+      office_address: i % 4 === 0 ? `Industrial Area Phase ${(i % 3) + 1}, ${city}` : null,
+      pincode: String(452001 + (i % 89)),
+      landmark: i % 2 === 0 ? `Opp. City Hospital` : null,
+      employer_name: i % 3 === 0 ? 'Self Employed / Kirana Store' : 'Private Ltd Service',
       bucket,
+      product_type: productType,
+      branch_name: `${city} Main Hub`,
+      sanctioned_loan_amount: (posNum * 1.45).toFixed(2),
+      tenure_months: 24 + (i % 3) * 12,
+      emi_paid_count: 4 + (i % 10),
+      emi_pending_count: 1 + (i % 6),
+      dpd_days: dpdVal,
+      emi_due_day: ((i * 5) % 25) + 1,
+      overdue_amount: (emiNum * (1 + (i % 3))).toFixed(2),
+      disbursal_date: '2025-06-15',
+      first_emi_date: '2025-07-10',
+      maturity_date: '2027-06-10',
+      nach_status: i % 2 === 0 ? 'BOUNCED_INSUFFICIENT_FUNDS' : 'PENDING_PRESENTATION',
+      last_bank_payment_date: i % 3 === 0 ? '2026-10-10' : null,
+      last_bank_payment_amount: i % 3 === 0 ? emiNum.toFixed(2) : null,
+      allocation_month: '2026-12',
+      asset_description: isVehicle ? vehicles[i % vehicles.length] : null,
+      registration_number: isVehicle ? `MP09CD${String(1100 + i).slice(-4)}` : null,
+      engine_number: isVehicle ? `ENG${String(884200 + i)}` : null,
+      chassis_number: isVehicle ? `CHS${String(991000 + i)}` : null,
+      extra_attributes_json: {
+        Zone: city === 'Bhopal' || city === 'Indore' ? 'Central Zone' : 'West Zone',
+        Dealer_Name: `${city} Motors & Finserve`,
+        RM_Name: 'Vikram Deshpande',
+      },
+      missing_columns_json: i % 9 === 0 ? ['guarantor_name', 'permanent_address'] : null,
+      last_enriched_at: null,
       emi_amount: emiNum.toFixed(2),
       principal_outstanding: posNum.toFixed(2),
       bcc_pending: bccNum.toFixed(2),

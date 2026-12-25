@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Edit3, MessageSquarePlus, Phone, Save, Send, X } from 'lucide-react';
+import { Clock, Edit3, Eye, MessageSquarePlus, Phone, Save, Send, X } from 'lucide-react';
 import { ApiRequestError, apiRequest } from '../../lib/api';
 import {
   buildTelHref,
@@ -18,6 +18,17 @@ import {
 import type { CaseFeedbackRecord, CaseRecord } from '../../types/domain';
 import { Button } from '../ui/Button';
 import { useToast } from '../ui/Toast';
+
+function isPhoneMaskedVal(val: string | null | undefined): boolean {
+  return Boolean(val && (val.includes('X') || val.includes('*')));
+}
+
+function formatCallElapsed(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}m ${String(r).padStart(2, '0')}s`;
+}
 
 function suggestTomorrowFollowUpLocal(): string {
   const tomorrow = new Date(Date.now() + 86400000);
@@ -60,12 +71,20 @@ export function StructuredFeedbackForm({
   const [ref2Mobile, setRef2Mobile] = useState(caseRecord.ref2_mobile ?? '');
   const [savingContacts, setSavingContacts] = useState(false);
 
+  // Reveal-to-Dial call timer state
+  const [revealedPhones, setRevealedPhones] = useState<Record<string, string>>({});
+  const [revealingSlot, setRevealingSlot] = useState<string | null>(null);
+  const [activeCallStartedAt, setActiveCallStartedAt] = useState<string | null>(null);
+  const [callElapsedSec, setCallElapsedSec] = useState(0);
+
   // Main disposition
   const [availability, setAvailability] = useState<string>('Yes');
   const [standardFeedback, setStandardFeedback] = useState<string>('CB');
   const [nonContactableReason, setNonContactableReason] = useState<string>('');
   const [detailedFeedback, setDetailedFeedback] = useState<string>('');
   const [feedbackType, setFeedbackType] = useState<string>('Hold');
+  const [releaseReasons, setReleaseReasons] = useState<Array<{ id: number; label: string }>>([]);
+  const [releaseReasonId, setReleaseReasonId] = useState<string>('');
   const [followUp, setFollowUp] = useState<string>('');
 
   // REF 1 disposition
@@ -83,9 +102,27 @@ export function StructuredFeedbackForm({
   const [submitting, setSubmitting] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
+  useEffect(() => {
+    let active = true;
+    apiRequest<Array<{ id: number; label: string }>>('/release-reasons')
+      .then((res) => {
+        if (!active) return;
+        const list = Array.isArray(res.data) ? res.data : [];
+        setReleaseReasons(list);
+        if (list.length > 0) setReleaseReasonId((prev) => prev || String(list[0].id));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Sync REF inputs whenever selected case changes
   useEffect(() => {
     setEditingContacts(false);
+    setRevealedPhones({});
+    setActiveCallStartedAt(null);
+    setCallElapsedSec(0);
     setRef1Name(caseRecord.ref1_name ?? '');
     setRef1Mobile(caseRecord.ref1_mobile ?? '');
     setRef2Name(caseRecord.ref2_name ?? '');
@@ -107,16 +144,63 @@ export function StructuredFeedbackForm({
     setFieldErrors({});
   }, [caseRecord.id, caseRecord.ref1_name, caseRecord.ref1_mobile, caseRecord.ref2_name, caseRecord.ref2_mobile]);
 
+  useEffect(() => {
+    if (!activeCallStartedAt) {
+      setCallElapsedSec(0);
+      return;
+    }
+    const tick = () => {
+      setCallElapsedSec(Math.max(0, Math.floor((Date.now() - Date.parse(activeCallStartedAt)) / 1000)));
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [activeCallStartedAt]);
+
+  const handleRevealPhone = async (slot: 'MAIN' | 'REF1' | 'REF2') => {
+    setRevealingSlot(slot);
+    try {
+      const res = await apiRequest<{ phone_number: string; started_at: string }>(
+        `/cases/${caseRecord.id}/reveal-phone`,
+        { method: 'POST', body: { slot } }
+      );
+      setRevealedPhones((prev) => ({ ...prev, [slot]: res.data.phone_number }));
+      setActiveCallStartedAt(res.data.started_at);
+      window.dispatchEvent(new CustomEvent('mahavtaar:work-mode-refresh'));
+      pushToast({
+        kind: 'info',
+        title: `Number revealed (${slot}) · Call timer started`,
+        message: 'Submit feedback once the call completes to record exact call duration.',
+      });
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Could not reveal number',
+        message: err instanceof Error ? err.message : 'Unable to reveal number.',
+      });
+    } finally {
+      setRevealingSlot(null);
+    }
+  };
+
   const mustProvideRefs = requiresRefFeedback(standardFeedback);
   const mustProvideMainNcReason = requiresNonContactableReason(standardFeedback);
   const mustProvideRef1NcReason = requiresNonContactableReason(ref1StandardFeedback);
   const mustProvideRef2NcReason = requiresNonContactableReason(ref2StandardFeedback);
 
-  const mainTelHref = buildTelHref(caseRecord.mobile_number);
-  const mainWaHref = buildWhatsAppHref(caseRecord);
-  const mainWaCheck = canSendWhatsAppReminder(caseRecord);
-  const ref1TelHref = buildTelHref(caseRecord.ref1_mobile);
-  const ref2TelHref = buildTelHref(caseRecord.ref2_mobile);
+  const mainMobileDisplay = revealedPhones.MAIN ?? caseRecord.mobile_number;
+  const ref1MobileDisplay = revealedPhones.REF1 ?? caseRecord.ref1_mobile;
+  const ref2MobileDisplay = revealedPhones.REF2 ?? caseRecord.ref2_mobile;
+  const mainMasked = isPhoneMaskedVal(mainMobileDisplay);
+  const ref1Masked = isPhoneMaskedVal(ref1MobileDisplay);
+  const ref2Masked = isPhoneMaskedVal(ref2MobileDisplay);
+
+  const mainTelHref = mainMasked ? null : buildTelHref(mainMobileDisplay);
+  const waCase = { ...caseRecord, mobile_number: mainMobileDisplay };
+  const mainWaHref = mainMasked ? null : buildWhatsAppHref(waCase);
+  const mainWaCheck = canSendWhatsAppReminder(waCase);
+  const ref1TelHref = ref1Masked ? null : buildTelHref(ref1MobileDisplay);
+  const ref2TelHref = ref2Masked ? null : buildTelHref(ref2MobileDisplay);
 
   const handleSaveContacts = async () => {
     const clean1 = ref1Mobile.replace(/\D+/g, '');
@@ -209,6 +293,7 @@ export function StructuredFeedbackForm({
         non_contactable_reason: mustProvideMainNcReason ? nonContactableReason : null,
         detailed_feedback: detailedFeedback.trim(),
         feedback_type: feedbackType,
+        release_reason_id: feedbackType === 'Release' && releaseReasonId ? Number(releaseReasonId) : undefined,
         next_follow_up_at: followUp ? new Date(followUp).toISOString() : null,
         ref1_availability: ref1Included ? ref1Availability : null,
         ref1_standard_feedback: ref1Included ? ref1StandardFeedback : null,
@@ -250,6 +335,9 @@ export function StructuredFeedbackForm({
         });
       }
 
+      setActiveCallStartedAt(null);
+      setCallElapsedSec(0);
+      window.dispatchEvent(new CustomEvent('mahavtaar:work-mode-refresh'));
       setDetailedFeedback('');
       setFollowUp('');
       setRef1DetailedFeedback('');
@@ -281,8 +369,14 @@ export function StructuredFeedbackForm({
       {showContactDirectory && (
         <div className="p-3.5 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-surface)] flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[12px] font-semibold text-[var(--text-muted)]">
-              3-Number Contact Directory (Main · REF 1 · REF 2)
+            <span className="text-[12px] font-semibold text-[var(--text-muted)] flex items-center gap-2">
+              <span>3-Number Contact Directory (Main · REF 1 · REF 2)</span>
+              {activeCallStartedAt && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)] text-[11px] font-mono">
+                  <Clock className="w-3 h-3 animate-pulse" />
+                  Live Call {formatCallElapsed(callElapsedSec)}
+                </span>
+              )}
             </span>
             {canEditContacts && !editingContacts && (
               <Button
@@ -304,34 +398,51 @@ export function StructuredFeedbackForm({
                 <div>
                   <div className="text-[11px] font-semibold text-[var(--text-muted)]">MAIN CUSTOMER</div>
                   <div className="font-semibold text-[var(--text-primary)] truncate">{caseRecord.customer_name}</div>
-                  <div className="font-mono tabular-nums text-[var(--text-secondary)]">+91 {caseRecord.mobile_number}</div>
+                  <div className="font-mono tabular-nums text-[var(--text-secondary)]">+91 {mainMobileDisplay}</div>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  {mainTelHref && (
-                    <a
-                      href={mainTelHref}
-                      className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {mainMasked ? (
+                    <button
+                      type="button"
+                      disabled={revealingSlot === 'MAIN'}
+                      onClick={() => void handleRevealPhone('MAIN')}
+                      className="focus-ring inline-flex items-center gap-1 px-2.5 py-1 rounded-[5px] bg-[var(--brand-primary)] text-[var(--brand-on-primary)] text-[11px] font-medium cursor-pointer"
                     >
-                      <Phone className="w-3 h-3" aria-hidden="true" /> Call
-                    </a>
-                  )}
-                  {mainWaHref ? (
-                    <a
-                      href={mainWaHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      title="Open pre-filled WhatsApp payment reminder"
-                      className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
-                    >
-                      <Send className="w-3 h-3" aria-hidden="true" /> WA Reminder
-                    </a>
+                      <Eye className="w-3 h-3" aria-hidden="true" />
+                      {revealingSlot === 'MAIN' ? 'Revealing…' : 'Reveal & Dial'}
+                    </button>
                   ) : (
-                    <span
-                      title={mainWaCheck.reason ?? 'WhatsApp unavailable'}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-subtle)] text-[11px] text-[var(--text-muted)] opacity-60 cursor-not-allowed"
-                    >
-                      <Send className="w-3 h-3" aria-hidden="true" /> WA Off
-                    </span>
+                    <>
+                      {mainTelHref && (
+                        <a
+                          href={mainTelHref}
+                          onClick={() => {
+                            if (!activeCallStartedAt) void handleRevealPhone('MAIN');
+                          }}
+                          className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                        >
+                          <Phone className="w-3 h-3" aria-hidden="true" /> Call
+                        </a>
+                      )}
+                      {mainWaHref ? (
+                        <a
+                          href={mainWaHref}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Open pre-filled WhatsApp payment reminder"
+                          className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                        >
+                          <Send className="w-3 h-3" aria-hidden="true" /> WA Reminder
+                        </a>
+                      ) : (
+                        <span
+                          title={mainWaCheck.reason ?? 'WhatsApp unavailable'}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-subtle)] text-[11px] text-[var(--text-muted)] opacity-60 cursor-not-allowed"
+                        >
+                          <Send className="w-3 h-3" aria-hidden="true" /> WA Off
+                        </span>
+                      )}
+                    </>
                   )}
                 </div>
               </div>
@@ -344,18 +455,29 @@ export function StructuredFeedbackForm({
                     {caseRecord.ref1_name || 'Not recorded'}
                   </div>
                   <div className="font-mono tabular-nums text-[var(--text-secondary)]">
-                    {caseRecord.ref1_mobile ? `+91 ${caseRecord.ref1_mobile}` : 'No mobile'}
+                    {ref1MobileDisplay ? `+91 ${ref1MobileDisplay}` : 'No mobile'}
                   </div>
                 </div>
-                {ref1TelHref ? (
-                  <div className="flex items-center gap-1.5">
-                    <a
-                      href={ref1TelHref}
-                      className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                {ref1MobileDisplay ? (
+                  ref1Masked ? (
+                    <button
+                      type="button"
+                      disabled={revealingSlot === 'REF1'}
+                      onClick={() => void handleRevealPhone('REF1')}
+                      className="focus-ring self-start inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--brand-primary)] text-[var(--brand-primary)] text-[11px] font-medium cursor-pointer"
                     >
-                      <Phone className="w-3 h-3" aria-hidden="true" /> Call
-                    </a>
-                  </div>
+                      <Eye className="w-3 h-3" /> {revealingSlot === 'REF1' ? '…' : 'Reveal & Dial'}
+                    </button>
+                  ) : ref1TelHref ? (
+                    <div className="flex items-center gap-1.5">
+                      <a
+                        href={ref1TelHref}
+                        className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                      >
+                        <Phone className="w-3 h-3" aria-hidden="true" /> Call
+                      </a>
+                    </div>
+                  ) : null
                 ) : (
                   <span className="text-[11px] text-[var(--text-muted)]">Use Edit REF to add</span>
                 )}
@@ -369,18 +491,29 @@ export function StructuredFeedbackForm({
                     {caseRecord.ref2_name || 'Not recorded'}
                   </div>
                   <div className="font-mono tabular-nums text-[var(--text-secondary)]">
-                    {caseRecord.ref2_mobile ? `+91 ${caseRecord.ref2_mobile}` : 'No mobile'}
+                    {ref2MobileDisplay ? `+91 ${ref2MobileDisplay}` : 'No mobile'}
                   </div>
                 </div>
-                {ref2TelHref ? (
-                  <div className="flex items-center gap-1.5">
-                    <a
-                      href={ref2TelHref}
-                      className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                {ref2MobileDisplay ? (
+                  ref2Masked ? (
+                    <button
+                      type="button"
+                      disabled={revealingSlot === 'REF2'}
+                      onClick={() => void handleRevealPhone('REF2')}
+                      className="focus-ring self-start inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--brand-primary)] text-[var(--brand-primary)] text-[11px] font-medium cursor-pointer"
                     >
-                      <Phone className="w-3 h-3" aria-hidden="true" /> Call
-                    </a>
-                  </div>
+                      <Eye className="w-3 h-3" /> {revealingSlot === 'REF2' ? '…' : 'Reveal & Dial'}
+                    </button>
+                  ) : ref2TelHref ? (
+                    <div className="flex items-center gap-1.5">
+                      <a
+                        href={ref2TelHref}
+                        className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                      >
+                        <Phone className="w-3 h-3" aria-hidden="true" /> Call
+                      </a>
+                    </div>
+                  ) : null
                 ) : (
                   <span className="text-[11px] text-[var(--text-muted)]">Use Edit REF to add</span>
                 )}
@@ -568,8 +701,34 @@ export function StructuredFeedbackForm({
         </div>
 
         {feedbackType === 'Release' && (
-          <div className="px-3 py-2 rounded-[6px] bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)] text-[12px]">
-            Selecting <strong>Type = Release</strong> will automatically open a Pending Release Request for Management review if this case is ACTIVE, assigned, and unlocked.
+          <div className="p-3 rounded-[8px] border border-[var(--status-warn-fg)]/30 bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)] text-[12px] flex flex-col gap-2">
+            <div className="font-semibold">
+              Release to Company Pool · केस को कंपनी पूल में वापस भेजें
+            </div>
+            <div>
+              <strong>Type = Release</strong> चुनने से यह case Company Pool में वापस जाएगा (जब आप इस पर आगे काम नहीं कर सकते)। Management approval के बाद यह आपकी list से हटेगा। कृपया सही <strong>Release Reason</strong> चुनें:
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor={`fb-rel-reason-${caseRecord.id}`} className="font-medium shrink-0">
+                Release Reason:
+              </label>
+              <select
+                id={`fb-rel-reason-${caseRecord.id}`}
+                value={releaseReasonId}
+                onChange={(e) => setReleaseReasonId(e.target.value)}
+                className="focus-ring min-h-[34px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-strong)] flex-1 min-w-[220px]"
+              >
+                {releaseReasons.length === 0 ? (
+                  <option value="">Standard Telecalling Release</option>
+                ) : (
+                  releaseReasons.map((r) => (
+                    <option key={r.id} value={String(r.id)}>
+                      {r.label}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
           </div>
         )}
         {feedbackType === 'Paid' && (

@@ -9,6 +9,8 @@ import {
   CheckCheck,
   ChevronLeft,
   ChevronRight,
+  Clock,
+  Coffee,
   Component,
   FileBarChart2,
   FileClock,
@@ -22,7 +24,9 @@ import {
   Monitor,
   Moon,
   MoreHorizontal,
+  PauseCircle,
   PhoneCall,
+  PlayCircle,
   Search,
   Shuffle,
   Sun,
@@ -37,8 +41,9 @@ import { useAuth } from '../../context/AuthContext';
 import { useTheme } from '../../context/ThemeContext';
 import { apiRequest } from '../../lib/api';
 import { formatRelativeTime, getInitials } from '../../lib/format';
-import type { NotificationRecord, QueueCounts } from '../../types/domain';
+import type { NotificationRecord, QueueCounts, WorkModeResponse, WorkStateCode } from '../../types/domain';
 import { BrandSpectrumBar, MahavtaarLogo } from '../brand/MahavtaarLogo';
+import { PageGuideButton } from '../ui/PageGuide';
 import { CommandPalette } from './CommandPalette';
 
 interface NavItem {
@@ -54,6 +59,15 @@ interface NavGroup {
 }
 
 const SIDEBAR_STORAGE_KEY = 'mahavtaar_sidebar_collapsed';
+const IDLE_THRESHOLD_MS = 5 * 60 * 1000;
+
+function formatCompactHMS(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
 
 export function AppShell({ children }: { children: ReactNode }) {
   const { user, organization, authorizedClients, selectedClientId, setSelectedClientId, logout } =
@@ -75,6 +89,14 @@ export function AppShell({ children }: { children: ReactNode }) {
     unattributed_payments: 0,
     reassigned_paid_cases: 0,
   });
+
+  // Work Mode (Working / Break / Idle)
+  const [workMode, setWorkMode] = useState<WorkModeResponse | null>(null);
+  const [workMenuOpen, setWorkMenuOpen] = useState(false);
+  const [breakReason, setBreakReason] = useState('Tea / Short Break');
+  const [workBusy, setWorkBusy] = useState(false);
+  const workMenuRef = useRef<HTMLDivElement | null>(null);
+  const lastActivityAtRef = useRef<number>(Date.now());
 
   // Notification Bell state
   const [notifOpen, setNotifOpen] = useState(false);
@@ -108,19 +130,77 @@ export function AppShell({ children }: { children: ReactNode }) {
     }
   }, [user]);
 
+  const refreshWorkMode = useCallback(async () => {
+    if (!user) return;
+    try {
+      const res = await apiRequest<WorkModeResponse>('/work-mode');
+      setWorkMode(res.data);
+    } catch {
+      // Non-fatal
+    }
+  }, [user]);
+
+  const setWorkState = useCallback(
+    async (nextState: WorkStateCode, reason?: string, heartbeat = false) => {
+      if (!user) return;
+      if (!heartbeat) setWorkBusy(true);
+      try {
+        await apiRequest('/work-mode', {
+          method: 'POST',
+          body: { state: nextState, reason: reason?.trim() || undefined, heartbeat },
+        });
+        await refreshWorkMode();
+        if (!heartbeat) {
+          setWorkMenuOpen(false);
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        if (!heartbeat) setWorkBusy(false);
+      }
+    },
+    [user, refreshWorkMode]
+  );
+
   useEffect(() => {
     refreshQueueCounts();
     refreshNotifications();
-  }, [refreshQueueCounts, refreshNotifications, location.pathname]);
+    refreshWorkMode();
+  }, [refreshQueueCounts, refreshNotifications, refreshWorkMode, location.pathname]);
 
   useEffect(() => {
     const onUpdated = () => {
       refreshQueueCounts();
       refreshNotifications();
     };
+    const onWorkRefresh = () => {
+      lastActivityAtRef.current = Date.now();
+      refreshWorkMode();
+    };
     window.addEventListener('mahavtaar:queues-updated', onUpdated);
-    return () => window.removeEventListener('mahavtaar:queues-updated', onUpdated);
-  }, [refreshQueueCounts, refreshNotifications]);
+    window.addEventListener('mahavtaar:work-mode-refresh', onWorkRefresh);
+    return () => {
+      window.removeEventListener('mahavtaar:queues-updated', onUpdated);
+      window.removeEventListener('mahavtaar:work-mode-refresh', onWorkRefresh);
+    };
+  }, [refreshQueueCounts, refreshNotifications, refreshWorkMode]);
+
+  useEffect(() => {
+    if (!user) return;
+    const markActivity = () => {
+      lastActivityAtRef.current = Date.now();
+    };
+    window.addEventListener('mousemove', markActivity, { passive: true });
+    window.addEventListener('keydown', markActivity, { passive: true });
+    window.addEventListener('mousedown', markActivity, { passive: true });
+    window.addEventListener('touchstart', markActivity, { passive: true });
+    return () => {
+      window.removeEventListener('mousemove', markActivity);
+      window.removeEventListener('keydown', markActivity);
+      window.removeEventListener('mousedown', markActivity);
+      window.removeEventListener('touchstart', markActivity);
+    };
+  }, [user]);
 
   useEffect(() => {
     if (!user) return;
@@ -128,19 +208,32 @@ export function AppShell({ children }: { children: ReactNode }) {
       if (document.visibilityState === 'visible') {
         refreshNotifications();
       }
+      const currentState = workMode?.state ?? 'WORKING';
+      const inactiveMs = Date.now() - lastActivityAtRef.current;
+      if (currentState === 'WORKING' && inactiveMs >= IDLE_THRESHOLD_MS) {
+        void setWorkState('IDLE', 'Auto-Idle after 5 min inactivity');
+      } else {
+        void setWorkState(currentState, undefined, true);
+      }
     }, 30000);
     return () => window.clearInterval(timer);
-  }, [user, refreshNotifications]);
+  }, [user, workMode?.state, refreshNotifications, setWorkState]);
 
   useEffect(() => {
-    if (!notifOpen) return;
+    if (!notifOpen && !workMenuOpen) return;
     const handleOutside = (e: MouseEvent) => {
       if (notifContainerRef.current && !notifContainerRef.current.contains(e.target as Node)) {
         setNotifOpen(false);
       }
+      if (workMenuRef.current && !workMenuRef.current.contains(e.target as Node)) {
+        setWorkMenuOpen(false);
+      }
     };
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setNotifOpen(false);
+      if (e.key === 'Escape') {
+        setNotifOpen(false);
+        setWorkMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', handleOutside);
     window.addEventListener('keydown', handleEsc);
@@ -148,7 +241,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       document.removeEventListener('mousedown', handleOutside);
       window.removeEventListener('keydown', handleEsc);
     };
-  }, [notifOpen]);
+  }, [notifOpen, workMenuOpen]);
 
   useEffect(() => {
     localStorage.setItem(SIDEBAR_STORAGE_KEY, collapsed ? '1' : '0');
@@ -178,28 +271,22 @@ export function AppShell({ children }: { children: ReactNode }) {
         {
           heading: 'Daily Work',
           items: [
-            { to: '/', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
-            { to: '/cases', label: 'Cases', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
+            { to: '/', label: 'Overview & Pivot', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
+            { to: '/cases', label: 'Cases 360°', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
             {
               to: '/telecalling',
-              label: 'Telecalling',
+              label: 'Telecalling & Activity',
               icon: <PhoneCall className="w-4 h-4 shrink-0" />,
             },
             {
               to: '/releases',
               label: 'Releases & Pool',
               icon: <UploadCloud className="w-4 h-4 shrink-0" />,
-              badge: queueCounts.pending_releases,
-            },
-            {
-              to: '/releases?tab=ready',
-              label: 'Ready to Assign',
-              icon: <Layers className="w-4 h-4 shrink-0" />,
-              badge: queueCounts.ready_to_assign,
+              badge: queueCounts.pending_releases + queueCounts.ready_to_assign,
             },
             {
               to: '/allocation',
-              label: 'Allocation',
+              label: 'Allocation & Ledger',
               icon: <Shuffle className="w-4 h-4 shrink-0" />,
             },
             {
@@ -227,7 +314,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             },
             {
               to: '/imports',
-              label: 'Master Imports',
+              label: 'Imports & Enrich',
               icon: <Upload className="w-4 h-4 shrink-0" />,
             },
             {
@@ -241,23 +328,13 @@ export function AppShell({ children }: { children: ReactNode }) {
           heading: 'Admin',
           items: [
             {
-              to: '/allocation?view=ledger',
-              label: 'Date-Wise Ledger',
-              icon: <CalendarDays className="w-4 h-4 shrink-0" />,
-            },
-            {
               to: '/ownership-ledger',
               label: 'Ownership Ledger',
               icon: <History className="w-4 h-4 shrink-0" />,
             },
-            { to: '/clients', label: 'Clients', icon: <Building2 className="w-4 h-4 shrink-0" /> },
+            { to: '/clients', label: 'Clients & Rules', icon: <Building2 className="w-4 h-4 shrink-0" /> },
             { to: '/employees', label: 'Employees', icon: <Users className="w-4 h-4 shrink-0" /> },
             { to: '/audit', label: 'Audit Log', icon: <FileClock className="w-4 h-4 shrink-0" /> },
-            {
-              to: '/design-system',
-              label: 'Design System',
-              icon: <Component className="w-4 h-4 shrink-0" />,
-            },
           ],
         },
       ];
@@ -659,6 +736,134 @@ export function AppShell({ children }: { children: ReactNode }) {
               </span>
             )}
 
+            <PageGuideButton pathname={location.pathname} role={user?.role} />
+
+            {/* Working / Break / Idle Mode Control */}
+            {workMode && (
+              <div ref={workMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setWorkMenuOpen((o) => !o)}
+                  aria-expanded={workMenuOpen}
+                  title="Switch between Working and Break modes (5-min inactivity triggers Auto-Idle)"
+                  className={`focus-ring min-h-[36px] px-2.5 py-1 inline-flex items-center gap-1.5 rounded-[8px] border text-[12px] font-medium cursor-pointer transition-colors ${
+                    workMode.state === 'WORKING'
+                      ? 'border-[var(--status-ok-fg)]/35 bg-[var(--status-ok-bg)]/45 text-[var(--status-ok-fg)]'
+                      : workMode.state === 'ON_BREAK'
+                        ? 'border-[var(--status-warn-fg)]/45 bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)]'
+                        : 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {workMode.state === 'WORKING' ? (
+                    <PlayCircle className="w-3.5 h-3.5 shrink-0" />
+                  ) : workMode.state === 'ON_BREAK' ? (
+                    <Coffee className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {workMode.state === 'WORKING'
+                      ? `Working · ${formatCompactHMS(workMode.today.working_seconds)}`
+                      : workMode.state === 'ON_BREAK'
+                        ? `On Break · ${formatCompactHMS(workMode.today.break_seconds)}`
+                        : `Idle · ${formatCompactHMS(workMode.today.idle_seconds)}`}
+                  </span>
+                </button>
+
+                {workMenuOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Work Mode & Break Controls"
+                    style={{ boxShadow: 'var(--shadow-overlay)' }}
+                    className="absolute right-0 mt-1.5 w-[310px] max-w-[calc(100vw-24px)] z-50 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-surface)] p-3.5 flex flex-col gap-3"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-[12.5px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-[var(--brand-primary)]" />
+                        Today&apos;s Activity &amp; Break Tracker
+                      </span>
+                      <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                        {workMode.state}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1.5 text-center text-[11px]">
+                      <div className="p-2 rounded bg-[var(--status-ok-bg)]/40 text-[var(--status-ok-fg)]">
+                        <div className="opacity-80">Working</div>
+                        <div className="font-bold tabular-nums">{formatCompactHMS(workMode.today.working_seconds)}</div>
+                      </div>
+                      <div className="p-2 rounded bg-[var(--status-warn-bg)]/50 text-[var(--status-warn-fg)]">
+                        <div className="opacity-80">Break</div>
+                        <div className="font-bold tabular-nums">{formatCompactHMS(workMode.today.break_seconds)}</div>
+                      </div>
+                      <div className="p-2 rounded bg-[var(--bg-canvas)] text-[var(--text-secondary)] border border-[var(--border-default)]">
+                        <div className="opacity-80">Idle</div>
+                        <div className="font-bold tabular-nums">{formatCompactHMS(workMode.today.idle_seconds)}</div>
+                      </div>
+                    </div>
+
+                    <div className="text-[11px] text-[var(--text-muted)] flex justify-between px-0.5">
+                      <span>Calls Revealed: <strong className="text-[var(--text-primary)]">{workMode.today.calls_revealed_today}</strong></span>
+                      <span>Feedbacks: <strong className="text-[var(--text-primary)]">{workMode.today.feedback_submitted_today}</strong></span>
+                    </div>
+
+                    {workMode.state === 'WORKING' ? (
+                      <div className="flex flex-col gap-2 pt-2 border-t border-[var(--border-default)]">
+                        <label htmlFor="work-break-reason" className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                          Start Scheduled Break (pauses call gap timer)
+                        </label>
+                        <div className="flex flex-wrap gap-1">
+                          {['Tea / Water', 'Lunch Break', 'Team Briefing', 'Personal'].map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() => setBreakReason(preset)}
+                              className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer ${
+                                breakReason === preset
+                                  ? 'border-[var(--brand-primary)] bg-[var(--brand-tint)] text-[var(--brand-primary)] font-medium'
+                                  : 'border-[var(--border-default)] bg-[var(--bg-canvas)] text-[var(--text-secondary)]'
+                              }`}
+                            >
+                              {preset}
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          id="work-break-reason"
+                          value={breakReason}
+                          onChange={(e) => setBreakReason(e.target.value)}
+                          placeholder="Break reason…"
+                          className="focus-ring w-full px-2.5 py-1.5 text-[12px] rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)]"
+                        />
+                        <button
+                          type="button"
+                          disabled={workBusy}
+                          onClick={() => void setWorkState('ON_BREAK', breakReason)}
+                          className="focus-ring w-full py-1.5 px-3 rounded-[6px] bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)] text-[12px] font-semibold cursor-pointer"
+                        >
+                          {workBusy ? 'Updating…' : 'Switch to On Break'}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="pt-2 border-t border-[var(--border-default)] flex flex-col gap-2">
+                        <div className="text-[11.5px] text-[var(--text-secondary)]">
+                          Current reason: <strong>{workMode.current_session?.reason ?? 'Paused'}</strong>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={workBusy}
+                          onClick={() => void setWorkState('WORKING', 'Resumed work')}
+                          className="focus-ring w-full py-1.5 px-3 rounded-[6px] bg-[var(--brand-primary)] text-[var(--brand-on-primary)] text-[12px] font-semibold cursor-pointer"
+                        >
+                          {workBusy ? 'Resuming…' : 'Resume Working Mode'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Notification Center Bell */}
             <div ref={notifContainerRef} className="relative">
               <button
@@ -801,6 +1006,39 @@ export function AppShell({ children }: { children: ReactNode }) {
               <strong>Demo Organization:</strong> Synthetic portfolio data for testing.
             </span>
             <span className="hidden sm:inline opacity-85">Time zone: Asia/Kolkata (IST)</span>
+          </div>
+        )}
+
+        {/* Active Break / Auto-Idle Pause Strip */}
+        {workMode && workMode.state !== 'WORKING' && (
+          <div
+            style={{
+              backgroundColor: workMode.state === 'ON_BREAK' ? 'var(--status-warn-bg)' : 'var(--bg-subtle)',
+              color: workMode.state === 'ON_BREAK' ? 'var(--status-warn-fg)' : 'var(--text-primary)',
+              borderColor: 'var(--border-default)',
+            }}
+            className="px-4 sm:px-6 py-2 border-b text-[12.5px] flex flex-wrap items-center justify-between gap-2"
+          >
+            <span className="flex items-center gap-2">
+              {workMode.state === 'ON_BREAK' ? (
+                <Coffee className="w-4 h-4 shrink-0" />
+              ) : (
+                <PauseCircle className="w-4 h-4 shrink-0" />
+              )}
+              <span>
+                <strong>{workMode.state === 'ON_BREAK' ? 'You are On Break' : 'Idle Mode (No Activity)'}</strong>
+                {workMode.current_session?.reason ? ` — ${workMode.current_session.reason}` : ''}.
+                Break/Idle time is excluded from inter-call gap timing.
+              </span>
+            </span>
+            <button
+              type="button"
+              disabled={workBusy}
+              onClick={() => void setWorkState('WORKING', 'Resumed work')}
+              className="focus-ring px-3 py-1 rounded-[6px] bg-[var(--brand-primary)] text-[var(--brand-on-primary)] text-[12px] font-semibold cursor-pointer"
+            >
+              {workBusy ? 'Resuming…' : 'Resume Working'}
+            </button>
           </div>
         )}
 

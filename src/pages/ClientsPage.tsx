@@ -52,6 +52,9 @@ export function ClientsPage() {
   const [contactEmail, setContactEmail] = useState('');
   const [contactPhone, setContactPhone] = useState('');
   const [transferApproval, setTransferApproval] = useState(false);
+  const [smallCasePosLimit, setSmallCasePosLimit] = useState('25000');
+  const [smallCaseEmiLimit, setSmallCaseEmiLimit] = useState('3500');
+  const [smallCaseRuleMode, setSmallCaseRuleMode] = useState<'AND' | 'OR'>('AND');
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
 
@@ -120,6 +123,9 @@ export function ClientsPage() {
     setContactEmail('');
     setContactPhone('');
     setTransferApproval(false);
+    setSmallCasePosLimit('25000');
+    setSmallCaseEmiLimit('3500');
+    setSmallCaseRuleMode('AND');
     setFormErrors({});
     setDrawerOpen(true);
   };
@@ -132,6 +138,9 @@ export function ClientsPage() {
     setContactEmail(client.contact_email ?? '');
     setContactPhone(client.contact_phone ?? '');
     setTransferApproval(Boolean(client.transfer_requires_management_approval));
+    setSmallCasePosLimit(client.small_case_pos_limit ?? '25000');
+    setSmallCaseEmiLimit(client.small_case_emi_limit ?? '3500');
+    setSmallCaseRuleMode(client.small_case_rule_mode === 'OR' ? 'OR' : 'AND');
     setFormErrors({});
     setDrawerOpen(true);
   };
@@ -141,6 +150,8 @@ export function ClientsPage() {
     if (!isManagement) return;
     setFormErrors({});
     setSaving(true);
+    const posLimitClean = smallCasePosLimit.trim() || '25000';
+    const emiLimitClean = smallCaseEmiLimit.trim() || '3500';
     try {
       if (editingClient) {
         const res = await apiRequest<ClientRecord>(`/clients/${editingClient.id}`, {
@@ -151,6 +162,9 @@ export function ClientsPage() {
             contact_email: contactEmail.trim(),
             contact_phone: contactPhone.trim(),
             transfer_requires_management_approval: transferApproval,
+            small_case_pos_limit: posLimitClean,
+            small_case_emi_limit: emiLimitClean,
+            small_case_rule_mode: smallCaseRuleMode,
           },
         });
         pushToast({
@@ -170,6 +184,9 @@ export function ClientsPage() {
             contact_email: contactEmail.trim(),
             contact_phone: contactPhone.trim(),
             transfer_requires_management_approval: transferApproval,
+            small_case_pos_limit: posLimitClean,
+            small_case_emi_limit: emiLimitClean,
+            small_case_rule_mode: smallCaseRuleMode,
           },
         });
         pushToast({
@@ -261,6 +278,21 @@ export function ClientsPage() {
         <span className="text-[12px] text-[var(--text-secondary)]">
           {r.transfer_requires_management_approval ? 'Management + Recipient' : 'Recipient only'}
         </span>
+      ),
+    },
+    {
+      key: 'small_case_rule',
+      header: 'Small Case Rule',
+      render: (r) => (
+        <div className="flex flex-col text-[11.5px]">
+          <span className="font-medium text-[var(--text-primary)] tabular-nums">
+            POS &le; {formatINRCompact(r.small_case_pos_limit ?? '25000')}
+          </span>
+          <span className="text-[var(--text-muted)] tabular-nums">
+            {r.small_case_rule_mode === 'OR' ? 'OR' : 'AND'} EMI &le;{' '}
+            {formatINRCompact(r.small_case_emi_limit ?? '3500')}
+          </span>
+        </div>
       ),
     },
     {
@@ -581,6 +613,66 @@ export function ClientsPage() {
                 </span>
               </span>
             </label>
+          </div>
+
+          <div className="p-3.5 rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-default)] flex flex-col gap-3">
+            <div>
+              <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                Small Case Auto-Classification Rule
+              </div>
+              <p className="text-[12px] text-[var(--text-muted)] mt-0.5 mb-0">
+                Automatically marks accounts as &ldquo;Small Cases&rdquo; in Master Pivot, Allocation &amp;
+                Cases 360&deg; based on Principal Outstanding (POS) and EMI limits.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <TextInput
+                id="small-case-pos-limit"
+                label="Max POS Limit (₹)"
+                type="number"
+                min="0"
+                step="100"
+                disabled={!isManagement}
+                value={smallCasePosLimit}
+                onChange={(e) => setSmallCasePosLimit(e.target.value)}
+                error={formErrors.small_case_pos_limit}
+              />
+              <TextInput
+                id="small-case-emi-limit"
+                label="Max EMI Limit (₹)"
+                type="number"
+                min="0"
+                step="50"
+                disabled={!isManagement}
+                value={smallCaseEmiLimit}
+                onChange={(e) => setSmallCaseEmiLimit(e.target.value)}
+                error={formErrors.small_case_emi_limit}
+              />
+              <div className="flex flex-col gap-1.5">
+                <label
+                  htmlFor="small-case-rule-mode"
+                  className="text-[12px] font-medium text-[var(--text-secondary)]"
+                >
+                  Condition Match
+                </label>
+                <select
+                  id="small-case-rule-mode"
+                  disabled={!isManagement}
+                  value={smallCaseRuleMode}
+                  onChange={(e) => setSmallCaseRuleMode(e.target.value === 'OR' ? 'OR' : 'AND')}
+                  className="focus-ring min-h-[38px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)]"
+                >
+                  <option value="AND">AND (POS &amp; EMI both &le; limit)</option>
+                  <option value="OR">OR (POS or EMI &le; limit)</option>
+                </select>
+              </div>
+            </div>
+            <div className="text-[11.5px] text-[var(--text-secondary)] bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[6px] px-2.5 py-1.5">
+              Active rule preview: A case is classified as <strong>Small</strong> if POS &le;{' '}
+              <strong>{formatINR(smallCasePosLimit || '0')}</strong>{' '}
+              <strong>{smallCaseRuleMode}</strong> EMI &le;{' '}
+              <strong>{formatINR(smallCaseEmiLimit || '0')}</strong>.
+            </div>
           </div>
         </form>
       </Drawer>

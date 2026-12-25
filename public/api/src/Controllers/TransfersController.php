@@ -44,14 +44,14 @@ final class TransfersController
         $ctx = AuthMiddleware::requireAuth($pdo, false);
         [$page, $perPage, $offset] = Http::pagination();
 
-        $scope = strtolower(trim((string)($_GET['scope'] ?? ($ctx['role'] === 'MANAGEMENT' ? 'all' : 'incoming'))));
+        $scope = strtolower(trim((string)($_GET['scope'] ?? ($ctx['role_code'] === 'MANAGEMENT' ? 'all' : 'incoming'))));
         $status = strtoupper(trim((string)($_GET['status'] ?? '')));
         $caseId = (int)($_GET['case_id'] ?? 0);
 
         $where = ['tr.organization_id = :org_id'];
         $params = [':org_id' => (int)$ctx['organization_id']];
 
-        if ($ctx['role'] !== 'MANAGEMENT') {
+        if ($ctx['role_code'] !== 'MANAGEMENT') {
             if ($scope === 'incoming') {
                 $where[] = 'tr.receiving_user_id = :uid';
                 $params[':uid'] = (int)$ctx['user_id'];
@@ -248,18 +248,31 @@ final class TransfersController
                 ]);
             }
 
-            AuditService::record($pdo, [
-                'organization_id' => $ctx['organization_id'],
-                'user_id' => $ctx['user_id'],
-                'role_code' => $ctx['role'],
-                'action' => 'TRANSFER_REQUEST_CREATED',
-                'entity_type' => 'transfer_request',
-                'entity_id' => (string)$trId,
-                'after' => [
+            AuditService::log(
+                $pdo,
+                (int)$ctx['organization_id'],
+                (int)($cases[0]['client_id'] ?? 0) ?: null,
+                (int)$ctx['user_id'],
+                (string)$ctx['role_code'],
+                'TRANSFER_REQUEST_CREATED',
+                'transfer_request',
+                (string)$trId,
+                null,
+                [
                     'receiving_user_id' => $receivingUserId,
                     'case_count' => count($cases),
                     'requires_management_approval' => $requiresMgmt,
-                ],
+                ]
+            );
+
+            $pdo->prepare(
+                "INSERT INTO notifications (organization_id, user_id, category, title, body, link_route)
+                 VALUES (:org_id, :uid, 'TRANSFER_REQUEST_INCOMING', :title, :body, '/transfers')"
+            )->execute([
+                ':org_id' => $ctx['organization_id'],
+                ':uid' => $receivingUserId,
+                ':title' => "New Peer Transfer #{$trId} (" . count($cases) . " Cases)",
+                ':body' => "A colleague requested to transfer " . count($cases) . " case(s) to you. Review on Transfers page.",
             ]);
 
             $pdo->commit();
@@ -375,16 +388,37 @@ final class TransfersController
                      WHERE id = :id"
                 )->execute([':reason' => $reason, ':id' => $transferId]);
 
-                AuditService::record($pdo, [
-                    'organization_id' => $ctx['organization_id'],
-                    'user_id' => $ctx['user_id'],
-                    'role_code' => $ctx['role'],
-                    'action' => 'TRANSFER_RECIPIENT_ACCEPTED_PENDING_MGMT',
-                    'entity_type' => 'transfer_request',
-                    'entity_id' => (string)$transferId,
-                    'before' => ['status' => 'PENDING_RECIPIENT'],
-                    'after' => ['status' => 'PENDING_MANAGEMENT'],
+                AuditService::log(
+                    $pdo,
+                    (int)$ctx['organization_id'],
+                    null,
+                    (int)$ctx['user_id'],
+                    (string)$ctx['role_code'],
+                    'TRANSFER_RECIPIENT_ACCEPTED_PENDING_MGMT',
+                    'transfer_request',
+                    (string)$transferId,
+                    ['status' => 'PENDING_RECIPIENT'],
+                    ['status' => 'PENDING_MANAGEMENT']
+                );
+                $nIns = $pdo->prepare("INSERT INTO notifications (organization_id, user_id, category, title, body, link_route) VALUES (:org_id, :uid, :cat, :title, :body, '/transfers')");
+                $nIns->execute([
+                    ':org_id' => $ctx['organization_id'],
+                    ':uid' => $tr['requesting_user_id'],
+                    ':cat' => 'TRANSFER_PENDING_MGMT',
+                    ':title' => "Transfer #{$transferId} Accepted — Awaiting Mgmt Sign-Off",
+                    ':body' => "Recipient accepted Transfer #{$transferId}. Waiting for Management approval.",
                 ]);
+                $mStmt = $pdo->prepare("SELECT u.id FROM users u INNER JOIN roles r ON r.id = u.role_id WHERE u.organization_id = :org_id AND r.code = 'MANAGEMENT' AND u.status = 'ACTIVE'");
+                $mStmt->execute([':org_id' => $ctx['organization_id']]);
+                foreach ($mStmt->fetchAll(\PDO::FETCH_COLUMN) as $mid) {
+                    $nIns->execute([
+                        ':org_id' => $ctx['organization_id'],
+                        ':uid' => (int)$mid,
+                        ':cat' => 'TRANSFER_APPROVAL_NEEDED',
+                        ':title' => "Peer Transfer #{$transferId} Needs Mgmt Approval",
+                        ':body' => "Both executives agreed on Transfer #{$transferId}. Approve to move ownership.",
+                    ]);
+                }
                 $pdo->commit();
                 Http::success(['id' => $transferId, 'status' => 'PENDING_MANAGEMENT']);
             } else {
@@ -395,16 +429,25 @@ final class TransfersController
                      WHERE id = :id"
                 )->execute([':reason' => $reason, ':id' => $transferId]);
 
-                AuditService::record($pdo, [
-                    'organization_id' => $ctx['organization_id'],
-                    'user_id' => $ctx['user_id'],
-                    'role_code' => $ctx['role'],
-                    'action' => 'TRANSFER_ACCEPTED_OWNERSHIP_MOVED',
-                    'entity_type' => 'transfer_request',
-                    'entity_id' => (string)$transferId,
-                    'before' => ['status' => 'PENDING_RECIPIENT', 'owner_id' => (int)$tr['requesting_user_id']],
-                    'after' => ['status' => 'ACCEPTED', 'owner_id' => (int)$tr['receiving_user_id'], 'case_ids' => $transferredIds],
-                ]);
+                AuditService::log(
+                    $pdo,
+                    (int)$ctx['organization_id'],
+                    null,
+                    (int)$ctx['user_id'],
+                    (string)$ctx['role_code'],
+                    'TRANSFER_ACCEPTED_OWNERSHIP_MOVED',
+                    'transfer_request',
+                    (string)$transferId,
+                    ['status' => 'PENDING_RECIPIENT', 'owner_id' => (int)$tr['requesting_user_id']],
+                    ['status' => 'ACCEPTED', 'owner_id' => (int)$tr['receiving_user_id'], 'case_ids' => $transferredIds]
+                );
+                $pdo->prepare("INSERT INTO notifications (organization_id, user_id, category, title, body, link_route) VALUES (:org_id, :uid, 'TRANSFER_ACCEPTED', :title, :body, '/transfers')")
+                    ->execute([
+                        ':org_id' => $ctx['organization_id'],
+                        ':uid' => $tr['requesting_user_id'],
+                        ':title' => "Transfer #{$transferId} Completed (" . count($transferredIds) . " Cases)",
+                        ':body' => "Recipient accepted Transfer #{$transferId}. Ownership updated.",
+                    ]);
                 $pdo->commit();
                 Http::success(['id' => $transferId, 'status' => 'ACCEPTED', 'transferred_count' => count($transferredIds)]);
             }
@@ -442,16 +485,27 @@ final class TransfersController
                  WHERE id = :id"
             )->execute([':uid' => $ctx['user_id'], ':reason' => $reason, ':id' => $transferId]);
 
-            AuditService::record($pdo, [
-                'organization_id' => $ctx['organization_id'],
-                'user_id' => $ctx['user_id'],
-                'role_code' => $ctx['role'],
-                'action' => 'TRANSFER_MANAGEMENT_APPROVED',
-                'entity_type' => 'transfer_request',
-                'entity_id' => (string)$transferId,
-                'before' => ['status' => 'PENDING_MANAGEMENT', 'owner_id' => (int)$tr['requesting_user_id']],
-                'after' => ['status' => 'APPROVED', 'owner_id' => (int)$tr['receiving_user_id'], 'case_ids' => $transferredIds],
-            ]);
+            AuditService::log(
+                $pdo,
+                (int)$ctx['organization_id'],
+                null,
+                (int)$ctx['user_id'],
+                (string)$ctx['role_code'],
+                'TRANSFER_MANAGEMENT_APPROVED',
+                'transfer_request',
+                (string)$transferId,
+                ['status' => 'PENDING_MANAGEMENT', 'owner_id' => (int)$tr['requesting_user_id']],
+                ['status' => 'APPROVED', 'owner_id' => (int)$tr['receiving_user_id'], 'case_ids' => $transferredIds]
+            );
+            $nIns = $pdo->prepare("INSERT INTO notifications (organization_id, user_id, category, title, body, link_route) VALUES (:org_id, :uid, 'TRANSFER_APPROVED', :title, :body, '/transfers')");
+            foreach (array_unique([(int)$tr['requesting_user_id'], (int)$tr['receiving_user_id']]) as $uid) {
+                $nIns->execute([
+                    ':org_id' => $ctx['organization_id'],
+                    ':uid' => $uid,
+                    ':title' => "Transfer #{$transferId} Approved by Management",
+                    ':body' => "Transfer #{$transferId} (" . count($transferredIds) . " cases) approved. Ownership moved.",
+                ]);
+            }
             $pdo->commit();
             Http::success(['id' => $transferId, 'status' => 'APPROVED', 'transferred_count' => count($transferredIds)]);
         } catch (\Throwable $e) {
@@ -481,7 +535,7 @@ final class TransfersController
             }
 
             if ($tr['status'] === 'PENDING_RECIPIENT') {
-                if ((int)$tr['receiving_user_id'] !== (int)$ctx['user_id'] && $ctx['role'] !== 'MANAGEMENT') {
+                if ((int)$tr['receiving_user_id'] !== (int)$ctx['user_id'] && $ctx['role_code'] !== 'MANAGEMENT') {
                     $pdo->rollBack();
                     Http::error(403, 'FORBIDDEN_ROLE', 'Only the recipient or management may reject this transfer.');
                 }
@@ -498,16 +552,28 @@ final class TransfersController
                 Http::error(409, 'INVALID_STATE_TRANSITION', "Cannot reject transfer from status {$tr['status']}.");
             }
 
-            AuditService::record($pdo, [
-                'organization_id' => $ctx['organization_id'],
-                'user_id' => $ctx['user_id'],
-                'role_code' => $ctx['role'],
-                'action' => 'TRANSFER_REJECTED',
-                'entity_type' => 'transfer_request',
-                'entity_id' => (string)$transferId,
-                'before' => ['status' => $tr['status']],
-                'after' => ['status' => 'REJECTED', 'reason' => $reason],
-            ]);
+            AuditService::log(
+                $pdo,
+                (int)$ctx['organization_id'],
+                null,
+                (int)$ctx['user_id'],
+                (string)$ctx['role_code'],
+                'TRANSFER_REJECTED',
+                'transfer_request',
+                (string)$transferId,
+                ['status' => $tr['status']],
+                ['status' => 'REJECTED', 'reason' => $reason]
+            );
+            $nIns = $pdo->prepare("INSERT INTO notifications (organization_id, user_id, category, title, body, link_route) VALUES (:org_id, :uid, 'TRANSFER_REJECTED', :title, :body, '/transfers')");
+            foreach (array_unique([(int)$tr['requesting_user_id'], (int)$tr['receiving_user_id']]) as $uid) {
+                if ($uid === (int)$ctx['user_id']) continue;
+                $nIns->execute([
+                    ':org_id' => $ctx['organization_id'],
+                    ':uid' => $uid,
+                    ':title' => "Transfer #{$transferId} Rejected",
+                    ':body' => "Transfer #{$transferId} rejected. Reason: {$reason}",
+                ]);
+            }
 
             $pdo->commit();
             Http::success(['id' => $transferId, 'status' => 'REJECTED']);
@@ -541,16 +607,25 @@ final class TransfersController
             $pdo->prepare("UPDATE transfer_requests SET status = 'CANCELLED' WHERE id = :id")->execute([':id' => $transferId]);
             $pdo->prepare("UPDATE transfer_request_items SET item_status = 'CANCELLED' WHERE transfer_request_id = :id")->execute([':id' => $transferId]);
 
-            AuditService::record($pdo, [
-                'organization_id' => $ctx['organization_id'],
-                'user_id' => $ctx['user_id'],
-                'role_code' => $ctx['role'],
-                'action' => 'TRANSFER_CANCELLED',
-                'entity_type' => 'transfer_request',
-                'entity_id' => (string)$transferId,
-                'before' => ['status' => $tr['status']],
-                'after' => ['status' => 'CANCELLED'],
-            ]);
+            AuditService::log(
+                $pdo,
+                (int)$ctx['organization_id'],
+                null,
+                (int)$ctx['user_id'],
+                (string)$ctx['role_code'],
+                'TRANSFER_CANCELLED',
+                'transfer_request',
+                (string)$transferId,
+                ['status' => $tr['status']],
+                ['status' => 'CANCELLED']
+            );
+            $pdo->prepare("INSERT INTO notifications (organization_id, user_id, category, title, body, link_route) VALUES (:org_id, :uid, 'TRANSFER_CANCELLED', :title, :body, '/transfers')")
+                ->execute([
+                    ':org_id' => $ctx['organization_id'],
+                    ':uid' => $tr['receiving_user_id'],
+                    ':title' => "Transfer #{$transferId} Cancelled",
+                    ':body' => "Sender withdrew Transfer #{$transferId}.",
+                ]);
 
             $pdo->commit();
             Http::success(['id' => $transferId, 'status' => 'CANCELLED']);
@@ -591,6 +666,10 @@ final class TransfersController
             Http::error(422, 'INVALID_TARGET_EXECUTIVE', 'Target executive must be an active EMPLOYEE.');
         }
 
+        $permStmt = $pdo->prepare('SELECT client_id FROM user_client_permissions WHERE organization_id = :org_id AND user_id = :uid AND can_view = 1');
+        $permStmt->execute([':org_id' => $ctx['organization_id'], ':uid' => $targetUserId]);
+        $targetClients = array_map('intval', $permStmt->fetchAll(\PDO::FETCH_COLUMN));
+
         sort($caseIds);
         $ph = implode(',', array_fill(0, count($caseIds), '?'));
         $pdo->beginTransaction();
@@ -604,14 +683,36 @@ final class TransfersController
                 Http::error(404, 'CASE_NOT_FOUND', 'One or more cases were not found.');
             }
 
+            $insTr = $pdo->prepare(
+                "INSERT INTO transfer_requests (organization_id, requesting_user_id, receiving_user_id, request_kind, reason, status, requires_management_approval, management_decision_by, management_decision_reason, management_decided_at, final_ownership_at)
+                 VALUES (:org_id, :req_by, :rec_by, 'MANAGEMENT_DIRECT_REASSIGN', :reason, 'APPROVED', 0, :mgr_id, :mreason, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+            );
+            $insTr->execute([
+                ':org_id' => $ctx['organization_id'],
+                ':req_by' => $ctx['user_id'],
+                ':rec_by' => $targetUserId,
+                ':reason' => $reason,
+                ':mgr_id' => $ctx['user_id'],
+                ':mreason' => $reason,
+            ]);
+            $trId = (int)$pdo->lastInsertId();
+
+            $insItem = $pdo->prepare(
+                "INSERT INTO transfer_request_items (transfer_request_id, organization_id, client_id, case_id, agreement_id, case_row_version, item_status)
+                 VALUES (:tr_id, :org_id, :cid, :case_id, :aid, :rv, 'TRANSFERRED')"
+            );
             $closeOh = $pdo->prepare('UPDATE case_ownership_history SET released_at = UTC_TIMESTAMP(6) WHERE case_id = :cid AND released_at IS NULL');
             $openOh = $pdo->prepare(
-                "INSERT INTO case_ownership_history (organization_id, client_id, case_id, owner_id, assigned_at, released_at, assignment_type, assigned_by)
-                 VALUES (:org_id, :client_id, :case_id, :owner_id, UTC_TIMESTAMP(6), NULL, 'MANAGEMENT_REASSIGN', :assigned_by)"
+                "INSERT INTO case_ownership_history (organization_id, client_id, case_id, owner_id, assigned_at, released_at, assignment_type, assigned_by, transfer_reference)
+                 VALUES (:org_id, :client_id, :case_id, :owner_id, UTC_TIMESTAMP(6), NULL, 'MANAGEMENT_REASSIGN', :assigned_by, :tr_ref)"
             );
             $updCase = $pdo->prepare("UPDATE cases SET current_owner_id = :owner_id, case_status = 'ACTIVE', row_version = row_version + 1, updated_at = UTC_TIMESTAMP(6) WHERE id = :cid");
 
             foreach ($cases as $c) {
+                if (!in_array((int)$c['client_id'], $targetClients, true)) {
+                    $pdo->rollBack();
+                    Http::error(403, 'RECIPIENT_CLIENT_UNAUTHORIZED', "Target executive lacks permission for client on agreement {$c['agreement_id']}.");
+                }
                 if ((bool)$c['is_locked'] || $c['settlement_status'] === 'CONFIRMED_SETTLED' || $c['case_status'] === 'RELEASE_REQUESTED') {
                     $pdo->rollBack();
                     Http::error(409, 'CASE_INELIGIBLE', "Agreement {$c['agreement_id']} is locked, settled, or pending release.");
@@ -623,24 +724,44 @@ final class TransfersController
                     ':case_id' => $c['id'],
                     ':owner_id' => $targetUserId,
                     ':assigned_by' => $ctx['user_id'],
+                    ':tr_ref' => $trId,
                 ]);
                 $updCase->execute([':owner_id' => $targetUserId, ':cid' => $c['id']]);
-
-                AuditService::record($pdo, [
-                    'organization_id' => $ctx['organization_id'],
-                    'client_id' => (int)$c['client_id'],
-                    'user_id' => $ctx['user_id'],
-                    'role_code' => $ctx['role'],
-                    'action' => 'CASE_MANAGEMENT_DIRECT_REASSIGN',
-                    'entity_type' => 'case',
-                    'entity_id' => (string)$c['id'],
-                    'before' => ['owner_id' => $c['current_owner_id'], 'case_status' => $c['case_status']],
-                    'after' => ['owner_id' => $targetUserId, 'case_status' => 'ACTIVE', 'reason' => $reason],
+                $insItem->execute([
+                    ':tr_id' => $trId,
+                    ':org_id' => $ctx['organization_id'],
+                    ':cid' => $c['client_id'],
+                    ':case_id' => $c['id'],
+                    ':aid' => $c['agreement_id'],
+                    ':rv' => $c['row_version'],
                 ]);
+
+                AuditService::log(
+                    $pdo,
+                    (int)$ctx['organization_id'],
+                    (int)$c['client_id'],
+                    (int)$ctx['user_id'],
+                    (string)$ctx['role_code'],
+                    'CASE_MANAGEMENT_DIRECT_REASSIGN',
+                    'case',
+                    (string)$c['id'],
+                    ['owner_id' => $c['current_owner_id'], 'case_status' => $c['case_status']],
+                    ['owner_id' => $targetUserId, 'case_status' => 'ACTIVE', 'reason' => $reason, 'transfer_request_id' => $trId]
+                );
             }
 
+            $pdo->prepare(
+                "INSERT INTO notifications (organization_id, user_id, category, title, body, link_route)
+                 VALUES (:org_id, :uid, 'TRANSFER_DIRECT_REASSIGN', :title, :body, '/transfers')"
+            )->execute([
+                ':org_id' => $ctx['organization_id'],
+                ':uid' => $targetUserId,
+                ':title' => count($cases) . ' Case(s) Directly Assigned to You',
+                ':body' => "Management directly reassigned " . count($cases) . " case(s) to you. Reason: {$reason}",
+            ]);
+
             $pdo->commit();
-            $payload = ['reassigned_count' => count($cases), 'target_user_id' => $targetUserId];
+            $payload = ['reassigned_count' => count($cases), 'target_user_id' => $targetUserId, 'transfer_request_id' => $trId];
             Http::storeIdempotency($pdo, (int)$ctx['organization_id'], (int)$ctx['user_id'], 'POST /api/v1/transfers/direct-reassign', $idemKey, $body, 200, ['ok' => true, 'data' => $payload]);
             Http::success($payload);
         } catch (\Throwable $e) {

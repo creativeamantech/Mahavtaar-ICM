@@ -30,7 +30,7 @@ import {
   downloadAuthenticatedFile,
   generateIdempotencyKey,
 } from '../lib/api';
-import { parseDelimitedText } from '../lib/csv';
+import { parseSpreadsheetFile } from '../lib/spreadsheet';
 import { formatCount, formatINR, formatINRCompact, formatISTDateTime } from '../lib/format';
 import type {
   ClientRecord,
@@ -627,20 +627,25 @@ export function PaymentsPage() {
     }
   };
 
-  // CSV Upload Wizard Handlers
+  // Spreadsheet (Excel / CSV / TSV) Upload Wizard Handlers
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setUploadFileName(file.name);
-    const content = await file.text();
-    const { headers, rows } = parseDelimitedText(content);
-    setUploadHeaders(headers);
-    setUploadRows(rows);
-    setUploadMapping(guessPaymentMapping(headers));
-    setDuplicatePrompt(false);
-    setDuplicateOverrideReason('');
-    if (rows.length === 0) {
-      pushToast('error', 'Selected CSV/TSV file contains no data rows.');
+    try {
+      const { headers, rows, sheetName } = await parseSpreadsheetFile(file);
+      setUploadFileName(sheetName ? `${file.name} [${sheetName}]` : file.name);
+      setUploadHeaders(headers);
+      setUploadRows(rows);
+      setUploadMapping(guessPaymentMapping(headers));
+      setDuplicatePrompt(false);
+      setDuplicateOverrideReason('');
+      if (rows.length === 0) {
+        pushToast('error', 'Selected spreadsheet contains no data rows.');
+      } else {
+        pushToast('info', `Parsed ${rows.length} rows from ${file.name}.`);
+      }
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Unable to parse spreadsheet file.');
     }
   };
 
@@ -1827,12 +1832,12 @@ export function PaymentsPage() {
 
                 <div className="flex flex-col gap-1.5">
                   <label htmlFor="pay-csv-file" className="text-[13px] font-medium text-[var(--text-secondary)]">
-                    Payment CSV / TSV File <span className="text-[var(--status-danger-fg)]">*</span>
+                    Payment Spreadsheet (.xlsx / .xls / .csv / .tsv) <span className="text-[var(--status-danger-fg)]">*</span>
                   </label>
                   <input
                     id="pay-csv-file"
                     type="file"
-                    accept=".csv,.tsv,.txt"
+                    accept=".xlsx,.xls,.csv,.tsv,.txt"
                     onChange={handleFileChange}
                     className="focus-ring w-full min-h-[40px] px-3 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
                   />

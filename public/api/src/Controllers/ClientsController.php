@@ -50,6 +50,10 @@ final class ClientsController
                   c.created_at, c.updated_at,
                   COALESCE(cs.transfer_requires_management_approval, 0) AS transfer_requires_management_approval,
                   COALESCE(cs.confirm_word_case_threshold, 100) AS confirm_word_case_threshold,
+                  COALESCE(cs.small_case_pos_limit, 25000.00) AS small_case_pos_limit,
+                  COALESCE(cs.small_case_emi_limit, 5000.00) AS small_case_emi_limit,
+                  COALESCE(cs.small_case_rule_mode, 'AND') AS small_case_rule_mode,
+                  cs.expected_master_headers_json,
                   (SELECT COUNT(*) FROM cases ca WHERE ca.client_id = c.id) AS total_cases,
                   (SELECT COALESCE(SUM(ca.principal_outstanding), 0.00) FROM cases ca WHERE ca.client_id = c.id) AS total_pos,
                   (SELECT COUNT(*) FROM user_client_permissions ucp WHERE ucp.client_id = c.id AND ucp.can_view = 1) AS assigned_users_count
@@ -126,13 +130,21 @@ final class ClientsController
             ]);
             $clientId = (int)$pdo->lastInsertId();
 
+            $posLim = array_key_exists('small_case_pos_limit', $body) ? max(0, (float)$body['small_case_pos_limit']) : 25000.0;
+            $emiLim = array_key_exists('small_case_emi_limit', $body) ? max(0, (float)$body['small_case_emi_limit']) : 5000.0;
+            $ruleMode = strtoupper(trim((string)($body['small_case_rule_mode'] ?? 'AND')));
+            if (!in_array($ruleMode, ['AND', 'OR'], true)) $ruleMode = 'AND';
+
             $pdo->prepare(
-                'INSERT INTO client_settings (organization_id, client_id, transfer_requires_management_approval, confirm_word_case_threshold, updated_by)
-                 VALUES (:org_id, :cid, :tma, 100, :uid)'
+                'INSERT INTO client_settings (organization_id, client_id, transfer_requires_management_approval, confirm_word_case_threshold, small_case_pos_limit, small_case_emi_limit, small_case_rule_mode, updated_by)
+                 VALUES (:org_id, :cid, :tma, 100, :pos_lim, :emi_lim, :mode, :uid)'
             )->execute([
                 ':org_id' => $ctx['organization_id'],
                 ':cid' => $clientId,
                 ':tma' => $transferApproval,
+                ':pos_lim' => number_format($posLim, 2, '.', ''),
+                ':emi_lim' => number_format($emiLim, 2, '.', ''),
+                ':mode' => $ruleMode,
                 ':uid' => $ctx['user_id'],
             ]);
 
@@ -144,6 +156,9 @@ final class ClientsController
                 'code' => $code,
                 'status' => 'ACTIVE',
                 'transfer_requires_management_approval' => (bool)$transferApproval,
+                'small_case_pos_limit' => number_format($posLim, 2, '.', ''),
+                'small_case_emi_limit' => number_format($emiLim, 2, '.', ''),
+                'small_case_rule_mode' => $ruleMode,
             ];
             AuditService::log(
                 $pdo,
@@ -212,15 +227,43 @@ final class ClientsController
                 ':org_id' => $ctx['organization_id'],
             ]);
 
-            if (array_key_exists('transfer_requires_management_approval', $body)) {
+            if (
+                array_key_exists('transfer_requires_management_approval', $body)
+                || array_key_exists('small_case_pos_limit', $body)
+                || array_key_exists('small_case_emi_limit', $body)
+                || array_key_exists('small_case_rule_mode', $body)
+            ) {
+                $curSt = $pdo->prepare('SELECT * FROM client_settings WHERE organization_id = :org_id AND client_id = :cid LIMIT 1');
+                $curSt->execute([':org_id' => $ctx['organization_id'], ':cid' => $clientId]);
+                $cur = $curSt->fetch() ?: [];
+                $tma = array_key_exists('transfer_requires_management_approval', $body)
+                    ? (!empty($body['transfer_requires_management_approval']) ? 1 : 0)
+                    : (int)($cur['transfer_requires_management_approval'] ?? 0);
+                $posLim = array_key_exists('small_case_pos_limit', $body)
+                    ? max(0, (float)$body['small_case_pos_limit'])
+                    : (float)($cur['small_case_pos_limit'] ?? 25000);
+                $emiLim = array_key_exists('small_case_emi_limit', $body)
+                    ? max(0, (float)$body['small_case_emi_limit'])
+                    : (float)($cur['small_case_emi_limit'] ?? 5000);
+                $mode = strtoupper(trim((string)($body['small_case_rule_mode'] ?? ($cur['small_case_rule_mode'] ?? 'AND'))));
+                if (!in_array($mode, ['AND', 'OR'], true)) $mode = 'AND';
+
                 $pdo->prepare(
-                    'INSERT INTO client_settings (organization_id, client_id, transfer_requires_management_approval, updated_by)
-                     VALUES (:org_id, :cid, :tma, :uid)
-                     ON DUPLICATE KEY UPDATE transfer_requires_management_approval = VALUES(transfer_requires_management_approval), updated_by = VALUES(updated_by)'
+                    'INSERT INTO client_settings (organization_id, client_id, transfer_requires_management_approval, small_case_pos_limit, small_case_emi_limit, small_case_rule_mode, updated_by)
+                     VALUES (:org_id, :cid, :tma, :pos_lim, :emi_lim, :mode, :uid)
+                     ON DUPLICATE KEY UPDATE
+                       transfer_requires_management_approval = VALUES(transfer_requires_management_approval),
+                       small_case_pos_limit = VALUES(small_case_pos_limit),
+                       small_case_emi_limit = VALUES(small_case_emi_limit),
+                       small_case_rule_mode = VALUES(small_case_rule_mode),
+                       updated_by = VALUES(updated_by)'
                 )->execute([
                     ':org_id' => $ctx['organization_id'],
                     ':cid' => $clientId,
-                    ':tma' => !empty($body['transfer_requires_management_approval']) ? 1 : 0,
+                    ':tma' => $tma,
+                    ':pos_lim' => number_format($posLim, 2, '.', ''),
+                    ':emi_lim' => number_format($emiLim, 2, '.', ''),
+                    ':mode' => $mode,
                     ':uid' => $ctx['user_id'],
                 ]);
             }

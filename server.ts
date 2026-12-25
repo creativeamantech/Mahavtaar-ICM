@@ -41,6 +41,8 @@ import {
   hashPassword,
   IDFC_DEFAULT_BUCKETS,
   inferStateFromCity,
+  isSmallCase,
+  maskPhoneNumber,
   normalizeBucketCode,
   seedDefaultBucketRulesForClient,
   seedDefaultReleaseReasons,
@@ -52,6 +54,7 @@ import {
   type AllocationMethodCode,
   type AssignmentType,
   type AttributionStatus,
+  type CaseCallSessionRecord,
   type CaseRecord,
   type ClientBucketRuleRecord,
   type ClientRecord,
@@ -67,6 +70,8 @@ import {
   type SessionRecord,
   type TransferRequestRecord,
   type UserRecord,
+  type UserWorkSessionRecord,
+  type WorkStateCode,
 } from './server/store';
 
 dotenv.config();
@@ -472,6 +477,29 @@ function filterCases(req: Request, auth: AuthContext): CaseRecord[] {
     list = list.filter((c) => Number(c.emi_amount) <= emiMax);
   }
 
+  const sizeClass = String(req.query.size_class ?? '').trim().toUpperCase();
+  if (sizeClass === 'SMALL' || sizeClass === 'LARGE') {
+    const clMap = new Map(store.clients.map((cl) => [cl.id, cl]));
+    list = list.filter((c) => {
+      const small = isSmallCase(c, clMap.get(c.client_id));
+      return sizeClass === 'SMALL' ? small : !small;
+    });
+  }
+
+  const posRange = String(req.query.pos_range ?? '').trim().toUpperCase();
+  if (posRange && posRange !== 'ALL') {
+    list = list.filter((c) => {
+      const pos = Number(c.principal_outstanding);
+      if (posRange === '0_10K') return pos <= 10000;
+      if (posRange === '10K_25K') return pos > 10000 && pos <= 25000;
+      if (posRange === '25K_50K') return pos > 25000 && pos <= 50000;
+      if (posRange === '50K_1L') return pos > 50000 && pos <= 100000;
+      if (posRange === '1L_5L') return pos > 100000 && pos <= 500000;
+      if (posRange === '5L_PLUS') return pos > 500000;
+      return true;
+    });
+  }
+
   const q = String(req.query.q ?? '').trim().toLowerCase();
   if (q) {
     list = list.filter((c) => {
@@ -647,7 +675,7 @@ function filterCases(req: Request, auth: AuthContext): CaseRecord[] {
   return list;
 }
 
-function hydrateCaseRow(c: CaseRecord) {
+function hydrateCaseRow(c: CaseRecord, viewer?: { userId: number; role: string }) {
   const client = store.clients.find((cl) => cl.id === c.client_id);
   const owner = c.current_owner_id ? store.users.find((u) => u.id === c.current_owner_id) : null;
   const intervals = store.ownershipHistory
@@ -657,8 +685,50 @@ function hydrateCaseRow(c: CaseRecord) {
   const priorNames = intervals
     .map((oh) => store.users.find((u) => u.id === oh.owner_id)?.full_name ?? `User #${oh.owner_id}`)
     .join(' → ');
+
+  const isMgmtViewer = !viewer || viewer.role === 'MANAGEMENT';
+  const todayIst = formatIstDateTimeParts(nowIso()).dateIst;
+  const userCallSessions = viewer
+    ? store.callSessions.filter(
+        (cs) =>
+          cs.case_id === c.id &&
+          cs.user_id === viewer.userId &&
+          (cs.status === 'OPEN' || formatIstDateTimeParts(cs.started_at).dateIst === todayIst)
+      )
+    : [];
+  const openCallSession = userCallSessions.find((cs) => cs.status === 'OPEN') ?? null;
+  const revealedSlots = isMgmtViewer
+    ? (['MAIN', 'REF1', 'REF2', 'ALT'] as const)
+    : Array.from(new Set(userCallSessions.map((cs) => cs.phone_slot)));
+
+  const maskedMain = maskPhoneNumber(c.mobile_number) ?? '';
+  const maskedRef1 = maskPhoneNumber(c.ref1_mobile);
+  const maskedRef2 = maskPhoneNumber(c.ref2_mobile);
+  const maskedAlt = maskPhoneNumber(c.alternate_mobile);
+
+  const latestFb = store.feedback
+    .filter((f) => f.case_id === c.id)
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id)[0];
+
   return {
     ...c,
+    mobile_number: isMgmtViewer || revealedSlots.includes('MAIN') ? c.mobile_number : maskedMain,
+    ref1_mobile: isMgmtViewer || revealedSlots.includes('REF1') ? c.ref1_mobile : maskedRef1,
+    ref2_mobile: isMgmtViewer || revealedSlots.includes('REF2') ? c.ref2_mobile : maskedRef2,
+    alternate_mobile: isMgmtViewer || revealedSlots.includes('ALT') ? c.alternate_mobile ?? null : maskedAlt,
+    masked_mobile_number: maskedMain,
+    masked_ref1_mobile: maskedRef1,
+    masked_ref2_mobile: maskedRef2,
+    masked_alternate_mobile: maskedAlt,
+    revealed_slots: revealedSlots,
+    phone_revealed: isMgmtViewer || revealedSlots.length > 0,
+    active_call_session: openCallSession,
+    last_call_duration_seconds: latestFb?.call_duration_seconds ?? null,
+    last_feedback_gap_seconds: latestFb?.feedback_gap_seconds ?? null,
+    is_small_case: isSmallCase(c, client),
+    small_case_rule_summary: client
+      ? `POS ≤ ₹${Number(client.small_case_pos_limit ?? '25000').toLocaleString('en-IN')} ${client.small_case_rule_mode ?? 'AND'} EMI ≤ ₹${Number(client.small_case_emi_limit ?? '5000').toLocaleString('en-IN')}`
+      : 'POS ≤ ₹25,000 AND EMI ≤ ₹5,000',
     state: c.state ?? inferStateFromCity(c.city),
     reachability_combo: classifyCaseReachability(c),
     client_name: client?.name ?? 'Unknown Client',
@@ -1318,6 +1388,10 @@ async function startServer() {
     const contactEmail = String(req.body?.contact_email ?? '').trim();
     const contactPhone = String(req.body?.contact_phone ?? '').replace(/\D+/g, '');
     const transferApproval = Boolean(req.body?.transfer_requires_management_approval);
+    const smallPosLimit = req.body?.small_case_pos_limit !== undefined ? Math.max(0, Number(req.body.small_case_pos_limit) || 0) : 25000;
+    const smallEmiLimit = req.body?.small_case_emi_limit !== undefined ? Math.max(0, Number(req.body.small_case_emi_limit) || 0) : 5000;
+    const smallRuleModeRaw = String(req.body?.small_case_rule_mode ?? 'AND').toUpperCase();
+    const smallRuleMode: 'AND' | 'OR' = smallRuleModeRaw === 'OR' ? 'OR' : 'AND';
 
     const fields: Record<string, string> = {};
     if (!name) fields.name = 'Client name is required.';
@@ -1341,6 +1415,10 @@ async function startServer() {
       status: 'ACTIVE',
       transfer_requires_management_approval: transferApproval,
       confirm_word_case_threshold: 100,
+      small_case_pos_limit: smallPosLimit.toFixed(2),
+      small_case_emi_limit: smallEmiLimit.toFixed(2),
+      small_case_rule_mode: smallRuleMode,
+      expected_master_headers: null,
       created_at: nowIso(),
       updated_at: nowIso(),
     };
@@ -1400,6 +1478,15 @@ async function startServer() {
     client.contact_phone = contactPhone;
     if (req.body?.transfer_requires_management_approval !== undefined) {
       client.transfer_requires_management_approval = Boolean(req.body.transfer_requires_management_approval);
+    }
+    if (req.body?.small_case_pos_limit !== undefined) {
+      client.small_case_pos_limit = Math.max(0, Number(req.body.small_case_pos_limit) || 0).toFixed(2);
+    }
+    if (req.body?.small_case_emi_limit !== undefined) {
+      client.small_case_emi_limit = Math.max(0, Number(req.body.small_case_emi_limit) || 0).toFixed(2);
+    }
+    if (req.body?.small_case_rule_mode !== undefined) {
+      client.small_case_rule_mode = String(req.body.small_case_rule_mode).toUpperCase() === 'OR' ? 'OR' : 'AND';
     }
     client.updated_at = nowIso();
 
@@ -2381,7 +2468,8 @@ async function startServer() {
     });
 
     const offset = (page - 1) * perPage;
-    const pageRows = sorted.slice(offset, offset + perPage).map(hydrateCaseRow);
+    const viewer = { userId: auth.user.id, role: auth.user.role };
+    const pageRows = sorted.slice(offset, offset + perPage).map((c) => hydrateCaseRow(c, viewer));
 
     return sendOk(res, pageRows, {
       page,
@@ -2398,7 +2486,6 @@ async function startServer() {
     const id = Number(req.params.id);
     const caseRec = store.cases.find((c) => c.id === id && c.organization_id === auth.organization.id);
     if (!caseRec) return sendError(res, 404, 'CASE_NOT_FOUND', 'Case record not found.');
-
     if (!auth.authorizedClientIds.includes(caseRec.client_id)) {
       return sendError(res, 403, 'FORBIDDEN_CLIENT_SCOPE', 'You do not have access to this client.');
     }
@@ -2406,7 +2493,7 @@ async function startServer() {
       return sendError(res, 403, 'FORBIDDEN_CASE_ACCESS', 'You can only view cases currently assigned to you.');
     }
 
-    const hydrated = hydrateCaseRow(caseRec);
+    const hydrated = hydrateCaseRow(caseRec, { userId: auth.user.id, role: auth.user.role });
     const ownership = store.ownershipHistory
       .filter((oh) => oh.case_id === caseRec.id)
       .sort((a, b) => b.assigned_at.localeCompare(a.assigned_at))
@@ -2521,6 +2608,19 @@ async function startServer() {
         changed_by_name: store.users.find((u) => u.id === sh.changed_by)?.full_name ?? 'System',
       }));
 
+    const callSessions = store.callSessions
+      .filter((cs) => cs.case_id === caseRec.id && cs.organization_id === auth.organization.id)
+      .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at))
+      .slice(0, 30)
+      .map((cs) => {
+        const u = store.users.find((usr) => usr.id === cs.user_id);
+        return {
+          ...cs,
+          user_name: u?.full_name ?? 'User',
+          employee_code: u?.employee_code ?? '',
+        };
+      });
+
     const emiAnalytics = evaluateCaseEmiAnalytics(auth.organization.id, caseRec);
 
     return sendOk(res, {
@@ -2529,6 +2629,7 @@ async function startServer() {
       ownership_history: ownership,
       attribute_history: attributes,
       case_status_history: statusHistory,
+      call_sessions: callSessions,
       feedback,
       notes,
       audit_logs: audits,
@@ -2754,8 +2855,9 @@ async function startServer() {
     });
 
     const offset = (page - 1) * perPage;
+    const viewer = { userId: auth.user.id, role: auth.user.role };
     const rows = sorted.slice(offset, offset + perPage).map((c) => ({
-      ...hydrateCaseRow(c),
+      ...hydrateCaseRow(c, viewer),
       feedback_attempts_count: fbCountByCase.get(c.id) ?? 0,
       next_follow_up_at: latestFollowUpByCase.get(c.id) ?? null,
     }));
@@ -2987,7 +3089,9 @@ async function startServer() {
         const reasons = store.releaseReasons.filter(
           (r) => r.organization_id === auth.organization.id && r.is_active
         );
+        const requestedReasonId = Number(req.body?.release_reason_id ?? 0);
         const matchingReason =
+          (requestedReasonId > 0 ? reasons.find((r) => r.id === requestedReasonId) : undefined) ??
           reasons.find((r) => standardFeedback === 'Non Contactable' && r.label.toLowerCase().includes('unreachable')) ??
           reasons.find((r) => r.label.toLowerCase().includes('other')) ??
           reasons[0];
@@ -3065,6 +3169,48 @@ async function startServer() {
       }
     }
 
+    const todayIst = formatIstDateTimeParts(ts).dateIst;
+    const nowMs = Date.parse(ts);
+    const openCallSession = store.callSessions
+      .filter(
+        (cs) =>
+          cs.organization_id === auth.organization.id &&
+          cs.case_id === caseRec.id &&
+          cs.user_id === auth.user.id &&
+          cs.status === 'OPEN'
+      )
+      .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at) || b.id - a.id)[0] ?? null;
+
+    const callSessionId = openCallSession ? openCallSession.id : null;
+    const dialedSlot = openCallSession ? openCallSession.phone_slot : null;
+    const callDurationSec = openCallSession
+      ? Math.max(1, Math.round((nowMs - Date.parse(openCallSession.started_at)) / 1000))
+      : null;
+
+    const prevUserFbToday = store.feedback
+      .filter(
+        (f) =>
+          f.organization_id === auth.organization.id &&
+          f.user_id === auth.user.id &&
+          formatIstDateTimeParts(f.created_at).dateIst === todayIst
+      )
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id)[0];
+
+    let feedbackGapSec: number | null = null;
+    if (prevUserFbToday) {
+      const prevMs = Date.parse(prevUserFbToday.created_at);
+      const rawGap = Math.max(0, Math.round((nowMs - prevMs) / 1000));
+      let pauseMs = 0;
+      for (const ws of store.workSessions) {
+        if (ws.organization_id !== auth.organization.id || ws.user_id !== auth.user.id) continue;
+        if (ws.state !== 'ON_BREAK' && ws.state !== 'IDLE') continue;
+        const wsStart = Math.max(prevMs, Date.parse(ws.started_at));
+        const wsEnd = Math.min(nowMs, ws.ended_at ? Date.parse(ws.ended_at) : nowMs);
+        if (wsEnd > wsStart) pauseMs += wsEnd - wsStart;
+      }
+      feedbackGapSec = Math.max(0, rawGap - Math.round(pauseMs / 1000));
+    }
+
     const fb = {
       id: store.nextFeedbackId++,
       organization_id: auth.organization.id,
@@ -3088,10 +3234,20 @@ async function startServer() {
       ref2_detailed_feedback: ref2DetailedFeedback,
       feedback_type: feedbackType,
       auto_release_request_id: autoReleaseRequestId,
+      call_session_id: callSessionId,
+      call_duration_seconds: callDurationSec,
+      feedback_gap_seconds: feedbackGapSec,
+      dialed_slot: dialedSlot,
       next_follow_up_at: followUp,
       created_at: ts,
     };
     store.feedback.push(fb);
+    if (openCallSession) {
+      openCallSession.ended_at = ts;
+      openCallSession.duration_seconds = callDurationSec;
+      openCallSession.feedback_id = fb.id;
+      openCallSession.status = 'COMPLETED';
+    }
 
     const summaryHeadline = `${standardFeedback}${nonContactableReason ? ` (${nonContactableReason})` : ''}: ${detailedFeedback}`;
     caseRec.last_feedback_text = summaryHeadline.slice(0, 255);
@@ -3563,6 +3719,20 @@ async function startServer() {
     store.importErrors = store.importErrors.filter((e) => e.batch_id !== batchId);
 
     const rows = store.importRows.filter((r) => r.batch_id === batchId);
+    const clientRec = store.clients.find((c) => c.id === batch.client_id && c.organization_id === auth.organization.id);
+    const uploadedHeaders = Array.from(new Set(rows.flatMap((r) => Object.keys(r.raw_json ?? {})))).filter(Boolean);
+    batch.source_headers = uploadedHeaders;
+    const expectedBaseline = clientRec?.expected_master_headers ?? [];
+    const missingExpectedColumns =
+      expectedBaseline.length > 0
+        ? expectedBaseline.filter((eh) => {
+            const lowerEh = eh.trim().toLowerCase();
+            if (uploadedHeaders.some((uh) => uh.trim().toLowerCase() === lowerEh)) return false;
+            return !mapping[eh];
+          })
+        : [];
+    batch.missing_expected_columns = missingExpectedColumns.length > 0 ? missingExpectedColumns : null;
+
     const seenIds = new Set<string>();
     let newCount = 0;
     let updateCount = 0;
@@ -3571,7 +3741,11 @@ async function startServer() {
     let errCount = 0;
 
     for (const row of rows) {
-      const getVal = (field: string) => String(row.raw_json[mapping[field] ?? field] ?? '').trim();
+      const getVal = (field: string) => {
+        const mappedKey = mapping[field];
+        if (mappedKey) return String(row.raw_json[mappedKey] ?? '').trim();
+        return String(row.raw_json[field] ?? '').trim();
+      };
       const aid = getVal('agreement_id');
       const name = getVal('customer_name');
       const mobile = getVal('mobile_number').replace(/\D+/g, '');
@@ -3625,65 +3799,102 @@ async function startServer() {
       }
       seenIds.add(aid);
 
+      const existing = store.cases.find(
+        (c) => c.organization_id === auth.organization.id && c.client_id === batch.client_id && c.agreement_id === aid
+      );
+
       const isDec = (s: string) => /^\d+(\.\d{1,2})?$/.test(s);
       const bccValid = !bccRaw || isDec(bccRaw);
       const penalValid = !penalRaw || isDec(penalRaw);
       const fcValid = !fcRaw || isDec(fcRaw);
       const ref1Valid = !ref1Mobile || ref1Mobile.length === 10;
       const ref2Valid = !ref2Mobile || ref2Mobile.length === 10;
-      if (!name || mobile.length !== 10 || !ref1Valid || !ref2Valid || !city || !bucket || !isDec(emiRaw) || !isDec(posRaw) || !bccValid || !penalValid || !fcValid) {
-        errCount++;
-        row.action_type = 'ERROR';
-        store.importErrors.push({
-          id: store.nextImportErrorId++,
-          batch_id: batchId,
-          row_number: row.row_number,
-          agreement_id: aid,
-          field_name: 'row',
-          error_code: 'INVALID_ROW_DATA',
-          error_message: 'Required fields missing, mobile (or REF mobile) not 10 digits, or invalid decimal amount.',
-          raw_row_json: row.raw_json,
-        });
-        continue;
-      }
-
-      const emiNorm = toDecimalString(emiRaw);
-      const posNorm = toDecimalString(posRaw);
-      const bccNorm = bccRaw ? toDecimalString(bccRaw) : '0.00';
-      const penalNorm = penalRaw ? toDecimalString(penalRaw) : '0.00';
-      const fcNorm = fcRaw
-        ? toDecimalString(fcRaw)
-        : computeApproxForeclosure(posNorm, bccNorm, penalNorm);
-      row.row_hash = crypto
-        .createHash('sha256')
-        .update([aid, name, mobile, ref1Name, ref1Mobile, ref2Name, ref2Mobile, city, resolvedState, bucket, emiNorm, posNorm, bccNorm, penalNorm, fcNorm].join('|'))
-        .digest('hex');
-
-      const existing = store.cases.find(
-        (c) => c.organization_id === auth.organization.id && c.client_id === batch.client_id && c.agreement_id === aid
-      );
 
       if (!existing) {
+        if (!name || mobile.length !== 10 || !ref1Valid || !ref2Valid || !city || !bucket || !isDec(emiRaw) || !isDec(posRaw) || !bccValid || !penalValid || !fcValid) {
+          errCount++;
+          row.action_type = 'ERROR';
+          store.importErrors.push({
+            id: store.nextImportErrorId++,
+            batch_id: batchId,
+            row_number: row.row_number,
+            agreement_id: aid,
+            field_name: 'row',
+            error_code: 'INVALID_ROW_DATA',
+            error_message: 'Required fields missing for new case, mobile (or REF mobile) not 10 digits, or invalid decimal amount.',
+            raw_row_json: row.raw_json,
+          });
+          continue;
+        }
+
+        const emiNorm = toDecimalString(emiRaw);
+        const posNorm = toDecimalString(posRaw);
+        const bccNorm = bccRaw ? toDecimalString(bccRaw) : '0.00';
+        const penalNorm = penalRaw ? toDecimalString(penalRaw) : '0.00';
+        const fcNorm = fcRaw
+          ? toDecimalString(fcRaw)
+          : computeApproxForeclosure(posNorm, bccNorm, penalNorm);
+        row.row_hash = crypto
+          .createHash('sha256')
+          .update([aid, name, mobile, ref1Name, ref1Mobile, ref2Name, ref2Mobile, city, resolvedState, bucket, emiNorm, posNorm, bccNorm, penalNorm, fcNorm].join('|'))
+          .digest('hex');
+
         newCount++;
         row.action_type = 'INSERT';
         row.diff_json = null;
       } else {
+        const mobValidIfProvided = !mobile || mobile.length === 10;
+        const emiValidIfProvided = !emiRaw || isDec(emiRaw);
+        const posValidIfProvided = !posRaw || isDec(posRaw);
+        if (!mobValidIfProvided || !ref1Valid || !ref2Valid || !emiValidIfProvided || !posValidIfProvided || !bccValid || !penalValid || !fcValid) {
+          errCount++;
+          row.action_type = 'ERROR';
+          store.importErrors.push({
+            id: store.nextImportErrorId++,
+            batch_id: batchId,
+            row_number: row.row_number,
+            agreement_id: aid,
+            field_name: 'row',
+            error_code: 'INVALID_ROW_DATA',
+            error_message: 'Mobile (or REF mobile) not 10 digits, or invalid decimal amount in update row.',
+            raw_row_json: row.raw_json,
+          });
+          continue;
+        }
+
+        const emiNorm = emiRaw ? toDecimalString(emiRaw) : existing.emi_amount;
+        const posNorm = posRaw ? toDecimalString(posRaw) : existing.principal_outstanding;
+        const bccNorm = bccRaw ? toDecimalString(bccRaw) : existing.bcc_pending;
+        const penalNorm = penalRaw ? toDecimalString(penalRaw) : existing.penal_pending;
+        const fcNorm = fcRaw
+          ? toDecimalString(fcRaw)
+          : (posRaw || bccRaw || penalRaw
+            ? computeApproxForeclosure(posNorm, bccNorm, penalNorm)
+            : (existing.approximate_foreclosure_amount ?? computeApproxForeclosure(posNorm, bccNorm, penalNorm)));
+
+        row.row_hash = crypto
+          .createHash('sha256')
+          .update([aid, name || existing.customer_name, mobile || existing.mobile_number, ref1Name, ref1Mobile, ref2Name, ref2Mobile, city || existing.city, resolvedState || existing.state || '', bucket || existing.bucket, emiNorm, posNorm, bccNorm, penalNorm, fcNorm].join('|'))
+          .digest('hex');
+
         const diffs: Record<string, { old: string; new: string }> = {};
         const compare: Array<[keyof CaseRecord, string]> = [
-          ['customer_name', name],
-          ['mobile_number', mobile],
-          ['ref1_name', ref1Name],
-          ['ref1_mobile', ref1Mobile],
-          ['ref2_name', ref2Name],
-          ['ref2_mobile', ref2Mobile],
-          ['city', city],
+          ...(name ? [['customer_name', name] as [keyof CaseRecord, string]] : []),
+          ...(mobile ? [['mobile_number', mobile] as [keyof CaseRecord, string]] : []),
+          ...(ref1Name ? [['ref1_name', ref1Name] as [keyof CaseRecord, string]] : []),
+          ...(ref1Mobile ? [['ref1_mobile', ref1Mobile] as [keyof CaseRecord, string]] : []),
+          ...(ref2Name ? [['ref2_name', ref2Name] as [keyof CaseRecord, string]] : []),
+          ...(ref2Mobile ? [['ref2_mobile', ref2Mobile] as [keyof CaseRecord, string]] : []),
+          ...(city ? [['city', city] as [keyof CaseRecord, string]] : []),
           ...(stateRaw ? [['state', resolvedState] as [keyof CaseRecord, string]] : []),
-          ['bucket', bucket],
-          ['emi_amount', emiNorm],
-          ['principal_outstanding', posNorm],
-          ['bcc_pending', bccNorm],
-          ['penal_pending', penalNorm],
-          ['approximate_foreclosure_amount', fcNorm],
+          ...(bucket ? [['bucket', bucket] as [keyof CaseRecord, string]] : []),
+          ...(emiRaw ? [['emi_amount', emiNorm] as [keyof CaseRecord, string]] : []),
+          ...(posRaw ? [['principal_outstanding', posNorm] as [keyof CaseRecord, string]] : []),
+          ...(bccRaw ? [['bcc_pending', bccNorm] as [keyof CaseRecord, string]] : []),
+          ...(penalRaw ? [['penal_pending', penalNorm] as [keyof CaseRecord, string]] : []),
+          ...(fcRaw || posRaw || bccRaw || penalRaw
+            ? [['approximate_foreclosure_amount', fcNorm] as [keyof CaseRecord, string]]
+            : []),
         ];
         for (const [fld, newVal] of compare) {
           const oldVal = existing[fld] === null || existing[fld] === undefined ? '' : String(existing[fld]);
@@ -3691,14 +3902,21 @@ async function startServer() {
             diffs[fld] = { old: oldVal, new: newVal };
           }
         }
-        if (Object.keys(diffs).length === 0) {
+        // Check if any non-core unmapped or extended fields add new data
+        const mappedHeaderSet = new Set(Object.values(mapping).filter(Boolean));
+        const hasNewExtras = Object.entries(row.raw_json ?? {}).some(([k, v]) => {
+          if (mappedHeaderSet.has(k)) return false;
+          const s = String(v ?? '').trim();
+          return s !== '' && (existing.extra_attributes_json?.[k] ?? '') !== s;
+        });
+        if (Object.keys(diffs).length === 0 && !hasNewExtras) {
           skipCount++;
           row.action_type = 'SKIP_UNCHANGED';
           row.diff_json = null;
         } else {
           updateCount++;
           row.action_type = 'UPDATE';
-          row.diff_json = diffs;
+          row.diff_json = Object.keys(diffs).length > 0 ? diffs : { enriched_columns: { old: '—', new: 'Extra columns updated' } };
         }
       }
     }
@@ -3714,7 +3932,7 @@ async function startServer() {
     return sendOk(res, {
       batch: {
         ...batch,
-        client_name: store.clients.find((c) => c.id === batch.client_id)?.name ?? 'Client',
+        client_name: clientRec?.name ?? 'Client',
       },
       errors: store.importErrors.filter((e) => e.batch_id === batchId).slice(0, 100),
       sample_changes: rows.filter((r) => r.action_type === 'INSERT' || r.action_type === 'UPDATE').slice(0, 50),
@@ -3789,8 +4007,56 @@ async function startServer() {
     let inserted = 0;
     let updated = 0;
 
+    const firstSampleRaw = store.importRows.find((r) => r.batch_id === batchId)?.raw_json ?? {};
+    const fileHeaders = batch.source_headers?.length ? batch.source_headers : Object.keys(firstSampleRaw);
+    batch.source_headers = fileHeaders;
+    const clientObj = store.clients.find((cl) => cl.id === batch.client_id);
+    if (clientObj && (!clientObj.expected_master_headers || clientObj.expected_master_headers.length === 0)) {
+      clientObj.expected_master_headers = fileHeaders;
+    }
+    const baselineHeaders = clientObj?.expected_master_headers ?? [];
+    const lowerFileHeaders = new Set(fileHeaders.map((h) => h.trim().toLowerCase()));
+    const missingExpectedCols = baselineHeaders.filter((h) => !lowerFileHeaders.has(h.trim().toLowerCase()));
+    batch.missing_expected_columns = missingExpectedCols;
+
+    const EXTENDED_TEXT_FIELDS = [
+      'father_or_spouse_name', 'alternate_mobile', 'email', 'current_address', 'permanent_address',
+      'office_address', 'pincode', 'landmark', 'employer_name', 'co_borrower_name', 'co_borrower_mobile',
+      'guarantor_name', 'guarantor_mobile', 'product_type', 'branch_name', 'disbursal_date',
+      'first_emi_date', 'maturity_date', 'nach_status', 'last_bank_payment_date', 'allocation_month',
+      'asset_description', 'registration_number', 'engine_number', 'chassis_number',
+    ] as const;
+    const EXTENDED_DEC_FIELDS = ['sanctioned_loan_amount', 'overdue_amount', 'last_bank_payment_amount'] as const;
+    const EXTENDED_INT_FIELDS = ['tenure_months', 'emi_paid_count', 'emi_pending_count', 'dpd_days', 'emi_due_day'] as const;
+    const mappedSourceSet = new Set(
+      Object.values(mapping)
+        .filter((v) => typeof v === 'string' && v.trim() !== '')
+        .map((v) => v.trim().toLowerCase())
+    );
+    const CORE_HANDLED_LOWER = new Set([
+      'agreement_id', 'customer_name', 'mobile_number', 'ref1_name', 'ref1_mobile', 'ref2_name', 'ref2_mobile',
+      'city', 'state', 'bucket', 'emi_amount', 'principal_outstanding', 'bcc_pending', 'penal_pending',
+      'approximate_foreclosure_amount', ...EXTENDED_TEXT_FIELDS, ...EXTENDED_DEC_FIELDS, ...EXTENDED_INT_FIELDS,
+    ]);
+
+    const extractExtras = (raw: Record<string, string>) => {
+      const extras: Record<string, string> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        const cleanV = String(v ?? '').trim();
+        if (!cleanV) continue;
+        const kl = k.trim().toLowerCase();
+        if (mappedSourceSet.has(kl) || CORE_HANDLED_LOWER.has(kl)) continue;
+        extras[k.trim()] = cleanV;
+      }
+      return extras;
+    };
+
     for (const r of actionable) {
-      const getVal = (f: string) => String(r.raw_json[mapping[f] ?? f] ?? '').trim();
+      const getVal = (f: string) => {
+        const mk = mapping[f];
+        if (mk) return String(r.raw_json[mk] ?? '').trim();
+        return String(r.raw_json[f] ?? '').trim();
+      };
       const aid = r.agreement_id!;
       const name = getVal('customer_name');
       const mob = getVal('mobile_number').replace(/\D+/g, '');
@@ -3801,18 +4067,22 @@ async function startServer() {
       const city = getVal('city');
       const stateRaw = getVal('state');
       const resolvedState = inferStateFromCity(city, stateRaw || null);
-      const bkt = normalizeBucketCode(getVal('bucket'));
-      const emi = toDecimalString(getVal('emi_amount').replace(/,/g, ''));
-      const pos = toDecimalString(getVal('principal_outstanding').replace(/,/g, ''));
+      const bktRaw = getVal('bucket');
+      const bkt = bktRaw ? normalizeBucketCode(bktRaw) : '';
+      const emiRaw = getVal('emi_amount').replace(/,/g, '');
+      const posRaw = getVal('principal_outstanding').replace(/,/g, '');
+      const emi = emiRaw ? toDecimalString(emiRaw) : '0.00';
+      const pos = posRaw ? toDecimalString(posRaw) : '0.00';
       const bccRaw = getVal('bcc_pending').replace(/,/g, '');
       const penalRaw = getVal('penal_pending').replace(/,/g, '');
       const bcc = bccRaw ? toDecimalString(bccRaw) : '0.00';
       const penal = penalRaw ? toDecimalString(penalRaw) : '0.00';
       const fcRaw = getVal('approximate_foreclosure_amount').replace(/,/g, '');
       const fc = fcRaw ? toDecimalString(fcRaw) : computeApproxForeclosure(pos, bcc, penal);
+      const rowExtras = extractExtras(r.raw_json);
 
       if (r.action_type === 'INSERT') {
-        store.cases.push({
+        const newRec: CaseRecord = {
           id: store.nextCaseId++,
           organization_id: auth.organization.id,
           client_id: batch.client_id,
@@ -3831,6 +4101,9 @@ async function startServer() {
           bcc_pending: bcc,
           penal_pending: penal,
           approximate_foreclosure_amount: fc,
+          extra_attributes_json: Object.keys(rowExtras).length > 0 ? rowExtras : null,
+          missing_columns_json: missingExpectedCols.length > 0 ? [...missingExpectedCols] : null,
+          last_enriched_at: null,
           current_owner_id: null,
           case_status: 'UNASSIGNED',
           settlement_status: 'UNSETTLED',
@@ -3853,32 +4126,75 @@ async function startServer() {
           row_version: 1,
           created_at: ts,
           updated_at: ts,
-        });
+        };
+        for (const tf of EXTENDED_TEXT_FIELDS) {
+          const val = getVal(tf);
+          if (val) (newRec as unknown as Record<string, unknown>)[tf] = val;
+        }
+        for (const df of EXTENDED_DEC_FIELDS) {
+          const val = getVal(df).replace(/,/g, '');
+          if (val) (newRec as unknown as Record<string, unknown>)[df] = toDecimalString(val);
+        }
+        for (const nf of EXTENDED_INT_FIELDS) {
+          const val = getVal(nf).replace(/,/g, '');
+          if (val && Number.isFinite(Number(val))) (newRec as unknown as Record<string, unknown>)[nf] = Math.trunc(Number(val));
+        }
+        store.cases.push(newRec);
         inserted++;
       } else {
         const existing = store.cases.find(
           (c) => c.organization_id === auth.organization.id && c.client_id === batch.client_id && c.agreement_id === aid
         );
         if (existing) {
-          // Preserves current_owner_id, case_status, and ownership history!
-          existing.customer_name = name;
-          existing.mobile_number = mob;
-          if (mapping.ref1_name) existing.ref1_name = ref1Name;
-          if (mapping.ref1_mobile) existing.ref1_mobile = ref1Mob;
-          if (mapping.ref2_name) existing.ref2_name = ref2Name;
-          if (mapping.ref2_mobile) existing.ref2_mobile = ref2Mob;
-          existing.city = city;
+          // Preserves current_owner_id, case_status, and ownership history — and never blanks missing columns!
+          if (name) existing.customer_name = name;
+          if (mob.length === 10) existing.mobile_number = mob;
+          if (mapping.ref1_name && ref1Name) existing.ref1_name = ref1Name;
+          if (mapping.ref1_mobile && ref1Mob) existing.ref1_mobile = ref1Mob;
+          if (mapping.ref2_name && ref2Name) existing.ref2_name = ref2Name;
+          if (mapping.ref2_mobile && ref2Mob) existing.ref2_mobile = ref2Mob;
+          if (city) existing.city = city;
           if (stateRaw) {
-            existing.state = inferStateFromCity(city, stateRaw);
-          } else if (!existing.state) {
-            existing.state = inferStateFromCity(city);
+            existing.state = inferStateFromCity(city || existing.city, stateRaw);
+          } else if (!existing.state && (city || existing.city)) {
+            existing.state = inferStateFromCity(city || existing.city);
           }
-          existing.bucket = bkt;
-          existing.emi_amount = emi;
-          existing.principal_outstanding = pos;
-          existing.bcc_pending = bcc;
-          existing.penal_pending = penal;
-          existing.approximate_foreclosure_amount = fc;
+          if (bkt) existing.bucket = bkt;
+          if (emiRaw) existing.emi_amount = emi;
+          if (posRaw) existing.principal_outstanding = pos;
+          if (bccRaw) existing.bcc_pending = bcc;
+          if (penalRaw) existing.penal_pending = penal;
+          if (fcRaw) {
+            existing.approximate_foreclosure_amount = fc;
+          } else if (posRaw || bccRaw || penalRaw) {
+            existing.approximate_foreclosure_amount = computeApproxForeclosure(
+              existing.principal_outstanding,
+              existing.bcc_pending,
+              existing.penal_pending
+            );
+          }
+          for (const tf of EXTENDED_TEXT_FIELDS) {
+            const val = getVal(tf);
+            if (val) (existing as unknown as Record<string, unknown>)[tf] = val;
+          }
+          for (const df of EXTENDED_DEC_FIELDS) {
+            const val = getVal(df).replace(/,/g, '');
+            if (val) (existing as unknown as Record<string, unknown>)[df] = toDecimalString(val);
+          }
+          for (const nf of EXTENDED_INT_FIELDS) {
+            const val = getVal(nf).replace(/,/g, '');
+            if (val && Number.isFinite(Number(val))) (existing as unknown as Record<string, unknown>)[nf] = Math.trunc(Number(val));
+          }
+          if (Object.keys(rowExtras).length > 0) {
+            existing.extra_attributes_json = { ...(existing.extra_attributes_json ?? {}), ...rowExtras };
+          }
+          const missSet = new Set<string>(missingExpectedCols);
+          for (const mk of Array.from(missSet)) {
+            if ((existing as unknown as Record<string, unknown>)[mk] || existing.extra_attributes_json?.[mk]) {
+              missSet.delete(mk);
+            }
+          }
+          existing.missing_columns_json = missSet.size > 0 ? Array.from(missSet) : null;
           existing.import_batch_id = batchId;
           existing.row_version++;
           existing.updated_at = ts;
@@ -3909,7 +4225,13 @@ async function startServer() {
     batch.confirmed_at = ts;
     batch.completed_at = ts;
 
-    const result = { batch_id: batchId, status: batch.status, inserted, updated };
+    const result = {
+      batch_id: batchId,
+      status: batch.status,
+      inserted,
+      updated,
+      missing_expected_columns: missingExpectedCols,
+    };
     recordAudit(res, {
       organization_id: auth.organization.id,
       client_id: batch.client_id,
@@ -5101,9 +5423,13 @@ async function startServer() {
           c.current_owner_id === null &&
           c.settlement_status !== 'CONFIRMED_SETTLED'
       ).length;
-      const pendingTransfers = store.transferRequests.filter(
+      const pendingMgmtTransfers = store.transferRequests.filter(
         (tr) => tr.organization_id === auth.organization.id && tr.status === 'PENDING_MANAGEMENT'
       ).length;
+      const pendingRecipientTransfers = store.transferRequests.filter(
+        (tr) => tr.organization_id === auth.organization.id && tr.status === 'PENDING_RECIPIENT'
+      ).length;
+      const pendingTransfers = pendingMgmtTransfers + pendingRecipientTransfers;
       const pendingPayments = store.paymentTransactions.filter(
         (pt) => pt.organization_id === auth.organization.id && pt.decision_status === 'PENDING_REVIEW'
       ).length;
@@ -5121,6 +5447,8 @@ async function startServer() {
         pending_releases: pendingReleases,
         ready_to_assign: readyToAssign,
         pending_transfers: pendingTransfers,
+        pending_mgmt_transfers: pendingMgmtTransfers,
+        pending_recipient_transfers: pendingRecipientTransfers,
         pending_payments: pendingPayments,
         unattributed_payments: unattributedPayments,
         reassigned_paid_cases: reassignedPaidCases,
@@ -6559,6 +6887,17 @@ async function startServer() {
       },
     });
 
+    pushNotification({
+      organization_id: auth.organization.id,
+      user_id: receivingUserId,
+      type: 'TRANSFER_REQUEST_INCOMING',
+      title: `New Peer Transfer #${trId} (${selectedCases.length} Cases)`,
+      message: `${auth.user.full_name} wants to transfer ${selectedCases.length} case(s) to you. Review and Accept/Reject on Transfers page.`,
+      entity_type: 'transfer_request',
+      entity_id: String(trId),
+      route: '/transfers',
+    });
+
     const responseBody = {
       ok: true,
       data: {
@@ -6610,6 +6949,25 @@ async function startServer() {
         before_json: { status: 'PENDING_RECIPIENT' },
         after_json: { status: 'PENDING_MANAGEMENT' },
       });
+      pushNotification({
+        organization_id: auth.organization.id,
+        user_id: tr.requesting_user_id,
+        type: 'TRANSFER_PENDING_MGMT',
+        title: `Transfer #${tr.id} Accepted — Awaiting Mgmt Approval`,
+        message: `${auth.user.full_name} accepted your transfer request. Pending Management sign-off.`,
+        entity_type: 'transfer_request',
+        entity_id: String(tr.id),
+        route: '/transfers',
+      });
+      notifyManagementUsers({
+        organization_id: auth.organization.id,
+        type: 'TRANSFER_APPROVAL_NEEDED',
+        title: `Peer Transfer #${tr.id} Needs Sign-Off`,
+        message: `${auth.user.full_name} accepted a transfer from ${store.users.find((u) => u.id === tr.requesting_user_id)?.full_name ?? 'Executive'}. Approve to move ownership.`,
+        entity_type: 'transfer_request',
+        entity_id: String(tr.id),
+        route: '/transfers',
+      });
       return sendOk(res, { id: tr.id, status: 'PENDING_MANAGEMENT' });
     }
 
@@ -6640,6 +6998,16 @@ async function startServer() {
       entity_id: String(tr.id),
       before_json: { status: 'PENDING_RECIPIENT', owner_id: tr.requesting_user_id },
       after_json: { status: 'ACCEPTED', owner_id: tr.receiving_user_id, case_ids: exec.caseIds },
+    });
+    pushNotification({
+      organization_id: auth.organization.id,
+      user_id: tr.requesting_user_id,
+      type: 'TRANSFER_ACCEPTED',
+      title: `Transfer #${tr.id} Completed (${exec.caseIds.length} Cases)`,
+      message: `${auth.user.full_name} accepted your peer transfer. Ownership moved immediately.`,
+      entity_type: 'transfer_request',
+      entity_id: String(tr.id),
+      route: '/transfers',
     });
     return sendOk(res, { id: tr.id, status: 'ACCEPTED', transferred_count: exec.caseIds.length });
   });
@@ -6684,6 +7052,18 @@ async function startServer() {
       before_json: { status: 'PENDING_MANAGEMENT', owner_id: tr.requesting_user_id },
       after_json: { status: 'APPROVED', owner_id: tr.receiving_user_id, case_ids: exec.caseIds },
     });
+    for (const targetUid of Array.from(new Set([tr.requesting_user_id, tr.receiving_user_id]))) {
+      pushNotification({
+        organization_id: auth.organization.id,
+        user_id: targetUid,
+        type: 'TRANSFER_APPROVED',
+        title: `Transfer #${tr.id} Approved by Management`,
+        message: `${auth.user.full_name} approved Transfer #${tr.id} (${exec.caseIds.length} cases). Ownership updated.`,
+        entity_type: 'transfer_request',
+        entity_id: String(tr.id),
+        route: '/transfers',
+      });
+    }
     return sendOk(res, { id: tr.id, status: 'APPROVED', transferred_count: exec.caseIds.length });
   });
 
@@ -6732,6 +7112,19 @@ async function startServer() {
       before_json: { status: prevStatus },
       after_json: { status: 'REJECTED', reason },
     });
+    for (const targetUid of Array.from(new Set([tr.requesting_user_id, tr.receiving_user_id]))) {
+      if (targetUid === auth.user.id) continue;
+      pushNotification({
+        organization_id: auth.organization.id,
+        user_id: targetUid,
+        type: 'TRANSFER_REJECTED',
+        title: `Transfer #${tr.id} Rejected`,
+        message: `${auth.user.full_name} rejected Transfer #${tr.id}. Reason: ${reason}`,
+        entity_type: 'transfer_request',
+        entity_id: String(tr.id),
+        route: '/transfers',
+      });
+    }
     return sendOk(res, { id: tr.id, status: 'REJECTED' });
   });
 
@@ -6765,6 +7158,16 @@ async function startServer() {
       before_json: { status: prevStatus },
       after_json: { status: 'CANCELLED' },
     });
+    pushNotification({
+      organization_id: auth.organization.id,
+      user_id: tr.receiving_user_id,
+      type: 'TRANSFER_CANCELLED',
+      title: `Transfer #${tr.id} Withdrawn`,
+      message: `${auth.user.full_name} cancelled Transfer #${tr.id}.`,
+      entity_type: 'transfer_request',
+      entity_id: String(tr.id),
+      route: '/transfers',
+    });
     return sendOk(res, { id: tr.id, status: 'CANCELLED' });
   });
 
@@ -6797,6 +7200,14 @@ async function startServer() {
     for (const cid of caseIds) {
       const c = store.cases.find((ca) => ca.id === cid && ca.organization_id === auth.organization.id);
       if (!c) return sendError(res, 404, 'CASE_NOT_FOUND', `Case #${cid} was not found.`);
+      if (!targetUser.authorized_client_ids.includes(c.client_id)) {
+        return sendError(
+          res,
+          403,
+          'RECIPIENT_CLIENT_UNAUTHORIZED',
+          `Target executive lacks permission for client on agreement ${c.agreement_id}.`
+        );
+      }
       if (c.is_locked || c.settlement_status === 'CONFIRMED_SETTLED' || c.case_status === 'RELEASE_REQUESTED') {
         return sendError(res, 409, 'CASE_INELIGIBLE', `Agreement ${c.agreement_id} is locked, settled, or pending release.`);
       }
@@ -6804,6 +7215,26 @@ async function startServer() {
     }
 
     const ts = nowIso();
+    const trId = store.nextTransferRequestId++;
+    store.transferRequests.push({
+      id: trId,
+      organization_id: auth.organization.id,
+      requesting_user_id: auth.user.id,
+      receiving_user_id: targetUserId,
+      request_kind: 'MANAGEMENT_DIRECT_REASSIGN',
+      reason,
+      status: 'APPROVED',
+      requires_management_approval: false,
+      recipient_decision_reason: null,
+      recipient_decided_at: null,
+      management_decision_by: auth.user.id,
+      management_decision_reason: reason,
+      management_decided_at: ts,
+      final_ownership_at: ts,
+      created_at: ts,
+      updated_at: ts,
+    });
+
     for (const c of selectedCases) {
       const prevOwner = c.current_owner_id;
       const prevStatus = c.case_status;
@@ -6821,8 +7252,21 @@ async function startServer() {
         assignment_type: 'MANAGEMENT_REASSIGN',
         assigned_by: auth.user.id,
         assignment_batch_id: null,
-        transfer_reference: null,
+        transfer_reference: trId,
         release_reference: null,
+      });
+
+      store.transferItems.push({
+        id: store.nextTransferItemId++,
+        transfer_request_id: trId,
+        organization_id: auth.organization.id,
+        client_id: c.client_id,
+        case_id: c.id,
+        agreement_id: c.agreement_id,
+        case_row_version: c.row_version,
+        item_status: 'TRANSFERRED',
+        ineligible_reason: null,
+        created_at: ts,
       });
 
       c.current_owner_id = targetUserId;
@@ -6839,11 +7283,22 @@ async function startServer() {
         entity_type: 'case',
         entity_id: String(c.id),
         before_json: { owner_id: prevOwner, case_status: prevStatus },
-        after_json: { owner_id: targetUserId, case_status: 'ACTIVE', reason },
+        after_json: { owner_id: targetUserId, case_status: 'ACTIVE', reason, transfer_request_id: trId },
       });
     }
 
-    const responseBody = { ok: true, data: { reassigned_count: selectedCases.length, target_user_id: targetUserId } };
+    pushNotification({
+      organization_id: auth.organization.id,
+      user_id: targetUserId,
+      type: 'TRANSFER_DIRECT_REASSIGN',
+      title: `${selectedCases.length} Case${selectedCases.length === 1 ? '' : 's'} Directly Assigned to You`,
+      message: `${auth.user.full_name} reassigned ${selectedCases.length} case(s) to you. Reason: ${reason}`,
+      entity_type: 'transfer_request',
+      entity_id: String(trId),
+      route: '/transfers',
+    });
+
+    const responseBody = { ok: true, data: { reassigned_count: selectedCases.length, target_user_id: targetUserId, transfer_request_id: trId } };
     if (idemHeader) {
       store.idempotencyStore.set(`${auth.organization.id}:POST /api/v1/transfers/direct-reassign:${idemHeader}`, {
         request_hash: reqHash,
@@ -9842,6 +10297,725 @@ async function startServer() {
     const { organization } = res.locals.auth as AuthContext;
     const rows = store.auditLogs.filter((a) => a.organization_id === organization.id).slice(0, 80);
     return sendOk(res, rows, { page: 1, per_page: 80, total: rows.length });
+  });
+
+  app.post('/api/v1/cases/:id/reveal-phone', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const caseId = Number(req.params.id);
+    const caseRec = store.cases.find((c) => c.id === caseId && c.organization_id === auth.organization.id);
+    if (!caseRec) return sendError(res, 404, 'CASE_NOT_FOUND', 'Case record not found.');
+    if (!auth.authorizedClientIds.includes(caseRec.client_id)) {
+      return sendError(res, 403, 'FORBIDDEN_CLIENT_SCOPE', 'You do not have access to this client.');
+    }
+    if (auth.user.role !== 'MANAGEMENT' && caseRec.current_owner_id !== auth.user.id) {
+      return sendError(res, 403, 'FORBIDDEN_CASE_ACCESS', 'You can only reveal numbers for cases assigned to you.');
+    }
+
+    const rawSlot = String(req.body?.slot ?? 'MAIN').trim().toUpperCase();
+    const slot: 'MAIN' | 'REF1' | 'REF2' | 'ALT' =
+      rawSlot === 'REF1' || rawSlot === 'REF2' || rawSlot === 'ALT' ? rawSlot : 'MAIN';
+    const phoneNumber =
+      slot === 'REF1'
+        ? caseRec.ref1_mobile
+        : slot === 'REF2'
+        ? caseRec.ref2_mobile
+        : slot === 'ALT'
+        ? caseRec.alternate_mobile ?? null
+        : caseRec.mobile_number;
+    if (!phoneNumber || !String(phoneNumber).trim()) {
+      return sendError(res, 422, 'NO_NUMBER_ON_SLOT', `No mobile number stored for slot ${slot}.`);
+    }
+
+    const masked = maskPhoneNumber(phoneNumber) ?? 'XXXX';
+    const ts = nowIso();
+    const session: CaseCallSessionRecord = {
+      id: store.nextCallSessionId++,
+      organization_id: auth.organization.id,
+      client_id: caseRec.client_id,
+      case_id: caseRec.id,
+      user_id: auth.user.id,
+      phone_slot: slot,
+      masked_number: masked,
+      started_at: ts,
+      ended_at: null,
+      duration_seconds: null,
+      feedback_id: null,
+      status: 'OPEN',
+    };
+    store.callSessions.push(session);
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: caseRec.client_id,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'PHONE_NUMBER_REVEALED_CALL_STARTED',
+      entity_type: 'case',
+      entity_id: String(caseRec.id),
+      before_json: null,
+      after_json: { session_id: session.id, slot, masked_number: masked },
+    });
+
+    return res.status(201).json({
+      ok: true,
+      data: {
+        session_id: session.id,
+        case_id: caseRec.id,
+        slot,
+        phone_number: String(phoneNumber),
+        masked_number: masked,
+        started_at: ts,
+      },
+    });
+  });
+
+  app.get('/api/v1/work-mode', requireAuth(false), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    let current = store.workSessions
+      .filter((s) => s.organization_id === auth.organization.id && s.user_id === auth.user.id && s.ended_at === null)
+      .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at))[0];
+
+    if (!current) {
+      const ts = nowIso();
+      current = {
+        id: store.nextWorkSessionId++,
+        organization_id: auth.organization.id,
+        user_id: auth.user.id,
+        state: 'WORKING',
+        reason: 'Shift Started',
+        started_at: ts,
+        ended_at: null,
+        duration_seconds: null,
+        last_heartbeat_at: ts,
+      };
+      store.workSessions.push(current);
+    }
+
+    const todayIst = formatIstDateTimeParts(nowIso()).dateIst;
+    const nowMs = Date.now();
+    let workingSec = 0;
+    let breakSec = 0;
+    let idleSec = 0;
+    for (const s of store.workSessions) {
+      if (s.organization_id !== auth.organization.id || s.user_id !== auth.user.id) continue;
+      if (formatIstDateTimeParts(s.started_at).dateIst !== todayIst) continue;
+      const dur = s.duration_seconds !== null ? s.duration_seconds : Math.max(0, Math.round((nowMs - Date.parse(s.started_at)) / 1000));
+      if (s.state === 'WORKING') workingSec += dur;
+      else if (s.state === 'ON_BREAK') breakSec += dur;
+      else if (s.state === 'IDLE') idleSec += dur;
+    }
+
+    const callsToday = store.callSessions.filter(
+      (cs) =>
+        cs.organization_id === auth.organization.id &&
+        cs.user_id === auth.user.id &&
+        formatIstDateTimeParts(cs.started_at).dateIst === todayIst
+    ).length;
+
+    const fbToday = store.feedback.filter(
+      (f) =>
+        f.organization_id === auth.organization.id &&
+        f.user_id === auth.user.id &&
+        formatIstDateTimeParts(f.created_at).dateIst === todayIst
+    );
+    const callDurs = fbToday.map((f) => f.call_duration_seconds).filter((n): n is number => typeof n === 'number' && n > 0);
+    const gapDurs = fbToday.map((f) => f.feedback_gap_seconds).filter((n): n is number => typeof n === 'number' && n > 0);
+
+    return sendOk(res, {
+      state: current.state,
+      current_session: current,
+      today: {
+        working_seconds: workingSec,
+        break_seconds: breakSec,
+        idle_seconds: idleSec,
+        calls_revealed_today: callsToday,
+        feedback_submitted_today: fbToday.length,
+        avg_call_duration_seconds: callDurs.length > 0 ? Math.round(callDurs.reduce((a, b) => a + b, 0) / callDurs.length) : null,
+        avg_feedback_gap_seconds: gapDurs.length > 0 ? Math.round(gapDurs.reduce((a, b) => a + b, 0) / gapDurs.length) : null,
+      },
+    });
+  });
+
+  app.post('/api/v1/work-mode', requireAuth(true), (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const rawState = String(req.body?.state ?? 'WORKING').trim().toUpperCase();
+    if (rawState !== 'WORKING' && rawState !== 'ON_BREAK' && rawState !== 'IDLE') {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'State must be WORKING, ON_BREAK, or IDLE.');
+    }
+    const state = rawState as WorkStateCode;
+    const reason = String(req.body?.reason ?? '').trim();
+    const heartbeat = Boolean(req.body?.heartbeat);
+    const ts = nowIso();
+
+    const current = store.workSessions
+      .filter((s) => s.organization_id === auth.organization.id && s.user_id === auth.user.id && s.ended_at === null)
+      .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at))[0];
+
+    if (heartbeat && current && current.state === state) {
+      current.last_heartbeat_at = ts;
+      return sendOk(res, { state, session: current });
+    }
+    if (current && current.state === state && (!reason || reason === (current.reason ?? ''))) {
+      current.last_heartbeat_at = ts;
+      return sendOk(res, { state, session: current });
+    }
+
+    if (current) {
+      current.ended_at = ts;
+      current.duration_seconds = Math.max(1, Math.round((Date.parse(ts) - Date.parse(current.started_at)) / 1000));
+    }
+
+    const finalReason =
+      reason ||
+      (state === 'ON_BREAK'
+        ? 'Tea / Short Break'
+        : state === 'IDLE'
+        ? 'No user activity detected (Auto-Idle)'
+        : 'Active Work Resumed');
+
+    const created: UserWorkSessionRecord = {
+      id: store.nextWorkSessionId++,
+      organization_id: auth.organization.id,
+      user_id: auth.user.id,
+      state,
+      reason: finalReason,
+      started_at: ts,
+      ended_at: null,
+      duration_seconds: null,
+      last_heartbeat_at: ts,
+    };
+    store.workSessions.push(created);
+
+    recordAudit(res, {
+      organization_id: auth.organization.id,
+      client_id: null,
+      user_id: auth.user.id,
+      role_code: auth.user.role,
+      action: 'USER_WORK_STATE_CHANGED',
+      entity_type: 'user_work_session',
+      entity_id: String(created.id),
+      before_json: current ? { state: current.state } : null,
+      after_json: { state, reason: finalReason },
+    });
+
+    return sendOk(res, { state, session: created });
+  });
+
+  app.get('/api/v1/work-mode/monitor', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const todayIst = formatIstDateTimeParts(nowIso()).dateIst;
+    const nowMs = Date.now();
+    const employees = store.users
+      .filter((u) => u.organization_id === auth.organization.id && u.role === 'EMPLOYEE' && u.status === 'ACTIVE')
+      .sort((a, b) => a.full_name.localeCompare(b.full_name));
+
+    const executives = employees.map((emp) => {
+      const cur = store.workSessions
+        .filter((s) => s.organization_id === auth.organization.id && s.user_id === emp.id && s.ended_at === null)
+        .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at))[0];
+
+      let workingSec = 0;
+      let breakSec = 0;
+      let idleSec = 0;
+      for (const s of store.workSessions) {
+        if (s.organization_id !== auth.organization.id || s.user_id !== emp.id) continue;
+        if (formatIstDateTimeParts(s.started_at).dateIst !== todayIst) continue;
+        const dur = s.duration_seconds !== null ? s.duration_seconds : Math.max(0, Math.round((nowMs - Date.parse(s.started_at)) / 1000));
+        if (s.state === 'WORKING') workingSec += dur;
+        else if (s.state === 'ON_BREAK') breakSec += dur;
+        else if (s.state === 'IDLE') idleSec += dur;
+      }
+
+      const callsToday = store.callSessions.filter(
+        (cs) =>
+          cs.organization_id === auth.organization.id &&
+          cs.user_id === emp.id &&
+          formatIstDateTimeParts(cs.started_at).dateIst === todayIst
+      ).length;
+
+      const fbToday = store.feedback
+        .filter(
+          (f) =>
+            f.organization_id === auth.organization.id &&
+            f.user_id === emp.id &&
+            formatIstDateTimeParts(f.created_at).dateIst === todayIst
+        )
+        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+      const callDurs = fbToday.map((f) => f.call_duration_seconds).filter((n): n is number => typeof n === 'number' && n > 0);
+      const gapDurs = fbToday.map((f) => f.feedback_gap_seconds).filter((n): n is number => typeof n === 'number' && n > 0);
+
+      return {
+        user_id: emp.id,
+        full_name: emp.full_name,
+        employee_code: emp.employee_code,
+        city: emp.city,
+        current_state: cur?.state ?? 'OFFLINE',
+        current_reason: cur?.reason ?? null,
+        state_since: cur?.started_at ?? null,
+        working_seconds_today: workingSec,
+        break_seconds_today: breakSec,
+        idle_seconds_today: idleSec,
+        calls_revealed_today: callsToday,
+        feedback_count_today: fbToday.length,
+        last_feedback_at: fbToday[0]?.created_at ?? null,
+        avg_call_duration_seconds: callDurs.length > 0 ? Math.round(callDurs.reduce((a, b) => a + b, 0) / callDurs.length) : null,
+        avg_feedback_gap_seconds: gapDurs.length > 0 ? Math.round(gapDurs.reduce((a, b) => a + b, 0) / gapDurs.length) : null,
+      };
+    });
+
+    return sendOk(res, { executives });
+  });
+
+  app.get('/api/v1/dashboard/master-pivot', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const clientId = Number(req.query.client_id ?? 0);
+    if (clientId > 0 && !auth.authorizedClientIds.includes(clientId)) {
+      return sendError(res, 403, 'FORBIDDEN_CLIENT_SCOPE', 'You do not have access to this client.');
+    }
+
+    const bucketFilter = String(req.query.bucket ?? '').trim();
+    const sizeFilter = String(req.query.size_class ?? 'ALL').trim().toUpperCase();
+    const rangeFilter = String(req.query.pos_range ?? 'ALL').trim().toUpperCase();
+
+    const clientsById = new Map(store.clients.map((cl) => [cl.id, cl]));
+    const { paidCaseIds } = getCasePaymentFlags(auth.organization.id);
+
+    const getRangeKey = (pos: number): string => {
+      if (pos <= 10000) return '0_10K';
+      if (pos <= 25000) return '10K_25K';
+      if (pos <= 50000) return '25K_50K';
+      if (pos <= 100000) return '50K_1L';
+      if (pos <= 500000) return '1L_5L';
+      return '5L_PLUS';
+    };
+
+    const baseCases = store.cases.filter((c) => {
+      if (c.organization_id !== auth.organization.id) return false;
+      if (!auth.authorizedClientIds.includes(c.client_id)) return false;
+      if (clientId > 0 && c.client_id !== clientId) return false;
+      if (bucketFilter && c.bucket !== bucketFilter) return false;
+      const cl = clientsById.get(c.client_id);
+      const small = isSmallCase(c, cl);
+      if (sizeFilter === 'SMALL' && !small) return false;
+      if (sizeFilter === 'LARGE' && small) return false;
+      if (rangeFilter !== 'ALL' && rangeFilter !== '' && getRangeKey(Number(c.principal_outstanding)) !== rangeFilter) {
+        return false;
+      }
+      return true;
+    });
+
+    const isPaidClosed = (c: CaseRecord) =>
+      paidCaseIds.has(c.id) || c.case_status === 'ALREADY_PAID' || c.settlement_status === 'CONFIRMED_SETTLED';
+
+    const assignedActive = baseCases.filter((c) => c.current_owner_id !== null && !isPaidClosed(c));
+    const unassignedRem = baseCases.filter((c) => c.current_owner_id === null && !isPaidClosed(c));
+    const freshUnassigned = unassignedRem.filter((c) => c.case_status === 'UNASSIGNED');
+    const readyPool = unassignedRem.filter((c) => c.case_status === 'READY_TO_ASSIGN');
+    const releaseReq = baseCases.filter((c) => c.case_status === 'RELEASE_REQUESTED');
+    const paidClosed = baseCases.filter(isPaidClosed);
+    const smallList = baseCases.filter((c) => isSmallCase(c, clientsById.get(c.client_id)));
+    const largeList = baseCases.filter((c) => !isSmallCase(c, clientsById.get(c.client_id)));
+
+    const activeClient = clientId > 0 ? clientsById.get(clientId) : clientsById.get(auth.authorizedClientIds[0] ?? 1);
+    const smallRuleSummary = activeClient
+      ? `POS ≤ ₹${Number(activeClient.small_case_pos_limit ?? '25000').toLocaleString('en-IN')} ${activeClient.small_case_rule_mode ?? 'AND'} EMI ≤ ₹${Number(activeClient.small_case_emi_limit ?? '5000').toLocaleString('en-IN')}`
+      : 'POS ≤ ₹25,000 AND EMI ≤ ₹5,000';
+
+    const bucketMap = new Map<string, CaseRecord[]>();
+    for (const c of baseCases) {
+      const arr = bucketMap.get(c.bucket) ?? [];
+      arr.push(c);
+      bucketMap.set(c.bucket, arr);
+    }
+    const bucketPivot = Array.from(bucketMap.entries())
+      .map(([bucket, list]) => {
+        const closed = list.filter(isPaidClosed);
+        const unassigned = list.filter((c) => c.current_owner_id === null && !isPaidClosed(c));
+        const pending = list.filter((c) => c.current_owner_id !== null && !isPaidClosed(c));
+        const small = list.filter((c) => isSmallCase(c, clientsById.get(c.client_id)));
+        return {
+          bucket,
+          total_cases: list.length,
+          total_pos: sumDecimalStrings(list.map((c) => c.principal_outstanding)),
+          unassigned_cases: unassigned.filter((c) => c.case_status === 'UNASSIGNED').length,
+          ready_pool_cases: unassigned.filter((c) => c.case_status === 'READY_TO_ASSIGN').length,
+          active_pending_cases: pending.length,
+          release_requested_cases: list.filter((c) => c.case_status === 'RELEASE_REQUESTED').length,
+          closed_paid_cases: closed.length,
+          small_cases: small.length,
+          large_cases: list.length - small.length,
+        };
+      })
+      .sort((a, b) => a.bucket.localeCompare(b.bucket));
+
+    const rangeDefs = [
+      { range_key: '0_10K', label: '₹0 – ₹10,000 (Micro)' },
+      { range_key: '10K_25K', label: '₹10,001 – ₹25,000 (Small)' },
+      { range_key: '25K_50K', label: '₹25,001 – ₹50,000 (Lower-Mid)' },
+      { range_key: '50K_1L', label: '₹50,001 – ₹1,00,000 (Mid)' },
+      { range_key: '1L_5L', label: '₹1,00,001 – ₹5,00,000 (High Value)' },
+      { range_key: '5L_PLUS', label: '> ₹5,00,000 (Top Value / HNI)' },
+    ];
+    const sizeRanges = rangeDefs.map((def) => {
+      const list = baseCases.filter((c) => getRangeKey(Number(c.principal_outstanding)) === def.range_key);
+      return {
+        range_key: def.range_key,
+        label: def.label,
+        case_count: list.length,
+        total_pos: sumDecimalStrings(list.map((c) => c.principal_outstanding)),
+        pending_count: list.filter((c) => c.current_owner_id !== null && !isPaidClosed(c)).length,
+        closed_paid_count: list.filter(isPaidClosed).length,
+        unassigned_count: list.filter((c) => c.current_owner_id === null && !isPaidClosed(c)).length,
+        small_rule_matched_count: list.filter((c) => isSmallCase(c, clientsById.get(c.client_id))).length,
+      };
+    });
+
+    const caseIdSet = new Set(baseCases.map((c) => c.id));
+    const dateMap = new Map<string, { cases: Set<number>; posList: string[]; batches: Set<number>; execs: Set<number> }>();
+    for (const oh of store.ownershipHistory) {
+      if (oh.organization_id !== auth.organization.id || !caseIdSet.has(oh.case_id)) continue;
+      const dateIst = formatIstDateTimeParts(oh.assigned_at).dateIst;
+      let entry = dateMap.get(dateIst);
+      if (!entry) {
+        entry = { cases: new Set(), posList: [], batches: new Set(), execs: new Set() };
+        dateMap.set(dateIst, entry);
+      }
+      if (!entry.cases.has(oh.case_id)) {
+        entry.cases.add(oh.case_id);
+        const c = baseCases.find((ca) => ca.id === oh.case_id);
+        if (c) entry.posList.push(c.principal_outstanding);
+      }
+      if (oh.assignment_batch_id) entry.batches.add(oh.assignment_batch_id);
+      entry.execs.add(oh.owner_id);
+    }
+    const dateAssignments = Array.from(dateMap.entries())
+      .map(([date_ist, e]) => ({
+        date_ist,
+        assigned_cases: e.cases.size,
+        assigned_pos: sumDecimalStrings(e.posList),
+        batches_count: e.batches.size,
+        executives_count: e.execs.size,
+      }))
+      .sort((a, b) => b.date_ist.localeCompare(a.date_ist))
+      .slice(0, 30);
+
+    return sendOk(res, {
+      funnel: {
+        total_uploaded: baseCases.length,
+        total_uploaded_pos: sumDecimalStrings(baseCases.map((c) => c.principal_outstanding)),
+        assigned_active: assignedActive.length,
+        assigned_active_pos: sumDecimalStrings(assignedActive.map((c) => c.principal_outstanding)),
+        unassigned_remaining: unassignedRem.length,
+        unassigned_remaining_pos: sumDecimalStrings(unassignedRem.map((c) => c.principal_outstanding)),
+        fresh_unassigned: freshUnassigned.length,
+        ready_to_assign: readyPool.length,
+        release_requested: releaseReq.length,
+        already_paid_or_settled: paidClosed.length,
+        already_paid_pos: sumDecimalStrings(paidClosed.map((c) => c.principal_outstanding)),
+        small_cases_count: smallList.length,
+        small_cases_pos: sumDecimalStrings(smallList.map((c) => c.principal_outstanding)),
+        large_cases_count: largeList.length,
+        large_cases_pos: sumDecimalStrings(largeList.map((c) => c.principal_outstanding)),
+      },
+      small_rule_summary: smallRuleSummary,
+      bucket_pivot: bucketPivot,
+      size_ranges: sizeRanges,
+      date_assignments: dateAssignments,
+    });
+  });
+
+  app.get('/api/v1/imports/client-schema/:clientId', requireAuth(false), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const clientId = Number(req.params.clientId);
+    const client = store.clients.find((c) => c.id === clientId && c.organization_id === auth.organization.id);
+    if (!client) return sendError(res, 404, 'CLIENT_NOT_FOUND', 'Client not found.');
+
+    const clientBatches = store.importBatches
+      .filter((b) => b.organization_id === auth.organization.id && b.client_id === clientId && b.import_type === 'MASTER_ALLOCATION')
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+    const firstBatch = clientBatches[0] ?? null;
+    const expectedHeaders =
+      client.expected_master_headers ??
+      firstBatch?.source_headers ??
+      (firstBatch ? Object.keys(firstBatch.column_mapping ?? {}) : [
+        'agreement_id', 'customer_name', 'mobile_number', 'city', 'state', 'bucket',
+        'emi_amount', 'principal_outstanding', 'bcc_pending', 'penal_pending', 'approximate_foreclosure_amount',
+        'ref1_name', 'ref1_mobile', 'ref2_name', 'ref2_mobile',
+      ]);
+
+    const casesForClient = store.cases.filter((c) => c.organization_id === auth.organization.id && c.client_id === clientId);
+    const missingSummaryMap = new Map<string, number>();
+    for (const c of casesForClient) {
+      for (const col of c.missing_columns_json ?? []) {
+        missingSummaryMap.set(col, (missingSummaryMap.get(col) ?? 0) + 1);
+      }
+    }
+
+    return sendOk(res, {
+      client_id: clientId,
+      client_name: client.name,
+      expected_headers: expectedHeaders,
+      baseline_batch_id: firstBatch?.id ?? null,
+      baseline_filename: firstBatch?.original_filename ?? null,
+      total_client_cases: casesForClient.length,
+      missing_field_counts: Array.from(missingSummaryMap.entries())
+        .map(([field, count]) => ({ field, missing_cases: count }))
+        .sort((a, b) => b.missing_cases - a.missing_cases),
+    });
+  });
+
+  app.post('/api/v1/imports/vlookup-enrich', requireAuth(true), requireManagement, (req, res) => {
+    const auth = res.locals.auth as AuthContext;
+    const mode = String(req.body?.mode ?? 'PREVIEW').trim().toUpperCase();
+    const clientId = Number(req.body?.client_id ?? 0);
+    const fileName = String(req.body?.file_name ?? 'supplementary_enrich.xlsx').trim();
+    const keyColumn = String(req.body?.key_column ?? 'agreement_id').trim();
+    const rows = Array.isArray(req.body?.rows) ? (req.body.rows as Array<Record<string, unknown>>) : [];
+    const columnMapping = (req.body?.column_mapping ?? {}) as Record<string, string>;
+
+    const client = store.clients.find((c) => c.id === clientId && c.organization_id === auth.organization.id);
+    if (!client) return sendError(res, 404, 'CLIENT_NOT_FOUND', 'Select a valid client before enrichment.');
+    if (!auth.authorizedClientIds.includes(clientId)) {
+      return sendError(res, 403, 'FORBIDDEN_CLIENT_SCOPE', 'You do not have access to this client.');
+    }
+    if (!keyColumn || rows.length === 0) {
+      return sendError(res, 422, 'VALIDATION_ERROR', 'Key column and non-empty rows are required.');
+    }
+
+    const STANDARD_CASE_FIELDS = new Set<string>([
+      'customer_name', 'father_or_spouse_name', 'mobile_number', 'alternate_mobile', 'email',
+      'ref1_name', 'ref1_mobile', 'ref2_name', 'ref2_mobile', 'co_borrower_name', 'co_borrower_mobile',
+      'guarantor_name', 'guarantor_mobile', 'city', 'state', 'current_address', 'permanent_address',
+      'office_address', 'pincode', 'landmark', 'employer_name', 'bucket', 'product_type', 'branch_name',
+      'sanctioned_loan_amount', 'tenure_months', 'emi_paid_count', 'emi_pending_count', 'dpd_days',
+      'emi_due_day', 'overdue_amount', 'disbursal_date', 'first_emi_date', 'maturity_date', 'nach_status',
+      'last_bank_payment_date', 'last_bank_payment_amount', 'allocation_month', 'asset_description',
+      'registration_number', 'engine_number', 'chassis_number',
+    ]);
+
+    const rawHeaders = Array.from(new Set(rows.flatMap((r) => Object.keys(r ?? {})))).filter(Boolean);
+    const clientBaseline = client.expected_master_headers ?? [];
+    const missingFromBaseline = clientBaseline.filter(
+      (h) => !rawHeaders.some((rh) => rh.trim().toLowerCase() === h.trim().toLowerCase())
+    );
+
+    const caseByAgreement = new Map<string, CaseRecord>();
+    for (const c of store.cases) {
+      if (c.organization_id === auth.organization.id && c.client_id === clientId) {
+        caseByAgreement.set(c.agreement_id.trim().toLowerCase(), c);
+      }
+    }
+
+    let matchedCount = 0;
+    let unmatchedCount = 0;
+    let enrichedFieldOps = 0;
+    const unmatchedSamples: Array<{ row_number: number; agreement_id: string; reason: string }> = [];
+    const previewRows: Array<{
+      row_number: number;
+      agreement_id: string;
+      case_id: number | null;
+      customer_name: string | null;
+      status: 'MATCHED' | 'UNMATCHED';
+      changes: Record<string, { old: string | null; new: string; target: 'standard' | 'extra' }>;
+      missing_in_row: string[];
+    }> = [];
+
+    const ts = nowIso();
+    const numericFields = new Set(['tenure_months', 'emi_paid_count', 'emi_pending_count', 'dpd_days', 'emi_due_day']);
+    const decimalFields = new Set(['sanctioned_loan_amount', 'overdue_amount', 'last_bank_payment_amount']);
+
+    rows.forEach((rawRow, idx) => {
+      const rowNum = idx + 1;
+      const aidRaw = String(rawRow?.[keyColumn] ?? rawRow?.agreement_id ?? '').trim();
+      if (!aidRaw) {
+        unmatchedCount++;
+        if (unmatchedSamples.length < 25) {
+          unmatchedSamples.push({ row_number: rowNum, agreement_id: '', reason: `Missing ${keyColumn}` });
+        }
+        return;
+      }
+
+      const targetCase = caseByAgreement.get(aidRaw.toLowerCase());
+      if (!targetCase) {
+        unmatchedCount++;
+        if (unmatchedSamples.length < 25) {
+          unmatchedSamples.push({ row_number: rowNum, agreement_id: aidRaw, reason: 'Agreement ID not found in client master DB' });
+        }
+        if (previewRows.length < 25) {
+          previewRows.push({
+            row_number: rowNum,
+            agreement_id: aidRaw,
+            case_id: null,
+            customer_name: null,
+            status: 'UNMATCHED',
+            changes: {},
+            missing_in_row: [],
+          });
+        }
+        return;
+      }
+
+      matchedCount++;
+      const changes: Record<string, { old: string | null; new: string; target: 'standard' | 'extra' }> = {};
+      const missingInRow: string[] = [];
+
+      for (const srcCol of rawHeaders) {
+        if (srcCol === keyColumn) continue;
+        const val = String(rawRow?.[srcCol] ?? '').trim();
+        const mappedTarget = columnMapping[srcCol] ?? srcCol;
+        if (!mappedTarget || mappedTarget === '__IGNORE__') continue;
+
+        if (!val) {
+          missingInRow.push(mappedTarget);
+          continue;
+        }
+
+        if (STANDARD_CASE_FIELDS.has(mappedTarget)) {
+          const curVal = (targetCase as unknown as Record<string, unknown>)[mappedTarget];
+          const oldStr = curVal !== undefined && curVal !== null ? String(curVal) : null;
+          let normalizedNew = val;
+          if (decimalFields.has(mappedTarget)) {
+            normalizedNew = toDecimalString(val);
+          } else if (numericFields.has(mappedTarget)) {
+            const parsedNum = Number(val.replace(/,/g, ''));
+            if (!Number.isFinite(parsedNum)) continue;
+            normalizedNew = String(Math.trunc(parsedNum));
+          } else if (mappedTarget.includes('mobile')) {
+            const digits = val.replace(/\D+/g, '');
+            if (digits.length === 10) normalizedNew = digits;
+          }
+          if ((oldStr ?? '') !== normalizedNew) {
+            changes[mappedTarget] = { old: oldStr, new: normalizedNew, target: 'standard' };
+            enrichedFieldOps++;
+            if (mode === 'COMMIT') {
+              if (numericFields.has(mappedTarget)) {
+                (targetCase as unknown as Record<string, unknown>)[mappedTarget] = Number(normalizedNew);
+              } else {
+                (targetCase as unknown as Record<string, unknown>)[mappedTarget] = normalizedNew;
+              }
+              store.attributeHistory.push({
+                id: store.nextAttrHistoryId++,
+                organization_id: auth.organization.id,
+                client_id: targetCase.client_id,
+                case_id: targetCase.id,
+                import_batch_id: null,
+                field_name: mappedTarget,
+                old_value: oldStr,
+                new_value: normalizedNew,
+                changed_by: auth.user.id,
+                effective_from: ts,
+              });
+            }
+          }
+        } else {
+          const curExtra = targetCase.extra_attributes_json ?? {};
+          const oldStr = curExtra[mappedTarget] ?? null;
+          if ((oldStr ?? '') !== val) {
+            changes[mappedTarget] = { old: oldStr, new: val, target: 'extra' };
+            enrichedFieldOps++;
+            if (mode === 'COMMIT') {
+              targetCase.extra_attributes_json = { ...curExtra, [mappedTarget]: val };
+              store.attributeHistory.push({
+                id: store.nextAttrHistoryId++,
+                organization_id: auth.organization.id,
+                client_id: targetCase.client_id,
+                case_id: targetCase.id,
+                import_batch_id: null,
+                field_name: `extra:${mappedTarget}`,
+                old_value: oldStr,
+                new_value: val,
+                changed_by: auth.user.id,
+                effective_from: ts,
+              });
+            }
+          }
+        }
+      }
+
+      if (mode === 'COMMIT') {
+        const appliedKeys = new Set(Object.keys(changes));
+        const prevMissing = new Set(targetCase.missing_columns_json ?? []);
+        for (const k of appliedKeys) prevMissing.delete(k);
+        for (const m of missingInRow) {
+          const existingVal = (targetCase as unknown as Record<string, unknown>)[m] ?? targetCase.extra_attributes_json?.[m];
+          if (!existingVal) prevMissing.add(m);
+        }
+        targetCase.missing_columns_json = prevMissing.size > 0 ? Array.from(prevMissing) : null;
+        if (appliedKeys.size > 0) {
+          targetCase.last_enriched_at = ts;
+          targetCase.updated_at = ts;
+        }
+      }
+
+      if (previewRows.length < 25) {
+        previewRows.push({
+          row_number: rowNum,
+          agreement_id: targetCase.agreement_id,
+          case_id: targetCase.id,
+          customer_name: targetCase.customer_name,
+          status: 'MATCHED',
+          changes,
+          missing_in_row: missingInRow,
+        });
+      }
+    });
+
+    if (mode === 'COMMIT') {
+      const batchId = store.nextImportBatchId++;
+      store.importBatches.push({
+        id: batchId,
+        organization_id: auth.organization.id,
+        client_id: clientId,
+        import_type: 'MASTER_ALLOCATION',
+        import_mode: 'VLOOKUP_ENRICH',
+        original_filename: fileName,
+        file_hash: crypto.createHash('sha256').update(`${clientId}:${fileName}:${ts}`).digest('hex'),
+        duplicate_override_reason: null,
+        status: unmatchedCount > 0 ? 'COMPLETED_WITH_ERRORS' : 'COMPLETED',
+        column_mapping: columnMapping,
+        source_headers: rawHeaders,
+        missing_expected_columns: missingFromBaseline,
+        total_rows: rows.length,
+        valid_rows: matchedCount,
+        error_rows: 0,
+        duplicate_rows: 0,
+        new_cases_count: 0,
+        updated_cases_count: matchedCount,
+        skipped_unchanged_count: 0,
+        enriched_cases_count: matchedCount,
+        unmatched_rows_count: unmatchedCount,
+        uploaded_by: auth.user.id,
+        confirmed_by: auth.user.id,
+        confirmed_at: ts,
+        completed_at: ts,
+        created_at: ts,
+      });
+
+      recordAudit(res, {
+        organization_id: auth.organization.id,
+        client_id: clientId,
+        user_id: auth.user.id,
+        role_code: auth.user.role,
+        action: 'MASTER_VLOOKUP_ENRICHMENT_COMMITTED',
+        entity_type: 'import_batch',
+        entity_id: String(batchId),
+        before_json: null,
+        after_json: { file_name: fileName, matched_cases: matchedCount, unmatched_rows: unmatchedCount, enriched_fields: enrichedFieldOps },
+      });
+    }
+
+    return sendOk(res, {
+      mode,
+      client_id: clientId,
+      total_rows: rows.length,
+      matched_cases: matchedCount,
+      unmatched_rows: unmatchedCount,
+      enriched_field_updates: enrichedFieldOps,
+      detected_headers: rawHeaders,
+      missing_from_baseline: missingFromBaseline,
+      unmatched_samples: unmatchedSamples,
+      preview_rows: previewRows,
+    });
   });
 
   app.use('/api', (req, res) => {

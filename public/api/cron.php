@@ -4,8 +4,8 @@ declare(strict_types=1);
 /**
  * Mahavtaar Intelligent Case Manager — Scheduled Cron Worker (CLI Only)
  *
- * Hostinger cron recommendation (Section 34):
- *   */5 * * * * /usr/bin/php /home/<USER>/domains/<DOMAIN>/public_html/api/cron.php >> /home/<USER>/storage/cron.log 2>&1
+ * Hostinger cron recommendation (Section 34 - run every 5 minutes):
+ *   0,5,10,15,20,25,30,35,40,45,50,55 * * * * /usr/bin/php /home/<USER>/domains/<DOMAIN>/public_html/api/cron.php >> /home/<USER>/storage/cron.log 2>&1
  *
  * Tasks executed:
  *   1. Revoke/prune expired user sessions & expired idempotency keys.

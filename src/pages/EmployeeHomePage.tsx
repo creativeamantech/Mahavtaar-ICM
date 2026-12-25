@@ -29,7 +29,18 @@ import {
   normalizeIndianMobile,
 } from '../lib/contactActions';
 import { formatCount, formatINR, formatINRCompact, formatISTDateTime } from '../lib/format';
-import type { EmployeeDashboardResponse } from '../types/domain';
+import type { EmployeeDashboardResponse, WorkModeResponse } from '../types/domain';
+
+function formatSecsCompact(sec: number | null | undefined): string {
+  if (sec === null || sec === undefined || !Number.isFinite(sec)) return '—';
+  const s = Math.max(0, Math.round(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${r}s`;
+  return `${r}s`;
+}
 
 function toPaise(val: string): bigint {
   const clean = (val || '0').trim();
@@ -41,6 +52,7 @@ export function EmployeeHomePage() {
   const navigate = useNavigate();
   const { user, authorizedClients, organization } = useAuth();
   const [dashboard, setDashboard] = useState<EmployeeDashboardResponse | null>(null);
+  const [workMode, setWorkMode] = useState<WorkModeResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
@@ -49,8 +61,12 @@ export function EmployeeHomePage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<EmployeeDashboardResponse>('/dashboard/employee');
+      const [res, wmRes] = await Promise.all([
+        apiRequest<EmployeeDashboardResponse>('/dashboard/employee'),
+        apiRequest<WorkModeResponse>('/work-mode').catch(() => null),
+      ]);
       setDashboard(res.data);
+      if (wmRes) setWorkMode(wmRes.data);
       setLastUpdated(new Date().toISOString());
     } catch (err) {
       setError(err instanceof ApiRequestError ? err.message : 'Failed to load executive dashboard.');
@@ -252,6 +268,53 @@ export function EmployeeHomePage() {
           onClick={() => navigate('/my-cases')}
         />
       </section>
+
+      {/* Today's Working / Break / Idle & Call Activity Stats */}
+      {workMode && (
+        <section
+          aria-label="Today's call and work activity"
+          className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex flex-wrap items-center justify-between gap-4"
+        >
+          <div>
+            <div className="text-[13px] font-semibold text-[var(--text-primary)] flex items-center gap-2">
+              <PhoneCall className="w-4 h-4 text-[var(--brand-primary)]" />
+              Today&apos;s Call &amp; Work Activity ({workMode.state})
+            </div>
+            <p className="text-[12px] text-[var(--text-muted)] mt-0.5 mb-0">
+              Break &amp; Idle durations are excluded from average inter-feedback gap time.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-4 text-[12.5px]">
+            <div>
+              <span className="text-[var(--text-muted)] block text-[11px]">Working</span>
+              <strong className="tabular-nums text-[var(--status-ok-fg)]">
+                {formatSecsCompact(workMode.today.working_seconds)}
+              </strong>
+            </div>
+            <div>
+              <span className="text-[var(--text-muted)] block text-[11px]">Break / Idle</span>
+              <strong className="tabular-nums text-[var(--status-warn-fg)]">
+                {formatSecsCompact(workMode.today.break_seconds + workMode.today.idle_seconds)}
+              </strong>
+            </div>
+            <div>
+              <span className="text-[var(--text-muted)] block text-[11px]">Calls Revealed</span>
+              <strong className="tabular-nums">{formatCount(workMode.today.calls_revealed_today)}</strong>
+            </div>
+            <div>
+              <span className="text-[var(--text-muted)] block text-[11px]">Feedbacks</span>
+              <strong className="tabular-nums">{formatCount(workMode.today.feedback_submitted_today)}</strong>
+            </div>
+            <div>
+              <span className="text-[var(--text-muted)] block text-[11px]">Avg Call / Gap</span>
+              <strong className="tabular-nums">
+                {formatSecsCompact(workMode.today.avg_call_duration_seconds)} /{' '}
+                {formatSecsCompact(workMode.today.avg_feedback_gap_seconds)}
+              </strong>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Zero-feedback attention callout + Reassigned Paid Cases & Queues */}
       <section className="grid grid-cols-1 md:grid-cols-3 gap-4">

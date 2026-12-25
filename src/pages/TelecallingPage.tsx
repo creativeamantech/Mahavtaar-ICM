@@ -4,13 +4,16 @@ import {
   CalendarClock,
   ChevronLeft,
   ChevronRight,
+  Clock,
   ExternalLink,
+  Eye,
   Filter,
   Phone,
   PhoneCall,
   RefreshCw,
   Search,
   Send,
+  Users,
 } from 'lucide-react';
 import { CaseDrawer } from '../components/cases/CaseDrawer';
 import {
@@ -34,7 +37,7 @@ import {
   formatISTDateTime,
   formatRelativeTime,
 } from '../lib/format';
-import type { CaseDetailResponse, CaseRecord } from '../types/domain';
+import type { CaseDetailResponse, CaseRecord, WorkActivityMonitorRow } from '../types/domain';
 
 type QueueFilterKey =
   | 'ALL'
@@ -110,9 +113,20 @@ export function TelecallingPage() {
   const [activeDetail, setActiveDetail] = useState<CaseDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
+  // Management Live Team Activity & Call/Feedback Gap Monitor + Reveal-to-Dial helper
+  const [viewMode, setViewMode] = useState<'queue' | 'monitor'>('queue');
+  const [monitorRows, setMonitorRows] = useState<WorkActivityMonitorRow[]>([]);
+  const [monitorLoading, setMonitorLoading] = useState(false);
+  const [revealedHeaderPhone, setRevealedHeaderPhone] = useState<string | null>(null);
+  const [revealingHeader, setRevealingHeader] = useState(false);
+
   useEffect(() => {
     setSearchInput(qParam);
   }, [qParam]);
+
+  useEffect(() => {
+    setRevealedHeaderPhone(null);
+  }, [activeCaseId]);
 
   const updateParams = useCallback(
     (patch: Record<string, string | null>, resetPage = true) => {
@@ -140,6 +154,27 @@ export function TelecallingPage() {
       .then((res) => setFacets(res.data))
       .catch(() => {});
   }, [selectedClientId]);
+
+  const loadMonitor = useCallback(async () => {
+    if (!isManagement) return;
+    setMonitorLoading(true);
+    try {
+      const res = await apiRequest<{ executives: WorkActivityMonitorRow[] }>('/work-mode/monitor');
+      setMonitorRows(res.data.executives ?? []);
+    } catch {
+      // Non-fatal
+    } finally {
+      setMonitorLoading(false);
+    }
+  }, [isManagement]);
+
+  useEffect(() => {
+    if (isManagement && viewMode === 'monitor') {
+      void loadMonitor();
+      const t = window.setInterval(() => void loadMonitor(), 20000);
+      return () => window.clearInterval(t);
+    }
+  }, [isManagement, viewMode, loadMonitor]);
 
   const loadQueue = useCallback(async () => {
     setLoading(true);
@@ -217,6 +252,7 @@ export function TelecallingPage() {
   }, [rows]);
 
   const handleFeedbackSaved = async (result: FeedbackSubmitResult) => {
+    window.dispatchEvent(new CustomEvent('mahavtaar:work-mode-refresh'));
     if (result.feedback.auto_release_status === 'OPENED') {
       notifyQueuesUpdated();
     }
@@ -252,6 +288,17 @@ export function TelecallingPage() {
     { key: 'RELEASE', label: 'Release Tagged', count: summary?.release_tagged },
   ];
 
+  const formatDurationCompact = (sec: number | null | undefined) => {
+    if (sec === null || sec === undefined || !Number.isFinite(sec)) return '—';
+    const s = Math.max(0, Math.round(sec));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${r}s`;
+    return `${r}s`;
+  };
+
   return (
     <div className="flex flex-col gap-5 pb-20 md:pb-0">
       {/* Header */}
@@ -259,10 +306,10 @@ export function TelecallingPage() {
         <div>
           <h1 className="text-[20px] font-semibold text-[var(--text-primary)] m-0 flex items-center gap-2">
             <PhoneCall className="w-5 h-5 text-[var(--brand-primary)]" aria-hidden="true" />
-            Telecalling Queue &amp; 3-Contact Feedback
+            Telecalling Queue &amp; Activity Monitor
           </h1>
           <p className="text-[13px] text-[var(--text-muted)] mt-1 mb-0">
-            Structured Main, REF 1, and REF 2 calling workspace ·{' '}
+            Reveal-to-Dial call timing, 3-contact calling workspace &amp; live working/break/idle gap tracking ·{' '}
             <strong className="text-[var(--text-primary)] tabular-nums">{formatCount(total)}</strong> matching accounts · POS{' '}
             <strong className="text-[var(--text-primary)] tabular-nums" title={formatINR(totalPos)}>
               {formatINRCompact(totalPos)}
@@ -270,16 +317,136 @@ export function TelecallingPage() {
           </p>
         </div>
 
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={loadQueue}
-          loading={loading}
-          iconLeft={<RefreshCw className="w-3.5 h-3.5" />}
-        >
-          Refresh Queue
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {isManagement && (
+            <div className="inline-flex rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5">
+              <button
+                type="button"
+                onClick={() => setViewMode('queue')}
+                className={`px-2.5 py-1 rounded-[5px] text-[12px] font-medium cursor-pointer flex items-center gap-1.5 ${
+                  viewMode === 'queue'
+                    ? 'bg-[var(--brand-primary)] text-[var(--brand-on-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                }`}
+              >
+                <PhoneCall className="w-3.5 h-3.5" /> Call Queue
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('monitor')}
+                className={`px-2.5 py-1 rounded-[5px] text-[12px] font-medium cursor-pointer flex items-center gap-1.5 ${
+                  viewMode === 'monitor'
+                    ? 'bg-[var(--brand-primary)] text-[var(--brand-on-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+                }`}
+              >
+                <Users className="w-3.5 h-3.5" /> Live Team Activity &amp; Call Gaps
+              </button>
+            </div>
+          )}
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={viewMode === 'monitor' ? loadMonitor : loadQueue}
+            loading={viewMode === 'monitor' ? monitorLoading : loading}
+            iconLeft={<RefreshCw className="w-3.5 h-3.5" />}
+          >
+            Refresh
+          </Button>
+        </div>
       </div>
+
+      {/* MANAGEMENT LIVE EXECUTIVE WORK & CALL GAP MONITOR */}
+      {isManagement && viewMode === 'monitor' && (
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border-default)] bg-[var(--bg-subtle)] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                Live Executive Calling, Break &amp; Idle Monitor (Today IST)
+              </div>
+              <div className="text-[11.5px] text-[var(--text-muted)]">
+                Tracks Reveal-to-Dial calls, active working duration, scheduled breaks, auto-idle inactivity, and work-adjusted inter-feedback call gaps.
+              </div>
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-[12.5px]">
+              <thead className="bg-[var(--bg-canvas)] border-b border-[var(--border-default)] text-[11px] uppercase text-[var(--text-muted)]">
+                <tr>
+                  <th className="px-3.5 py-2.5">Executive</th>
+                  <th className="px-3 py-2.5">Current State</th>
+                  <th className="px-3 py-2.5">State Since</th>
+                  <th className="px-3 py-2.5 text-right">Working</th>
+                  <th className="px-3 py-2.5 text-right">Break</th>
+                  <th className="px-3 py-2.5 text-right">Idle</th>
+                  <th className="px-3 py-2.5 text-right">Revealed / FB</th>
+                  <th className="px-3 py-2.5 text-right">Avg Call / Work Gap</th>
+                  <th className="px-3.5 py-2.5">Last Feedback</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-default)]">
+                {monitorRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="px-4 py-8 text-center text-[var(--text-muted)]">
+                      {monitorLoading ? 'Loading executive telemetry…' : 'No active employees found.'}
+                    </td>
+                  </tr>
+                ) : (
+                  monitorRows.map((m) => (
+                    <tr key={m.user_id} className="hover:bg-[var(--bg-subtle)]">
+                      <td className="px-3.5 py-2.5">
+                        <div className="font-semibold text-[var(--text-primary)]">{m.full_name}</div>
+                        <div className="text-[11px] font-mono text-[var(--text-muted)]">{m.employee_code}</div>
+                      </td>
+                      <td className="px-3 py-2.5">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold ${
+                            m.current_state === 'WORKING'
+                              ? 'bg-[var(--status-ok-bg)] text-[var(--status-ok-fg)]'
+                              : m.current_state === 'ON_BREAK'
+                                ? 'bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)]'
+                                : 'bg-[var(--bg-canvas)] border border-[var(--border-default)] text-[var(--text-muted)]'
+                          }`}
+                        >
+                          {m.current_state}
+                        </span>
+                        {m.current_reason && m.current_state !== 'WORKING' && (
+                          <div className="text-[11px] text-[var(--text-muted)] mt-0.5">{m.current_reason}</div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 text-[11.5px] text-[var(--text-secondary)] tabular-nums">
+                        {m.state_since ? formatRelativeTime(m.state_since) : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right tabular-nums text-[var(--status-ok-fg)] font-medium">
+                        {formatDurationCompact(m.working_seconds_today)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right tabular-nums text-[var(--status-warn-fg)]">
+                        {formatDurationCompact(m.break_seconds_today)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right tabular-nums text-[var(--text-muted)]">
+                        {formatDurationCompact(m.idle_seconds_today)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right tabular-nums font-semibold">
+                        {formatCount(m.calls_revealed_today)} / {formatCount(m.feedback_count_today)}
+                      </td>
+                      <td className="px-3 py-2.5 text-right tabular-nums">
+                        {formatDurationCompact(m.avg_call_duration_seconds)} /{' '}
+                        <strong>{formatDurationCompact(m.avg_feedback_gap_seconds)}</strong>
+                      </td>
+                      <td className="px-3.5 py-2.5 text-[11.5px] text-[var(--text-muted)] tabular-nums">
+                        {m.last_feedback_at ? formatRelativeTime(m.last_feedback_at) : 'No calls yet'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {viewMode === 'queue' && (
+        <>
 
       {/* Queue Bucket Tabs */}
       <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-2">
@@ -600,36 +767,65 @@ export function TelecallingPage() {
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   {(() => {
-                    const tel = buildTelHref(activeDetail.case.mobile_number);
-                    const wa = buildWhatsAppHref(activeDetail.case);
-                    const waCheck = canSendWhatsAppReminder(activeDetail.case);
+                    const activeMobile = revealedHeaderPhone ?? activeDetail.case.mobile_number;
+                    const isMasked = Boolean(activeMobile && (activeMobile.includes('X') || activeMobile.includes('*')));
+                    const tel = isMasked ? null : buildTelHref(activeMobile);
+                    const waCase = { ...activeDetail.case, mobile_number: activeMobile };
+                    const wa = isMasked ? null : buildWhatsAppHref(waCase);
+                    const waCheck = canSendWhatsAppReminder(waCase);
                     return (
                       <>
-                        {tel && (
-                          <a
-                            href={tel}
-                            className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                        {isMasked ? (
+                          <button
+                            type="button"
+                            disabled={revealingHeader}
+                            onClick={async () => {
+                              setRevealingHeader(true);
+                              try {
+                                const res = await apiRequest<{ phone_number: string }>(
+                                  `/cases/${activeDetail.case.id}/reveal-phone`,
+                                  { method: 'POST', body: { slot: 'MAIN' } }
+                                );
+                                setRevealedHeaderPhone(res.data.phone_number);
+                                window.dispatchEvent(new CustomEvent('mahavtaar:work-mode-refresh'));
+                              } finally {
+                                setRevealingHeader(false);
+                              }
+                            }}
+                            className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] bg-[var(--brand-primary)] text-[var(--brand-on-primary)] text-[12px] font-medium cursor-pointer"
                           >
-                            <Phone className="w-3.5 h-3.5" aria-hidden="true" /> Call
-                          </a>
-                        )}
-                        {wa ? (
-                          <a
-                            href={wa}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            title="Open pre-filled WhatsApp payment reminder"
-                            className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
-                          >
-                            <Send className="w-3.5 h-3.5" aria-hidden="true" /> WhatsApp
-                          </a>
+                            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                            {revealingHeader ? 'Revealing…' : 'Reveal & Dial'}
+                          </button>
                         ) : (
-                          <span
-                            title={waCheck.reason ?? 'WhatsApp unavailable'}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-subtle)] text-[12px] text-[var(--text-muted)] opacity-60 cursor-not-allowed"
-                          >
-                            <Send className="w-3.5 h-3.5" aria-hidden="true" /> WA Off
-                          </span>
+                          <>
+                            {tel && (
+                              <a
+                                href={tel}
+                                className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                              >
+                                <Phone className="w-3.5 h-3.5" aria-hidden="true" /> Call
+                              </a>
+                            )}
+                            {wa ? (
+                              <a
+                                href={wa}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title="Open pre-filled WhatsApp payment reminder"
+                                className="focus-ring inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-canvas)] text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
+                              >
+                                <Send className="w-3.5 h-3.5" aria-hidden="true" /> WhatsApp
+                              </a>
+                            ) : (
+                              <span
+                                title={waCheck.reason ?? 'WhatsApp unavailable'}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-subtle)] text-[12px] text-[var(--text-muted)] opacity-60 cursor-not-allowed"
+                              >
+                                <Send className="w-3.5 h-3.5" aria-hidden="true" /> WA Off
+                              </span>
+                            )}
+                          </>
                         )}
                       </>
                     );
@@ -817,6 +1013,21 @@ export function TelecallingPage() {
                           </span>
                         </div>
                         <div className="text-[var(--text-secondary)]">{f.detailed_feedback ?? f.remarks}</div>
+                        {(f.call_duration_seconds !== null && f.call_duration_seconds !== undefined) ||
+                        (f.feedback_gap_seconds !== null && f.feedback_gap_seconds !== undefined) ? (
+                          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                            {f.call_duration_seconds !== null && f.call_duration_seconds !== undefined && (
+                              <span className="px-1.5 py-0.5 rounded bg-[var(--brand-tint)] text-[var(--brand-primary)] font-medium tabular-nums">
+                                Call: {formatDurationCompact(f.call_duration_seconds)}
+                              </span>
+                            )}
+                            {f.feedback_gap_seconds !== null && f.feedback_gap_seconds !== undefined && (
+                              <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--text-secondary)] font-medium tabular-nums">
+                                Work Gap: {formatDurationCompact(f.feedback_gap_seconds)}
+                              </span>
+                            )}
+                          </div>
+                        ) : null}
                         {(f.ref1_standard_feedback || f.ref2_standard_feedback) && (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-[11px] text-[var(--text-muted)] border-t border-[var(--border-default)]">
                             <div>
@@ -847,6 +1058,8 @@ export function TelecallingPage() {
           ) : null}
         </div>
       </div>
+        </>
+      )}
 
       <CaseDrawer
         caseId={drawerCaseId}

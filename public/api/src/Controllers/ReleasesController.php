@@ -80,9 +80,15 @@ final class ReleasesController
             $readyStmt->execute([':org_id' => $orgId]);
 
             $trStmt = $pdo->prepare(
-                "SELECT COUNT(*) FROM transfer_requests WHERE organization_id = :org_id AND status = 'PENDING_MANAGEMENT'"
+                "SELECT
+                    SUM(CASE WHEN status = 'PENDING_MANAGEMENT' THEN 1 ELSE 0 END) AS pending_mgmt,
+                    SUM(CASE WHEN status = 'PENDING_RECIPIENT' THEN 1 ELSE 0 END) AS pending_rec
+                 FROM transfer_requests WHERE organization_id = :org_id"
             );
             $trStmt->execute([':org_id' => $orgId]);
+            $trRow = $trStmt->fetch() ?: [];
+            $pendingMgmtTr = (int)($trRow['pending_mgmt'] ?? 0);
+            $pendingRecTr = (int)($trRow['pending_rec'] ?? 0);
 
             $payStmt = $pdo->prepare(
                 "SELECT
@@ -101,7 +107,9 @@ final class ReleasesController
             Http::success([
                 'pending_releases' => (int)$relStmt->fetchColumn(),
                 'ready_to_assign' => (int)$readyStmt->fetchColumn(),
-                'pending_transfers' => (int)$trStmt->fetchColumn(),
+                'pending_transfers' => $pendingMgmtTr + $pendingRecTr,
+                'pending_mgmt_transfers' => $pendingMgmtTr,
+                'pending_recipient_transfers' => $pendingRecTr,
                 'pending_payments' => (int)($payRow['pending_payments'] ?? 0),
                 'unattributed_payments' => (int)($payRow['unattributed_payments'] ?? 0),
                 'reassigned_paid_cases' => (int)$reasStmt->fetchColumn(),

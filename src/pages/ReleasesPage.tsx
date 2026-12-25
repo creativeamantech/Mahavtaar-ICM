@@ -57,7 +57,7 @@ import type {
   UserRecord,
 } from '../types/domain';
 
-type HubPageTab = 'paid' | 'hold' | 'release' | 'ready' | 'shuffle';
+type HubPageTab = 'paid' | 'hold' | 'release' | 'ready' | 'shuffle' | 'ledger';
 type HoldActionType = 'RESTRICT' | 'RETURN_ACTIVE' | 'RELEASE_TO_POOL';
 
 const CASE_STATUS_FILTER_OPTIONS: CaseStatus[] = [
@@ -111,7 +111,7 @@ export function ReleasesPage() {
   const isManagement = user?.role === 'MANAGEMENT';
   const rawTab = (searchParams.get('tab') ?? 'release').toLowerCase();
   const activeTab: HubPageTab = isManagement
-    ? rawTab === 'paid' || rawTab === 'hold' || rawTab === 'ready' || rawTab === 'shuffle'
+    ? rawTab === 'paid' || rawTab === 'hold' || rawTab === 'ready' || rawTab === 'shuffle' || rawTab === 'ledger'
       ? rawTab
       : 'release'
     : 'release';
@@ -406,7 +406,7 @@ export function ReleasesPage() {
       loadHub('PAID');
     } else if (activeTab === 'hold') {
       loadHub('HOLD');
-    } else if (activeTab === 'release') {
+    } else if (activeTab === 'release' || activeTab === 'ledger') {
       loadRequests();
       loadHub('RELEASE');
     } else if (activeTab === 'ready') {
@@ -1244,12 +1244,12 @@ export function ReleasesPage() {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-semibold text-[var(--text-primary)] m-0">
-            {isManagement ? 'Release & Disposition Hub' : 'My Release Requests'}
+            {isManagement ? 'Releases & Company Pool' : 'My Release Requests'}
           </h1>
           <p className="text-[13px] text-[var(--text-muted)] mt-1 mb-0">
             {isManagement
-              ? 'Manage Paid confirmations, Hold/Restricted cases, Release approvals, and Ready-to-Assign inventory with multi-select filters.'
-              : 'Track your submitted release requests, respond to Management clarification notes, or withdraw open requests.'}
+              ? 'Release = Executive returning a case because they can no longer work it. Review requests, manage Ready Pool, and audit Company Release Ledger.'
+              : 'Request release only when a case should return to the Company Pool. For peer executive handover, use Transfers.'}
           </p>
         </div>
 
@@ -1275,53 +1275,81 @@ export function ReleasesPage() {
         </div>
       </div>
 
-      {/* Management 4-Action Hub Tabs + Shuffle History */}
+      {/* Clear Release vs Transfer Guidance Strip */}
+      <div className="px-3.5 py-2.5 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-subtle)] flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--text-secondary)]">
+        <div>
+          <strong className="text-[var(--text-primary)]">Workflow Guide:</strong>{' '}
+          <span>
+            <strong>Release</strong> = केस Company Pool में वापस आता है (Executive अब इस पर काम नहीं कर रहा) ·{' '}
+            <strong>Ready Pool</strong> = Re-allocation के लिए तैयार केसेस ·{' '}
+            <button
+              type="button"
+              onClick={() => navigate('/transfers')}
+              className="underline font-medium text-[var(--brand-primary)] cursor-pointer"
+            >
+              Peer Handover? Go to Transfers →
+            </button>
+          </span>
+        </div>
+        {isManagement && (activeTab === 'paid' || activeTab === 'hold' || activeTab === 'shuffle') && (
+          <div className="flex items-center gap-2">
+            <span className="text-[var(--status-warn-fg)] font-medium">
+              {activeTab === 'paid'
+                ? 'Paid triage moved to Payments ·'
+                : activeTab === 'hold'
+                  ? 'Hold cases moved to Telecalling ·'
+                  : 'Shuffle history moved to Allocation & Ledger ·'}
+            </span>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() =>
+                navigate(
+                  activeTab === 'paid'
+                    ? '/payments'
+                    : activeTab === 'hold'
+                      ? '/telecalling?feedback_filter=HOLD'
+                      : '/allocation?view=history'
+                )
+              }
+            >
+              Open Dedicated Page
+            </Button>
+          </div>
+        )}
+      </div>
+
+      {/* Management Clean 3-Tab Release Pipeline */}
       {isManagement && (
         <div
           role="tablist"
-          aria-label="Release and Disposition Hub tabs"
-          className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5"
+          aria-label="Releases and Company Pool tabs"
+          className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
         >
           {[
             {
-              key: 'paid' as const,
-              label: 'Paid Cases',
-              icon: <Wallet className="w-4 h-4 shrink-0" />,
-              count: summary?.paid_count ?? 0,
-              pos: summary?.paid_pos ?? '0.00',
-              subtitle: 'Paid dispositions & pending confirmations',
-            },
-            {
-              key: 'hold' as const,
-              label: 'Hold / Restricted',
-              icon: <ShieldAlert className="w-4 h-4 shrink-0" />,
-              count: summary?.hold_count ?? 0,
-              pos: summary?.hold_pos ?? '0.00',
-              subtitle: 'Hold feedback, locked disputes & clarifications',
-            },
-            {
               key: 'release' as const,
-              label: 'Release / Remove',
+              label: 'Release Approval Queue',
               icon: <RotateCcw className="w-4 h-4 shrink-0" />,
               count: summary?.release_count ?? 0,
               pos: summary?.release_pos ?? '0.00',
-              subtitle: 'Approve, clarify, or reject release queue',
+              subtitle: 'Pending & clarification requests from executives',
             },
             {
               key: 'ready' as const,
-              label: 'Ready to Assign',
+              label: 'Ready-to-Assign Pool',
               icon: <Layers className="w-4 h-4 shrink-0" />,
               count: summary?.ready_count ?? 0,
               pos: summary?.ready_pos ?? '0.00',
-              subtitle: 'Released pool ready for redistribution',
+              subtitle: 'Approved returned cases ready for Distribution',
             },
             {
-              key: 'shuffle' as const,
-              label: 'Shuffle History',
-              icon: <Shuffle className="w-4 h-4 shrink-0" />,
-              count: displayedBatches.length,
+              key: 'ledger' as const,
+              label: 'Company Release Ledger',
+              icon: <ShieldAlert className="w-4 h-4 shrink-0" />,
+              count: requests.length,
               pos: null,
-              subtitle: 'Committed pool distribution sheets',
+              subtitle: 'Complete audit history (Approved / Rejected / Withdrawn)',
             },
           ].map((t) => {
             const active = activeTab === t.key;
@@ -1334,7 +1362,9 @@ export function ReleasesPage() {
                 onClick={() => {
                   setHubPage(1);
                   setPoolPage(1);
-                  setTab(t.key);
+                  if (t.key === 'release') setReqFilterStatus('OPEN');
+                  if (t.key === 'ledger') setReqFilterStatus('');
+                  setTab(t.key as HubPageTab);
                 }}
                 className={`focus-ring p-3 rounded-[8px] border text-left transition-colors cursor-pointer ${
                   active
@@ -1517,7 +1547,7 @@ export function ReleasesPage() {
                 </>
               )}
 
-              {activeTab === 'release' && (
+              {(activeTab === 'release' || activeTab === 'ledger') && (
                 <select
                   aria-label="Filter by release request status"
                   value={reqFilterStatus}
@@ -1678,8 +1708,8 @@ export function ReleasesPage() {
         />
       )}
 
-      {/* TAB: RELEASE / REMOVE QUEUE (Management + Employee) */}
-      {activeTab === 'release' && (
+      {/* TAB: RELEASE / COMPANY RELEASE LEDGER (Management + Employee) */}
+      {(activeTab === 'release' || activeTab === 'ledger') && (
         <div className="flex flex-col gap-4">
           {/* Bulk Approve Bar (Management) */}
           {isManagement && selectedBulkIds.length > 0 && (

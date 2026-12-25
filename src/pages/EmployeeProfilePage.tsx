@@ -39,9 +39,11 @@ export function EmployeeProfilePage() {
   const loadNotifications = useCallback(async () => {
     setLoadingNotifications(true);
     try {
-      const res = await apiRequest<{ items: NotificationRecord[]; unread_count: number }>('/notifications');
-      setNotifications(res.data?.items ?? []);
-      setUnreadCount(res.data?.unread_count ?? 0);
+      const res = await apiRequest<NotificationRecord[]>('/notifications');
+      const items = Array.isArray(res.data) ? res.data : [];
+      setNotifications(items);
+      const metaUnread = (res.meta as { unread_count?: number } | undefined)?.unread_count;
+      setUnreadCount(typeof metaUnread === 'number' ? metaUnread : items.filter((n) => !n.is_read).length);
     } catch {
       // Non-fatal
     } finally {
