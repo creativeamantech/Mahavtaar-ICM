@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Building2, KeyRound, Monitor, Moon, ShieldCheck, Sun, UserCheck } from 'lucide-react';
+import { BrandSpectrumBar, MahavtaarLogo } from '../components/brand/MahavtaarLogo';
 import { Button } from '../components/ui/Button';
 import { TextInput } from '../components/ui/FormFields';
 import { useToast } from '../components/ui/Toast';
@@ -142,24 +143,8 @@ export function LoginPage() {
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col">
       {/* Top minimal bar */}
-      <header className="px-4 sm:px-8 py-4 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-2.5">
-          <span
-            style={{ backgroundColor: 'var(--brand-primary)', color: 'var(--brand-on-primary)' }}
-            className="w-9 h-9 rounded-[8px] inline-flex items-center justify-center font-semibold text-[16px] relative"
-          >
-            M
-            <span
-              style={{ backgroundColor: 'var(--brand-accent)' }}
-              className="w-2 h-2 rounded-full absolute -top-0.5 -right-0.5"
-              aria-hidden="true"
-            />
-          </span>
-          <div>
-            <div className="text-[15px] font-semibold leading-tight">Mahavtaar</div>
-            <div className="text-[12px] text-[var(--text-muted)]">Intelligent Case Manager</div>
-          </div>
-        </div>
+      <header className="px-4 sm:px-8 py-4 flex items-center justify-between gap-4 border-b border-[var(--border-default)] bg-[var(--bg-surface)]">
+        <MahavtaarLogo size="md" />
 
         <button
           type="button"
@@ -168,7 +153,7 @@ export function LoginPage() {
               preference === 'light' ? 'dark' : preference === 'dark' ? 'system' : 'light'
             )
           }
-          className="focus-ring min-h-[36px] px-3 inline-flex items-center gap-2 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+          className="focus-ring min-h-[36px] px-3 inline-flex items-center gap-2 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[13px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
         >
           <ThemeIcon className="w-4 h-4" aria-hidden="true" />
           <span className="capitalize">{preference}</span>
@@ -179,7 +164,9 @@ export function LoginPage() {
       <main className="flex-1 flex items-center justify-center px-4 py-6">
         <div className="w-full max-w-[920px] grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
           {/* Left: Auth Card */}
-          <section className="lg:col-span-7 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[12px] p-6 sm:p-8 flex flex-col justify-between">
+          <section className="lg:col-span-7 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[12px] overflow-hidden shadow-[var(--shadow-card)] flex flex-col justify-between">
+            <BrandSpectrumBar heightClass="h-[3px]" />
+            <div className="p-6 sm:p-8 flex-1 flex flex-col justify-between">
             <div>
               <div className="flex flex-wrap items-center justify-between gap-2 mb-5">
                 <div>
@@ -356,6 +343,7 @@ export function LoginPage() {
             <div className="mt-6 pt-4 border-t border-[var(--border-default)] text-[12px] text-[var(--text-muted)]">
               Protected by role-based access control, immutable audit logs, and UTC-stamped session
               validation.
+            </div>
             </div>
           </section>
 

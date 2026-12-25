@@ -3,14 +3,15 @@ import {
   AlertCircle,
   ArrowRightLeft,
   Ban,
+  BookmarkCheck,
   CheckCircle2,
   Circle,
   Clock,
+  Compass,
   Layers,
   MessageSquare,
   RotateCcw,
   Shield,
-  Sparkles,
   UserCheck,
   XCircle,
 } from 'lucide-react';
@@ -168,7 +169,7 @@ const STATUS_REGISTRY: Record<DomainStatus, StatusMeta> = {
     tooltip: 'Special settlement / adjustment payment (tracked separately)',
     fg: 'var(--pay-special)',
     bg: 'var(--status-warn-bg)',
-    icon: <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+    icon: <BookmarkCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
   },
   PENDING: {
     label: 'Pending Approval',
@@ -329,7 +330,7 @@ const STATUS_REGISTRY: Record<DomainStatus, StatusMeta> = {
     tooltip: 'Advisory recommendation only; never modifies assignments or statuses automatically',
     fg: 'var(--status-violet-fg)',
     bg: 'var(--status-violet-bg)',
-    icon: <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+    icon: <Compass className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
   },
   INCOMPLETE_DATA: {
     label: 'Incomplete Data',
@@ -358,7 +359,7 @@ export function StatusBadge({ status, className = '' }: StatusBadgeProps) {
     <span
       title={meta.tooltip}
       style={{ color: meta.fg, backgroundColor: meta.bg }}
-      className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[6px] text-[12px] font-medium whitespace-nowrap shrink-0 ${className}`}
+      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[4px] border border-[var(--border-default)]/40 text-[12px] font-medium whitespace-nowrap shrink-0 ${className}`}
     >
       {meta.icon}
       <span>{meta.label}</span>

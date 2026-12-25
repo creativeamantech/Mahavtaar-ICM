@@ -1,11 +1,15 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import {
+  AlertCircle,
   Bookmark,
+  Briefcase,
+  ChevronDown,
   Download,
   FileSpreadsheet,
-  Filter,
+  IndianRupee,
   Lock,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -15,14 +19,21 @@ import {
   Trash2,
   Unlock,
   Upload,
+  UserCheck,
   UserPlus,
   X,
 } from 'lucide-react';
 import { BulkQuickAssignModal, BulkReleaseConfirmModal } from '../components/cases/BulkCaseOperationsModal';
 import { CaseDrawer } from '../components/cases/CaseDrawer';
+import { SingleCaseModal } from '../components/cases/SingleCaseModal';
 import { Button } from '../components/ui/Button';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
-import { DataTable, type DataTableColumn } from '../components/ui/DataTable';
+import {
+  DataTable,
+  type DataTableColumn,
+  type DataTableColumnPreset,
+} from '../components/ui/DataTable';
+import { KpiCard } from '../components/ui/KpiCard';
 import { MultiSelectDropdown } from '../components/ui/MultiSelectDropdown';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { useToast } from '../components/ui/Toast';
@@ -34,8 +45,22 @@ import {
   NON_CONTACTABLE_REASONS,
   STANDARD_FEEDBACK_OPTIONS,
 } from '../lib/feedbackTaxonomy';
-import { formatCount, formatINR, formatINRCompact, formatISTDateTime, formatRelativeTime } from '../lib/format';
-import type { CaseRecord, ClientRecord, ReachabilityCombo, SavedViewRecord } from '../types/domain';
+import {
+  formatCount,
+  formatINR,
+  formatINRCompact,
+  formatISTDateTime,
+  formatRelativeTime,
+  getInitials,
+} from '../lib/format';
+import type {
+  CaseRecord,
+  ClientRecord,
+  ManagementDashboardKpis,
+  ManagementDashboardResponse,
+  ReachabilityCombo,
+  SavedViewRecord,
+} from '../types/domain';
 
 interface CaseFacets {
   buckets: string[];
@@ -111,6 +136,29 @@ const FILTER_KEYS = [
   'reachability_combo',
 ] as const;
 
+const CASE_STATUS_OPTIONS = [
+  'UNASSIGNED',
+  'ACTIVE',
+  'RELEASE_REQUESTED',
+  'READY_TO_ASSIGN',
+  'ALREADY_PAID',
+  'RESTRICTED',
+];
+
+const COLUMN_PRESETS: DataTableColumnPreset[] = [
+  { key: 'all', label: 'Full Register', hiddenColumns: [] },
+  {
+    key: 'ops_core',
+    label: 'Ops Core',
+    hiddenColumns: ['client_name', 'owner_count', 'held_since'],
+  },
+  {
+    key: 'calling',
+    label: 'Calling & 3-Contact',
+    hiddenColumns: ['client_name', 'emi_amount', 'owner_count', 'held_since'],
+  },
+];
+
 function parseCsvParam(sp: URLSearchParams, ...keys: string[]): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -127,15 +175,6 @@ function parseCsvParam(sp: URLSearchParams, ...keys: string[]): string[] {
   }
   return out;
 }
-
-const CASE_STATUS_OPTIONS = [
-  'UNASSIGNED',
-  'ACTIVE',
-  'RELEASE_REQUESTED',
-  'READY_TO_ASSIGN',
-  'ALREADY_PAID',
-  'RESTRICTED',
-];
 
 function sumDecimalStrings(values: string[]): string {
   let totalPaise = 0n;
@@ -163,7 +202,7 @@ export function CasesPage() {
 
   const isManagement = user?.role === 'MANAGEMENT';
 
-  // Filters & pagination parsed from URL (supporting multi-select CSV & single-value drill-downs)
+  // URL-synced filters & pagination
   const qParam = searchParams.get('q') ?? '';
   const selectedClients = useMemo(
     () => parseCsvParam(searchParams, 'client_ids', 'client_id'),
@@ -221,10 +260,36 @@ export function CasesPage() {
   );
   const effectiveClientParam = effectiveClientIds.join(',');
 
-  const [searchInput, setSearchInput] = useState(qParam);
-  const [showRangeFilters, setShowRangeFilters] = useState(
-    Boolean(posMinParam || posMaxParam || emiMinParam || emiMaxParam)
+  const hasAdvancedFilterActive = Boolean(
+    selectedClients.length > 0 ||
+      selectedStates.length > 0 ||
+      selectedOwners.length > 0 ||
+      ownershipDepthParam ||
+      paymentStateParam ||
+      settlementParam ||
+      posMinParam ||
+      posMaxParam ||
+      emiMinParam ||
+      emiMaxParam ||
+      stdFbParam ||
+      ncReasonParam ||
+      availParam ||
+      fbTypeParam ||
+      ref1FbParam ||
+      ref2FbParam ||
+      reachComboParam
   );
+
+  const [searchInput, setSearchInput] = useState(qParam);
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState(hasAdvancedFilterActive);
+  const [activePresetKey, setActivePresetKey] = useState<string>('ops_core');
+
+  // Popovers & Modals
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [savedViewsOpen, setSavedViewsOpen] = useState(false);
+  const [addCaseOpen, setAddCaseOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const savedViewsRef = useRef<HTMLDivElement | null>(null);
 
   // Data state
   const [rows, setRows] = useState<CaseRecord[]>([]);
@@ -232,6 +297,8 @@ export function CasesPage() {
   const [totalPos, setTotalPos] = useState('0.00');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [mgmtKpis, setMgmtKpis] = useState<ManagementDashboardKpis | null>(null);
+  const [kpiLoading, setKpiLoading] = useState(true);
 
   const [facets, setFacets] = useState<CaseFacets>({ buckets: [], cities: [], states: [], owners: [] });
   const [clients, setClients] = useState<ClientRecord[]>([]);
@@ -246,8 +313,7 @@ export function CasesPage() {
   const [exportingPivot, setExportingPivot] = useState(false);
   const [exportingXlsx, setExportingXlsx] = useState(false);
 
-  // Save view modal/inline popover
-  const [saveViewOpen, setSaveViewOpen] = useState(false);
+  // Save view form
   const [viewName, setViewName] = useState('');
   const [viewShared, setViewShared] = useState(true);
   const [savingView, setSavingView] = useState(false);
@@ -255,6 +321,36 @@ export function CasesPage() {
   useEffect(() => {
     setSearchInput(qParam);
   }, [qParam]);
+
+  useEffect(() => {
+    if (hasAdvancedFilterActive) {
+      setShowAdvancedFilters(true);
+    }
+  }, [hasAdvancedFilterActive]);
+
+  useEffect(() => {
+    if (!exportMenuOpen && !savedViewsOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+      if (savedViewsRef.current && !savedViewsRef.current.contains(e.target as Node)) {
+        setSavedViewsOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setExportMenuOpen(false);
+        setSavedViewsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [exportMenuOpen, savedViewsOpen]);
 
   const updateParams = useCallback(
     (patch: Record<string, string | null>, resetPage = true) => {
@@ -269,7 +365,6 @@ export function CasesPage() {
     [searchParams, setSearchParams]
   );
 
-  // Debounce text search into URL
   useEffect(() => {
     if (searchInput === qParam) return;
     const t = setTimeout(() => {
@@ -352,6 +447,25 @@ export function CasesPage() {
     }
   }, [isManagement]);
 
+  const loadPortfolioKpis = useCallback(async () => {
+    if (!isManagement) return;
+    setKpiLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      if (effectiveClientIds.length === 1) {
+        qs.set('client_id', effectiveClientIds[0]);
+      }
+      const res = await apiRequest<ManagementDashboardResponse>(
+        `/dashboard/management${qs.toString() ? `?${qs.toString()}` : ''}`
+      );
+      setMgmtKpis(res.data.kpis);
+    } catch {
+      // Non-fatal summary KPI sync
+    } finally {
+      setKpiLoading(false);
+    }
+  }, [isManagement, effectiveClientIds]);
+
   const loadCases = useCallback(async () => {
     if (!isManagement) return;
     setLoading(true);
@@ -376,6 +490,16 @@ export function CasesPage() {
     loadCases();
   }, [loadCases]);
 
+  useEffect(() => {
+    loadPortfolioKpis();
+  }, [loadPortfolioKpis]);
+
+  const handleRefreshAll = () => {
+    loadCases();
+    loadPortfolioKpis();
+    loadMeta();
+  };
+
   const handleSortChange = (key: string) => {
     const nextOrder = sortKey === key && sortOrder === 'desc' ? 'asc' : 'desc';
     updateParams({ sort: key, order: nextOrder }, false);
@@ -387,6 +511,7 @@ export function CasesPage() {
     next.set('per_page', String(perPage));
     setSearchInput('');
     setSearchParams(next, { replace: true });
+    pushToast({ kind: 'info', title: 'Filters reset' });
   };
 
   const handleApplySavedView = (view: SavedViewRecord) => {
@@ -398,6 +523,7 @@ export function CasesPage() {
     next.set('per_page', String(perPage));
     setSearchInput(view.config.q ?? '');
     setSearchParams(next, { replace: true });
+    setSavedViewsOpen(false);
     pushToast({ kind: 'info', title: `Applied view: ${view.name}` });
   };
 
@@ -425,7 +551,7 @@ export function CasesPage() {
       });
       setSavedViews((prev) => [...prev, res.data]);
       setViewName('');
-      setSaveViewOpen(false);
+      setSavedViewsOpen(false);
       pushToast({ kind: 'success', title: 'Saved view created', requestId: res.requestId });
     } catch (err) {
       if (err instanceof ApiRequestError) {
@@ -450,6 +576,7 @@ export function CasesPage() {
 
   const handleExportCsv = async (onlySelected = false) => {
     setExporting(true);
+    setExportMenuOpen(false);
     try {
       const qs = new URLSearchParams(buildApiQueryString());
       if (onlySelected && selectedIds.length > 0) {
@@ -479,6 +606,7 @@ export function CasesPage() {
 
   const handleExportPivotCsv = async () => {
     setExportingPivot(true);
+    setExportMenuOpen(false);
     try {
       const qs = new URLSearchParams();
       if (effectiveClientParam) qs.set('client_ids', effectiveClientParam);
@@ -518,6 +646,7 @@ export function CasesPage() {
 
   const handleExportMisWorkbook = async () => {
     setExportingXlsx(true);
+    setExportMenuOpen(false);
     try {
       const qs = new URLSearchParams();
       if (effectiveClientParam) qs.set('client_ids', effectiveClientParam);
@@ -572,6 +701,7 @@ export function CasesPage() {
     setBulkLockAction(null);
     setSelectedIds([]);
     await loadCases();
+    await loadPortfolioKpis();
   };
 
   const activeChips = useMemo(() => {
@@ -710,10 +840,59 @@ export function CasesPage() {
     updateParams,
   ]);
 
+  const advancedActiveCount = useMemo(() => {
+    let count = 0;
+    if (selectedClients.length > 0) count++;
+    if (selectedStates.length > 0) count++;
+    if (selectedOwners.length > 0) count++;
+    if (ownershipDepthParam) count++;
+    if (paymentStateParam) count++;
+    if (settlementParam) count++;
+    if (posMinParam || posMaxParam) count++;
+    if (emiMinParam || emiMaxParam) count++;
+    if (stdFbParam || ncReasonParam || availParam || fbTypeParam || ref1FbParam || ref2FbParam || reachComboParam) {
+      count++;
+    }
+    return count;
+  }, [
+    selectedClients.length,
+    selectedStates.length,
+    selectedOwners.length,
+    ownershipDepthParam,
+    paymentStateParam,
+    settlementParam,
+    posMinParam,
+    posMaxParam,
+    emiMinParam,
+    emiMaxParam,
+    stdFbParam,
+    ncReasonParam,
+    availParam,
+    fbTypeParam,
+    ref1FbParam,
+    ref2FbParam,
+    reachComboParam,
+  ]);
+
   const selectedPosSum = useMemo(() => {
     const selectedRows = rows.filter((r) => selectedIds.includes(r.id));
     return sumDecimalStrings(selectedRows.map((r) => r.principal_outstanding));
   }, [rows, selectedIds]);
+
+  const assignedPctLabel = useMemo(() => {
+    if (!mgmtKpis || mgmtKpis.total_cases === 0) return '0% allocated';
+    const pct = ((mgmtKpis.assigned_cases / mgmtKpis.total_cases) * 100).toFixed(1);
+    return `${pct}% allocated`;
+  }, [mgmtKpis]);
+
+  const needsAttentionCount = useMemo(() => {
+    if (!mgmtKpis) return 0;
+    return (
+      mgmtKpis.unassigned_cases +
+      mgmtKpis.release_requested_cases +
+      mgmtKpis.ready_to_assign_cases
+    );
+  }, [mgmtKpis]);
 
   const columns: DataTableColumn<CaseRecord>[] = [
     {
@@ -731,16 +910,21 @@ export function CasesPage() {
           )}
         </div>
       ),
-      footerRender: () => <span className="text-[12px] text-[var(--text-muted)]">Unique Total ({formatCount(total)})</span>,
+      footerRender: () => (
+        <span className="text-[12px] text-[var(--text-muted)]">Unique Total ({formatCount(total)})</span>
+      ),
     },
     {
       key: 'customer_name',
-      header: 'Customer',
+      header: 'Customer / Mobile',
       sortable: true,
+      hideable: false,
       render: (r) => (
         <div>
-          <div className="font-medium text-[var(--text-primary)]">{r.customer_name}</div>
-          <div className="text-[12px] text-[var(--text-muted)] tabular-nums">{r.mobile_number}</div>
+          <div className="font-semibold text-[var(--text-primary)]">{r.customer_name}</div>
+          <div className="text-[12px] text-[var(--text-muted)] tabular-nums font-mono">
+            {r.mobile_number}
+          </div>
         </div>
       ),
     },
@@ -755,31 +939,64 @@ export function CasesPage() {
       ),
     },
     {
+      key: 'bucket',
+      header: 'Bucket',
+      sortable: true,
+      render: (r) => (
+        <span className="px-2 py-0.5 rounded-[4px] bg-[var(--bg-subtle)] border border-[var(--border-default)] text-[11px] font-mono font-semibold text-[var(--text-secondary)]">
+          {r.bucket}
+        </span>
+      ),
+    },
+    {
       key: 'city',
-      header: 'City / State / Bucket',
+      header: 'City',
       sortable: true,
       render: (r) => (
         <div>
-          <div className="flex items-center gap-1.5">
-            <span className="text-[var(--text-primary)]">{r.city}</span>
-            <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[11px] font-mono text-[var(--text-secondary)]">
-              {r.bucket}
-            </span>
-          </div>
-          {r.state && (
-            <div className="text-[11px] text-[var(--text-muted)]">{r.state}</div>
-          )}
+          <div className="text-[var(--text-primary)]">{r.city}</div>
+          {r.state && <div className="text-[11px] text-[var(--text-muted)]">{r.state}</div>}
         </div>
       ),
     },
     {
+      key: 'principal_outstanding',
+      header: 'POS',
+      align: 'right',
+      sortable: true,
+      hideable: false,
+      render: (r) => (
+        <span className="font-semibold tabular-nums text-[var(--text-primary)]">
+          {formatINR(r.principal_outstanding)}
+        </span>
+      ),
+      footerRender: () => (
+        <span className="tabular-nums text-[var(--brand-primary)]">{formatINR(totalPos)}</span>
+      ),
+    },
+    {
+      key: 'emi_amount',
+      header: 'EMI',
+      align: 'right',
+      sortable: true,
+      render: (r) => <span className="tabular-nums">{formatINR(r.emi_amount)}</span>,
+    },
+    {
       key: 'owner_name',
-      header: 'Current Owner',
+      header: 'Executive',
       render: (r) =>
         r.owner_name ? (
-          <div>
-            <div className="text-[var(--text-primary)]">{r.owner_name}</div>
-            <div className="text-[11px] font-mono text-[var(--text-muted)]">{r.owner_code}</div>
+          <div className="flex items-center gap-2">
+            <span
+              style={{ backgroundColor: 'var(--brand-tint)', color: 'var(--brand-primary)' }}
+              className="w-6 h-6 rounded-full inline-flex items-center justify-center text-[10px] font-bold shrink-0"
+            >
+              {getInitials(r.owner_name)}
+            </span>
+            <div>
+              <div className="font-medium text-[var(--text-primary)]">{r.owner_name}</div>
+              <div className="text-[11px] font-mono text-[var(--text-muted)]">{r.owner_code}</div>
+            </div>
           </div>
         ) : (
           <span className="text-[var(--text-muted)]">Unassigned</span>
@@ -806,13 +1023,99 @@ export function CasesPage() {
               {cnt === 0 ? '0 (Never)' : cnt === 1 ? '1 Owner' : `${cnt} Handovers`}
             </div>
             {chain && (
-              <div className="text-[10px] text-[var(--text-muted)] max-w-[140px] truncate">
-                {chain}
-              </div>
+              <div className="text-[10px] text-[var(--text-muted)] max-w-[140px] truncate">{chain}</div>
             )}
           </div>
         );
       },
+    },
+    {
+      key: 'last_feedback_text',
+      header: '3-Contact Feedback',
+      render: (r) => {
+        const combo = r.reachability_combo;
+        const meta = combo ? REACHABILITY_COMBO_META[combo] : null;
+        if (!r.last_standard_feedback && !r.last_feedback_text && !r.last_feedback_at) {
+          return (
+            <div className="flex flex-col gap-1 min-w-[210px]">
+              <span
+                style={{ backgroundColor: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
+                className="inline-flex w-fit px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold"
+              >
+                NEVER CALLED
+              </span>
+              <span className="text-[11px] text-[var(--text-muted)]">Main / REF 1 / REF 2 pending</span>
+            </div>
+          );
+        }
+        return (
+          <div className="min-w-[250px] max-w-[310px] flex flex-col gap-1">
+            <div className="flex items-center justify-between gap-1.5">
+              {meta && (
+                <span
+                  style={{ backgroundColor: meta.bgVar, color: meta.fgVar }}
+                  title={meta.label}
+                  className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold whitespace-nowrap"
+                >
+                  {meta.shortLabel}
+                </span>
+              )}
+              <span className="text-[10px] text-[var(--text-muted)] tabular-nums truncate">
+                {r.last_feedback_type ? `${r.last_feedback_type} · ` : ''}
+                {formatRelativeTime(r.last_feedback_at)}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1 text-[10px]">
+              <div
+                className="px-1.5 py-1 rounded bg-[var(--bg-canvas)] border border-[var(--border-default)] truncate"
+                title={`Main: ${r.last_availability ?? '—'} · ${r.last_standard_feedback ?? 'Legacy'}${r.last_non_contactable_reason ? ` (${r.last_non_contactable_reason})` : ''}`}
+              >
+                <span className="block text-[9px] font-semibold text-[var(--text-muted)]">MAIN</span>
+                <span className="font-medium text-[var(--text-primary)]">
+                  {r.last_availability ? `${r.last_availability} · ` : ''}
+                  {r.last_standard_feedback ?? 'Called'}
+                </span>
+              </div>
+              <div
+                className="px-1.5 py-1 rounded bg-[var(--bg-canvas)] border border-[var(--border-default)] truncate"
+                title={`REF 1: ${r.last_ref1_availability ?? '—'} · ${r.last_ref1_standard_feedback ?? 'Not Logged'}`}
+              >
+                <span className="block text-[9px] font-semibold text-[var(--text-muted)]">REF 1</span>
+                <span className={r.last_ref1_standard_feedback ? 'font-medium text-[var(--text-primary)]' : 'text-[var(--text-muted)]'}>
+                  {r.last_ref1_standard_feedback
+                    ? `${r.last_ref1_availability ? `${r.last_ref1_availability} · ` : ''}${r.last_ref1_standard_feedback}`
+                    : 'Not Logged'}
+                </span>
+              </div>
+              <div
+                className="px-1.5 py-1 rounded bg-[var(--bg-canvas)] border border-[var(--border-default)] truncate"
+                title={`REF 2: ${r.last_ref2_availability ?? '—'} · ${r.last_ref2_standard_feedback ?? 'Not Logged'}`}
+              >
+                <span className="block text-[9px] font-semibold text-[var(--text-muted)]">REF 2</span>
+                <span className={r.last_ref2_standard_feedback ? 'font-medium text-[var(--text-primary)]' : 'text-[var(--text-muted)]'}>
+                  {r.last_ref2_standard_feedback
+                    ? `${r.last_ref2_availability ? `${r.last_ref2_availability} · ` : ''}${r.last_ref2_standard_feedback}`
+                    : 'Not Logged'}
+                </span>
+              </div>
+            </div>
+          </div>
+        );
+      },
+    },
+    {
+      key: 'case_status',
+      header: 'Case Status',
+      render: (r) => (
+        <div className="flex flex-wrap items-center gap-1">
+          <StatusBadge status={r.case_status} />
+          {r.case_status !== 'ALREADY_PAID' &&
+            (r.settlement_status === 'PARTIAL_PAID' ||
+              r.settlement_status === 'PENDING_CONFIRMATION') && (
+              <StatusBadge status={r.settlement_status} />
+            )}
+        </div>
+      ),
     },
     {
       key: 'held_since',
@@ -835,101 +1138,37 @@ export function CasesPage() {
       ),
     },
     {
-      key: 'case_status',
-      header: 'Status',
+      key: 'updated_at',
+      header: 'Last Updated',
+      sortable: true,
       render: (r) => (
-        <div className="flex flex-wrap items-center gap-1">
-          <StatusBadge status={r.case_status} />
-          {r.case_status !== 'ALREADY_PAID' &&
-            (r.settlement_status === 'PARTIAL_PAID' ||
-              r.settlement_status === 'PENDING_CONFIRMATION') && (
-              <StatusBadge status={r.settlement_status} />
-            )}
-        </div>
+        <span
+          title={formatISTDateTime(r.updated_at)}
+          className="text-[12px] text-[var(--text-muted)] tabular-nums"
+        >
+          {formatRelativeTime(r.updated_at)}
+        </span>
       ),
     },
     {
-      key: 'emi_amount',
-      header: 'EMI',
-      align: 'right',
-      sortable: true,
-      render: (r) => <span className="tabular-nums">{formatINR(r.emi_amount)}</span>,
-    },
-    {
-      key: 'principal_outstanding',
-      header: 'POS',
-      align: 'right',
-      sortable: true,
+      key: 'row_actions',
+      header: '',
       hideable: false,
-      render: (r) => <span className="font-semibold tabular-nums">{formatINR(r.principal_outstanding)}</span>,
-      footerRender: () => (
-        <span className="tabular-nums text-[var(--brand-primary)]">{formatINR(totalPos)}</span>
+      align: 'right',
+      render: (r) => (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            updateParams({ caseId: String(r.id) }, false);
+          }}
+          aria-label={`Open details for agreement ${r.agreement_id}`}
+          title="Open Case Details"
+          className="focus-ring min-h-[30px] min-w-[30px] inline-flex items-center justify-center rounded-[6px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer bg-transparent border-0"
+        >
+          <MoreHorizontal className="w-4 h-4" aria-hidden="true" />
+        </button>
       ),
-    },
-    {
-      key: 'last_feedback_text',
-      header: '3-Contact Feedback (Main | REF 1 | REF 2)',
-      render: (r) => {
-        const combo = r.reachability_combo;
-        const meta = combo ? REACHABILITY_COMBO_META[combo] : null;
-        if (!r.last_standard_feedback && !r.last_feedback_text && !r.last_feedback_at) {
-          return (
-            <div className="flex flex-col gap-1 min-w-[230px]">
-              <span
-                style={{ backgroundColor: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
-                className="inline-flex w-fit px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold"
-              >
-                NEVER CALLED
-              </span>
-              <span className="text-[11px] text-[var(--text-muted)]">Main / REF 1 / REF 2 pending</span>
-            </div>
-          );
-        }
-        return (
-          <div className="min-w-[270px] max-w-[330px] flex flex-col gap-1">
-            <div className="flex items-center justify-between gap-1.5">
-              {meta && (
-                <span
-                  style={{ backgroundColor: meta.bgVar, color: meta.fgVar }}
-                  title={meta.label}
-                  className="px-1.5 py-0.5 rounded-[4px] text-[10px] font-semibold whitespace-nowrap"
-                >
-                  {meta.shortLabel}
-                </span>
-              )}
-              <span className="text-[10px] text-[var(--text-muted)] tabular-nums truncate">
-                {r.last_feedback_type ? `${r.last_feedback_type} · ` : ''}
-                {formatRelativeTime(r.last_feedback_at)}
-              </span>
-            </div>
-            <div className="grid grid-cols-3 gap-1 text-[10px]">
-              <div className="px-1.5 py-1 rounded bg-[var(--bg-canvas)] border border-[var(--border-default)] truncate" title={`Main: ${r.last_availability ?? '—'} · ${r.last_standard_feedback ?? 'Legacy'}${r.last_non_contactable_reason ? ` (${r.last_non_contactable_reason})` : ''}`}>
-                <span className="block text-[9px] font-semibold text-[var(--text-muted)]">MAIN</span>
-                <span className="font-medium text-[var(--text-primary)]">
-                  {r.last_availability ? `${r.last_availability} · ` : ''}
-                  {r.last_standard_feedback ?? 'Called'}
-                </span>
-              </div>
-              <div className="px-1.5 py-1 rounded bg-[var(--bg-canvas)] border border-[var(--border-default)] truncate" title={`REF 1: ${r.last_ref1_availability ?? '—'} · ${r.last_ref1_standard_feedback ?? 'Not Logged'}`}>
-                <span className="block text-[9px] font-semibold text-[var(--text-muted)]">REF 1</span>
-                <span className={r.last_ref1_standard_feedback ? 'font-medium text-[var(--text-primary)]' : 'text-[var(--text-muted)]'}>
-                  {r.last_ref1_standard_feedback
-                    ? `${r.last_ref1_availability ? `${r.last_ref1_availability} · ` : ''}${r.last_ref1_standard_feedback}`
-                    : 'Not Logged'}
-                </span>
-              </div>
-              <div className="px-1.5 py-1 rounded bg-[var(--bg-canvas)] border border-[var(--border-default)] truncate" title={`REF 2: ${r.last_ref2_availability ?? '—'} · ${r.last_ref2_standard_feedback ?? 'Not Logged'}`}>
-                <span className="block text-[9px] font-semibold text-[var(--text-muted)]">REF 2</span>
-                <span className={r.last_ref2_standard_feedback ? 'font-medium text-[var(--text-primary)]' : 'text-[var(--text-muted)]'}>
-                  {r.last_ref2_standard_feedback
-                    ? `${r.last_ref2_availability ? `${r.last_ref2_availability} · ` : ''}${r.last_ref2_standard_feedback}`
-                    : 'Not Logged'}
-                </span>
-              </div>
-            </div>
-          </div>
-        );
-      },
     },
   ];
 
@@ -937,18 +1176,26 @@ export function CasesPage() {
     return <Navigate to="/my-cases" replace />;
   }
 
+  const activePanelTitle =
+    assignParam === 'ASSIGNED'
+      ? 'Assigned Cases'
+      : assignParam === 'UNASSIGNED'
+        ? 'Unassigned Cases'
+        : 'All Cases';
+
   return (
     <div className="flex flex-col gap-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-3">
+      {/* Prototype-aligned Page Heading & Primary Actions */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-[20px] font-semibold text-[var(--text-primary)] m-0">Case Register</h1>
+          <div className="text-[10.5px] font-bold uppercase tracking-[0.12em] text-[var(--brand-primary)]">
+            Portfolio Management
+          </div>
+          <h1 className="text-[22px] sm:text-[24px] font-semibold tracking-tight text-[var(--text-primary)] m-0 mt-0.5">
+            Case Register
+          </h1>
           <p className="text-[13px] text-[var(--text-muted)] mt-1 mb-0">
-            Canonical loan accounts across authorized clients · Unique POS{' '}
-            <strong className="font-semibold text-[var(--text-primary)] tabular-nums" title={formatINR(totalPos)}>
-              {formatINRCompact(totalPos)}
-            </strong>{' '}
-            across <strong className="font-semibold text-[var(--text-primary)] tabular-nums">{formatCount(total)}</strong> cases
+            Search, review, assign and manage your entire case portfolio.
           </p>
         </div>
 
@@ -956,436 +1203,579 @@ export function CasesPage() {
           <Button
             variant="secondary"
             size="sm"
-            onClick={loadCases}
-            loading={loading}
-            iconLeft={<RefreshCw className="w-3.5 h-3.5" />}
-          >
-            Refresh
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => handleExportCsv(false)}
-            loading={exporting}
-            iconLeft={<Download className="w-3.5 h-3.5" />}
-          >
-            Export CSV
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={handleExportPivotCsv}
-            loading={exportingPivot}
-            iconLeft={<Download className="w-3.5 h-3.5" />}
-          >
-            Export Pivot CSV
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={handleExportMisWorkbook}
-            loading={exportingXlsx}
-            iconLeft={<FileSpreadsheet className="w-3.5 h-3.5" />}
-          >
-            Export Excel (.xlsx)
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
             onClick={() => navigate('/imports')}
             iconLeft={<Upload className="w-3.5 h-3.5" />}
           >
             Import Master
           </Button>
-        </div>
-      </div>
 
-      {/* Saved Views Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] px-3.5 py-2.5">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--text-muted)] mr-1">
-            <Bookmark className="w-3.5 h-3.5" aria-hidden="true" /> Views:
-          </span>
-          {savedViews.map((v) => (
-            <div
-              key={v.id}
-              className="inline-flex items-center rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[12px]"
-            >
-              <button
-                type="button"
-                onClick={() => handleApplySavedView(v)}
-                className="focus-ring px-2.5 py-1 text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-l-[6px] cursor-pointer whitespace-nowrap"
-              >
-                {v.name}
-                {v.is_shared && <span className="ml-1 text-[10px] text-[var(--text-muted)]">(Shared)</span>}
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDeleteView(v)}
-                aria-label={`Delete saved view ${v.name}`}
-                className="focus-ring px-1.5 py-1 text-[var(--text-muted)] hover:text-[var(--status-danger-fg)] border-l border-[var(--border-default)] rounded-r-[6px] cursor-pointer"
-              >
-                <Trash2 className="w-3 h-3" aria-hidden="true" />
-              </button>
-            </div>
-          ))}
-        </div>
-
-        <div className="relative">
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => setSaveViewOpen((o) => !o)}
-            iconLeft={<Plus className="w-3.5 h-3.5" />}
-          >
-            Save Current View
-          </Button>
-          {saveViewOpen && (
-            <form
-              onSubmit={handleSaveView}
-              style={{ boxShadow: 'var(--shadow-overlay)' }}
-              className="absolute right-0 mt-1.5 w-72 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-3 z-20 flex flex-col gap-2.5"
-            >
-              <div className="text-[12px] font-semibold text-[var(--text-primary)]">Save Filter View</div>
-              <input
-                value={viewName}
-                onChange={(e) => setViewName(e.target.value)}
-                required
-                placeholder="e.g. Indore High POS Unassigned"
-                className="focus-ring w-full px-2.5 py-1.5 text-[13px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)]"
-              />
-              <label className="flex items-center gap-2 text-[12px] text-[var(--text-secondary)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={viewShared}
-                  onChange={(e) => setViewShared(e.target.checked)}
-                />
-                Share with Management team
-              </label>
-              <div className="flex justify-end gap-1.5">
-                <Button type="button" variant="secondary" size="sm" onClick={() => setSaveViewOpen(false)}>
-                  Cancel
-                </Button>
-                <Button type="submit" variant="primary" size="sm" loading={savingView}>
-                  Save
-                </Button>
-              </div>
-            </form>
-          )}
-        </div>
-      </div>
-
-      {/* Filter Bar */}
-      <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-3.5 flex flex-col gap-3">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2.5">
-          <div className="lg:col-span-2 relative">
-            <Search
-              className="w-4 h-4 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              aria-label="Search cases"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Agreement ID, customer, mobile, owner…"
-              className="focus-ring w-full min-h-[38px] pl-9 pr-3 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-            />
-          </div>
-
-          <MultiSelectDropdown
-            ariaLabel="Filter by clients"
-            allLabel="All Clients"
-            placeholder="clients"
-            options={clients.map((c) => ({ value: String(c.id), label: c.name, sublabel: c.code }))}
-            selected={selectedClients}
-            onChange={(next) =>
-              updateParams({ client_id: null, client_ids: next.length > 0 ? next.join(',') : null })
-            }
-          />
-
-          <select
-            aria-label="Filter by assignment"
-            value={assignParam}
-            onChange={(e) => updateParams({ assignment_state: e.target.value || null })}
-            className="focus-ring min-h-[38px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-          >
-            <option value="">All Assignment</option>
-            <option value="ASSIGNED">Assigned</option>
-            <option value="UNASSIGNED">Unassigned</option>
-          </select>
-
-          <MultiSelectDropdown
-            ariaLabel="Filter by case statuses"
-            allLabel="All Statuses"
-            placeholder="statuses"
-            options={CASE_STATUS_OPTIONS.map((st) => ({ value: st, label: st }))}
-            selected={selectedStatuses}
-            onChange={(next) =>
-              updateParams({ case_status: null, case_statuses: next.length > 0 ? next.join(',') : null })
-            }
-          />
-
-          <MultiSelectDropdown
-            ariaLabel="Filter by buckets"
-            allLabel="All Buckets"
-            placeholder="buckets"
-            options={facets.buckets.map((b) => ({ value: b, label: b }))}
-            selected={selectedBuckets}
-            onChange={(next) =>
-              updateParams({ bucket: null, buckets: next.length > 0 ? next.join(',') : null })
-            }
-          />
-
-          <MultiSelectDropdown
-            ariaLabel="Filter by cities"
-            allLabel="All Cities"
-            placeholder="cities"
-            options={facets.cities.map((c) => ({ value: c, label: c }))}
-            selected={selectedCities}
-            onChange={(next) =>
-              updateParams({ city: null, cities: next.length > 0 ? next.join(',') : null })
-            }
-          />
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <MultiSelectDropdown
-              ariaLabel="Filter by states"
-              allLabel="All States"
-              placeholder="states"
-              compact
-              className="min-w-[140px]"
-              options={(facets.states ?? []).map((st) => ({ value: st, label: st }))}
-              selected={selectedStates}
-              onChange={(next) =>
-                updateParams({ state: null, states: next.length > 0 ? next.join(',') : null })
-              }
-            />
-
-            <select
-              aria-label="Filter by payment state"
-              value={paymentStateParam}
-              onChange={(e) => updateParams({ payment_state: e.target.value || null })}
-              className="focus-ring min-h-[34px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-            >
-              <option value="">All Payment States</option>
-              <option value="PAID">Paid (Confirmed Settled)</option>
-              <option value="UNPAID">Unpaid</option>
-              <option value="UNCLASSIFIED">Unclassified / Exceptions</option>
-              <option value="PARTIAL">Has Partial Payment</option>
-            </select>
-
-            <MultiSelectDropdown
-              ariaLabel="Filter by owners"
-              allLabel="Any Owner"
-              placeholder="owners"
-              compact
-              className="min-w-[165px]"
-              options={facets.owners.map((o) => ({
-                value: String(o.id),
-                label: o.full_name,
-                sublabel: o.employee_code,
-              }))}
-              selected={selectedOwners}
-              onChange={(next) =>
-                updateParams({ owner_id: null, executive_id: null, executive_ids: next.length > 0 ? next.join(',') : null })
-              }
-            />
-
-            <select
-              aria-label="Filter by ownership depth"
-              value={ownershipDepthParam}
-              onChange={(e) => updateParams({ ownership_depth: e.target.value || null })}
-              className="focus-ring min-h-[34px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-            >
-              <option value="">All Ownership Depths</option>
-              <option value="NEVER_ASSIGNED">Never Assigned (0 Owners)</option>
-              <option value="SINGLE_OWNER">Single Owner (1)</option>
-              <option value="MULTI_OWNER">Multi-Owner Handovers (2+)</option>
-            </select>
-
+          <div ref={exportMenuRef} className="relative">
             <Button
-              variant="ghost"
+              variant="secondary"
               size="sm"
-              onClick={() => setShowRangeFilters((v) => !v)}
-              iconLeft={<SlidersHorizontal className="w-3.5 h-3.5" />}
+              loading={exporting || exportingPivot || exportingXlsx}
+              onClick={() => setExportMenuOpen((o) => !o)}
+              iconLeft={<Download className="w-3.5 h-3.5" />}
+              iconRight={<ChevronDown className="w-3.5 h-3.5" />}
             >
-              {showRangeFilters ? 'Hide POS / EMI Range' : 'POS / EMI Range'}
+              Export
             </Button>
-          </div>
-
-          {activeChips.length > 0 && (
-            <Button variant="ghost" size="sm" onClick={resetFilters} iconLeft={<Filter className="w-3.5 h-3.5" />}>
-              Reset filters
-            </Button>
-          )}
-        </div>
-
-        {/* Structured 3-Contact Feedback Filter Strip */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-2 border-t border-[var(--border-default)]">
-          <select
-            aria-label="Filter by 3-Number Reachability"
-            value={reachComboParam}
-            onChange={(e) => updateParams({ reachability_combo: e.target.value || null })}
-            className="focus-ring min-h-[34px] px-2 py-1 text-[12px] font-medium rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-          >
-            <option value="">All 3-Number Reachability</option>
-            <option value="ALL_3_UNREACHABLE">All 3 Unreachable (NC / No)</option>
-            <option value="MAIN_NC_REF_REACHABLE">Main NC · REF 1/2 Reachable</option>
-            <option value="MAIN_NC_REF_PENDING">Main NC · REF Pending</option>
-            <option value="MAIN_REACHABLE">Main Contactable</option>
-            <option value="NEVER_CALLED">Never Called</option>
-          </select>
-
-          <select
-            aria-label="Filter by Main Standard Feedback"
-            value={stdFbParam}
-            onChange={(e) => updateParams({ standard_feedback: e.target.value || null })}
-            className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-          >
-            <option value="">All Main Feedback</option>
-            <option value="NEVER_CALLED">Never Called</option>
-            {STANDARD_FEEDBACK_OPTIONS.map((opt) => (
-              <option key={opt} value={opt}>
-                {opt}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Filter by Non Contactable reason"
-            value={ncReasonParam}
-            onChange={(e) => updateParams({ non_contactable_reason: e.target.value || null })}
-            className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-          >
-            <option value="">All NC Reasons</option>
-            {NON_CONTACTABLE_REASONS.map((r) => (
-              <option key={r} value={r}>
-                {r}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Filter by Availability"
-            value={availParam}
-            onChange={(e) => updateParams({ availability: e.target.value || null })}
-            className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-          >
-            <option value="">All Availability</option>
-            {AVAILABILITY_OPTIONS.map((a) => (
-              <option key={a} value={a}>
-                {a}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Filter by Feedback Type"
-            value={fbTypeParam}
-            onChange={(e) => updateParams({ feedback_type: e.target.value || null })}
-            className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-          >
-            <option value="">All Action Types</option>
-            {FEEDBACK_TYPE_OPTIONS.map((t) => (
-              <option key={t} value={t}>
-                Type: {t}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Filter by REF 1 Feedback"
-            value={ref1FbParam}
-            onChange={(e) => updateParams({ ref1_standard_feedback: e.target.value || null })}
-            className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-          >
-            <option value="">All REF 1 Feedback</option>
-            <option value="NOT_LOGGED">REF 1 Not Logged</option>
-            {STANDARD_FEEDBACK_OPTIONS.map((opt) => (
-              <option key={opt} value={opt}>
-                R1: {opt}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="Filter by REF 2 Feedback"
-            value={ref2FbParam}
-            onChange={(e) => updateParams({ ref2_standard_feedback: e.target.value || null })}
-            className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-          >
-            <option value="">All REF 2 Feedback</option>
-            <option value="NOT_LOGGED">REF 2 Not Logged</option>
-            {STANDARD_FEEDBACK_OPTIONS.map((opt) => (
-              <option key={opt} value={opt}>
-                R2: {opt}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {showRangeFilters && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-[var(--border-default)]">
-            <input
-              type="number"
-              min="0"
-              placeholder="Min POS (₹)"
-              value={posMinParam}
-              onChange={(e) => updateParams({ pos_min: e.target.value || null })}
-              className="focus-ring min-h-[36px] px-2.5 py-1 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-            />
-            <input
-              type="number"
-              min="0"
-              placeholder="Max POS (₹)"
-              value={posMaxParam}
-              onChange={(e) => updateParams({ pos_max: e.target.value || null })}
-              className="focus-ring min-h-[36px] px-2.5 py-1 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-            />
-            <input
-              type="number"
-              min="0"
-              placeholder="Min EMI (₹)"
-              value={emiMinParam}
-              onChange={(e) => updateParams({ emi_min: e.target.value || null })}
-              className="focus-ring min-h-[36px] px-2.5 py-1 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-            />
-            <input
-              type="number"
-              min="0"
-              placeholder="Max EMI (₹)"
-              value={emiMaxParam}
-              onChange={(e) => updateParams({ emi_max: e.target.value || null })}
-              className="focus-ring min-h-[36px] px-2.5 py-1 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-            />
-          </div>
-        )}
-
-        {activeChips.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 pt-1">
-            {activeChips.map((ch) => (
-              <span
-                key={ch.key}
-                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[6px] bg-[var(--brand-tint)] text-[var(--brand-primary)] text-[12px] font-medium"
+            {exportMenuOpen && (
+              <div
+                style={{ boxShadow: 'var(--shadow-overlay)' }}
+                className="absolute right-0 mt-1.5 w-56 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-1.5 z-30 flex flex-col gap-0.5"
               >
-                {ch.label}
                 <button
                   type="button"
-                  onClick={ch.clear}
-                  aria-label={`Remove ${ch.label}`}
-                  className="hover:opacity-75 cursor-pointer"
+                  onClick={() => handleExportCsv(false)}
+                  className="focus-ring w-full px-3 py-2 text-left text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-[6px] flex items-center gap-2 cursor-pointer"
                 >
-                  <X className="w-3 h-3" />
+                  <Download className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  Export Cases CSV
                 </button>
-              </span>
-            ))}
+                <button
+                  type="button"
+                  onClick={handleExportPivotCsv}
+                  className="focus-ring w-full px-3 py-2 text-left text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-[6px] flex items-center gap-2 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  Export Pivot Master CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportMisWorkbook}
+                  className="focus-ring w-full px-3 py-2 text-left text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-[6px] flex items-center gap-2 cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-[var(--status-ok-fg)]" />
+                  Export Excel MIS (.xlsx)
+                </button>
+                <div className="my-1 border-t border-[var(--border-default)]" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    handleRefreshAll();
+                  }}
+                  className="focus-ring w-full px-3 py-2 text-left text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] rounded-[6px] flex items-center gap-2 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                  Refresh Portfolio
+                </button>
+              </div>
+            )}
           </div>
-        )}
+
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => setAddCaseOpen(true)}
+            iconLeft={<Plus className="w-3.5 h-3.5" />}
+          >
+            Add Case
+          </Button>
+        </div>
       </div>
 
-      {/* DataTable */}
+      {/* 4 Prototype KPI Cards — Live Backend Data Only */}
+      <section aria-label="Portfolio summary metrics" className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <KpiCard
+          label="Total Cases"
+          value={formatCount(total)}
+          secondaryValue={
+            activeChips.length > 0 ? 'Matching active filters' : 'Across selected client scope'
+          }
+          icon={<Briefcase className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />}
+          loading={loading}
+          onClick={() => updateParams({ assignment_state: null })}
+        />
+        <KpiCard
+          label="Total POS"
+          value={formatINRCompact(totalPos)}
+          exactValueTooltip={formatINR(totalPos)}
+          secondaryValue="Unique case outstanding"
+          icon={<IndianRupee className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />}
+          loading={loading}
+        />
+        <KpiCard
+          label="Assigned Cases"
+          value={formatCount(mgmtKpis?.assigned_cases ?? 0)}
+          secondaryValue={assignedPctLabel}
+          accentColorVar="var(--status-ok-fg)"
+          icon={<UserCheck className="w-4 h-4 text-[var(--status-ok-fg)]" aria-hidden="true" />}
+          loading={kpiLoading && !mgmtKpis}
+          onClick={() => updateParams({ assignment_state: 'ASSIGNED' })}
+        />
+        <KpiCard
+          label="Needs Attention"
+          value={formatCount(needsAttentionCount)}
+          secondaryValue="Unassigned · Release · Ready"
+          accentColorVar="var(--brand-orange)"
+          icon={<AlertCircle className="w-4 h-4 text-[var(--status-warn-fg)]" aria-hidden="true" />}
+          loading={kpiLoading && !mgmtKpis}
+          onClick={() => updateParams({ assignment_state: 'UNASSIGNED' })}
+        />
+      </section>
+
+      {/* Panel Header (Assignment Tabs) + Streamlined Search/Filter Toolbar */}
+      <section className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[12px] shadow-[var(--shadow-card)]">
+        {/* Panel Head + Segmented Tabs */}
+        <div className="px-4 py-3.5 border-b border-[var(--border-default)] flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-[14px] font-semibold text-[var(--text-primary)] m-0">
+              {activePanelTitle}{' '}
+              <span className="font-normal text-[var(--text-muted)] tabular-nums">
+                · {formatCount(total)} records
+              </span>
+            </h2>
+            <p className="text-[11.5px] text-[var(--text-muted)] mt-0.5 mb-0">
+              Use filters to narrow the portfolio. Select rows for bulk actions.
+            </p>
+          </div>
+
+          <div
+            role="tablist"
+            aria-label="Assignment scope"
+            className="inline-flex items-center gap-1 p-1 rounded-[8px] bg-[var(--bg-subtle)] border border-[var(--border-default)]"
+          >
+            {[
+              { key: '', label: 'All Cases' },
+              { key: 'ASSIGNED', label: 'Assigned' },
+              { key: 'UNASSIGNED', label: 'Unassigned' },
+            ].map((t) => {
+              const active = assignParam === t.key;
+              return (
+                <button
+                  key={t.label}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => updateParams({ assignment_state: t.key || null })}
+                  className={`focus-ring px-3 py-1.5 rounded-[6px] text-[12px] whitespace-nowrap cursor-pointer transition-colors ${
+                    active
+                      ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)] font-semibold'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] font-medium'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Prototype Primary Toolbar */}
+        <div className="p-3.5 sm:px-4 flex flex-col gap-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+            <div className="relative flex-1 lg:max-w-[360px]">
+              <Search
+                className="w-4 h-4 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                aria-label="Search cases"
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder="Search Agreement ID, customer, mobile…"
+                className="focus-ring w-full min-h-[38px] pl-9 pr-3 py-1.5 text-[13px] rounded-[8px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <MultiSelectDropdown
+                ariaLabel="Filter by buckets"
+                allLabel="All Buckets"
+                placeholder="buckets"
+                compact
+                className="min-w-[130px]"
+                options={facets.buckets.map((b) => ({ value: b, label: b }))}
+                selected={selectedBuckets}
+                onChange={(next) =>
+                  updateParams({ bucket: null, buckets: next.length > 0 ? next.join(',') : null })
+                }
+              />
+
+              <MultiSelectDropdown
+                ariaLabel="Filter by cities"
+                allLabel="All Cities"
+                placeholder="cities"
+                compact
+                className="min-w-[135px]"
+                options={facets.cities.map((c) => ({ value: c, label: c }))}
+                selected={selectedCities}
+                onChange={(next) =>
+                  updateParams({ city: null, cities: next.length > 0 ? next.join(',') : null })
+                }
+              />
+
+              <MultiSelectDropdown
+                ariaLabel="Filter by case statuses"
+                allLabel="All Status"
+                placeholder="statuses"
+                compact
+                className="min-w-[140px]"
+                options={CASE_STATUS_OPTIONS.map((st) => ({ value: st, label: st }))}
+                selected={selectedStatuses}
+                onChange={(next) =>
+                  updateParams({
+                    case_status: null,
+                    case_statuses: next.length > 0 ? next.join(',') : null,
+                  })
+                }
+              />
+
+              <Button
+                variant={showAdvancedFilters || advancedActiveCount > 0 ? 'primary' : 'secondary'}
+                size="sm"
+                onClick={() => setShowAdvancedFilters((v) => !v)}
+                iconLeft={<SlidersHorizontal className="w-3.5 h-3.5" />}
+              >
+                More Filters{advancedActiveCount > 0 ? ` (${advancedActiveCount})` : ''}
+              </Button>
+
+              <div ref={savedViewsRef} className="relative">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setSavedViewsOpen((o) => !o)}
+                  iconLeft={<Bookmark className="w-3.5 h-3.5" />}
+                >
+                  Views{savedViews.length > 0 ? ` (${savedViews.length})` : ''}
+                </Button>
+                {savedViewsOpen && (
+                  <div
+                    style={{ boxShadow: 'var(--shadow-overlay)' }}
+                    className="absolute right-0 mt-1.5 w-80 max-w-[calc(100vw-24px)] bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[10px] p-3 z-30 flex flex-col gap-3"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+                        Saved Filter Views
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSavedViewsOpen(false)}
+                        className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                        aria-label="Close saved views"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {savedViews.length === 0 ? (
+                      <div className="text-[12px] text-[var(--text-muted)] py-1">
+                        No saved views yet. Apply filters and save a preset below.
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto">
+                        {savedViews.map((v) => (
+                          <div
+                            key={v.id}
+                            className="flex items-center justify-between gap-1 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[12px]"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleApplySavedView(v)}
+                              className="focus-ring flex-1 px-2.5 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] rounded-l-[6px] cursor-pointer truncate"
+                            >
+                              {v.name}
+                              {v.is_shared && (
+                                <span className="ml-1 text-[10px] text-[var(--text-muted)]">(Shared)</span>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteView(v)}
+                              aria-label={`Delete saved view ${v.name}`}
+                              className="focus-ring px-2 py-1.5 text-[var(--text-muted)] hover:text-[var(--status-danger-fg)] border-l border-[var(--border-default)] rounded-r-[6px] cursor-pointer"
+                            >
+                              <Trash2 className="w-3 h-3" aria-hidden="true" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <form
+                      onSubmit={handleSaveView}
+                      className="pt-2.5 border-t border-[var(--border-default)] flex flex-col gap-2"
+                    >
+                      <input
+                        value={viewName}
+                        onChange={(e) => setViewName(e.target.value)}
+                        required
+                        placeholder="Save current filters as…"
+                        className="focus-ring w-full px-2.5 py-1.5 text-[12px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={viewShared}
+                            onChange={(e) => setViewShared(e.target.checked)}
+                          />
+                          Share with Management
+                        </label>
+                        <Button type="submit" variant="primary" size="sm" loading={savingView}>
+                          Save
+                        </Button>
+                      </div>
+                    </form>
+                  </div>
+                )}
+              </div>
+
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={resetFilters}
+                disabled={activeChips.length === 0}
+                iconLeft={<RotateCcw className="w-3.5 h-3.5" />}
+              >
+                Reset
+              </Button>
+            </div>
+          </div>
+
+          {/* Expandable Advanced Portfolio & 3-Contact Reachability Filters */}
+          {showAdvancedFilters && (
+            <div className="pt-3 border-t border-[var(--border-default)] flex flex-col gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <MultiSelectDropdown
+                  ariaLabel="Filter by clients"
+                  allLabel="All Clients"
+                  placeholder="clients"
+                  compact
+                  className="min-w-[165px]"
+                  options={clients.map((c) => ({ value: String(c.id), label: c.name, sublabel: c.code }))}
+                  selected={selectedClients}
+                  onChange={(next) =>
+                    updateParams({ client_id: null, client_ids: next.length > 0 ? next.join(',') : null })
+                  }
+                />
+
+                <MultiSelectDropdown
+                  ariaLabel="Filter by states"
+                  allLabel="All States"
+                  placeholder="states"
+                  compact
+                  className="min-w-[140px]"
+                  options={(facets.states ?? []).map((st) => ({ value: st, label: st }))}
+                  selected={selectedStates}
+                  onChange={(next) =>
+                    updateParams({ state: null, states: next.length > 0 ? next.join(',') : null })
+                  }
+                />
+
+                <select
+                  aria-label="Filter by payment state"
+                  value={paymentStateParam}
+                  onChange={(e) => updateParams({ payment_state: e.target.value || null })}
+                  className="focus-ring min-h-[34px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                >
+                  <option value="">All Payment States</option>
+                  <option value="PAID">Paid (Confirmed Settled)</option>
+                  <option value="UNPAID">Unpaid</option>
+                  <option value="UNCLASSIFIED">Unclassified / Exceptions</option>
+                  <option value="PARTIAL">Has Partial Payment</option>
+                </select>
+
+                <MultiSelectDropdown
+                  ariaLabel="Filter by owners"
+                  allLabel="Any Executive"
+                  placeholder="owners"
+                  compact
+                  className="min-w-[165px]"
+                  options={facets.owners.map((o) => ({
+                    value: String(o.id),
+                    label: o.full_name,
+                    sublabel: o.employee_code,
+                  }))}
+                  selected={selectedOwners}
+                  onChange={(next) =>
+                    updateParams({
+                      owner_id: null,
+                      executive_id: null,
+                      executive_ids: next.length > 0 ? next.join(',') : null,
+                    })
+                  }
+                />
+
+                <select
+                  aria-label="Filter by ownership depth"
+                  value={ownershipDepthParam}
+                  onChange={(e) => updateParams({ ownership_depth: e.target.value || null })}
+                  className="focus-ring min-h-[34px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                >
+                  <option value="">All Ownership Depths</option>
+                  <option value="NEVER_ASSIGNED">Never Assigned (0 Owners)</option>
+                  <option value="SINGLE_OWNER">Single Owner (1)</option>
+                  <option value="MULTI_OWNER">Multi-Owner Handovers (2+)</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                <select
+                  aria-label="Filter by 3-Number Reachability"
+                  value={reachComboParam}
+                  onChange={(e) => updateParams({ reachability_combo: e.target.value || null })}
+                  className="focus-ring min-h-[34px] px-2 py-1 text-[12px] font-medium rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                >
+                  <option value="">All 3-Number Reachability</option>
+                  <option value="ALL_3_UNREACHABLE">All 3 Unreachable (NC / No)</option>
+                  <option value="MAIN_NC_REF_REACHABLE">Main NC · REF 1/2 Reachable</option>
+                  <option value="MAIN_NC_REF_PENDING">Main NC · REF Pending</option>
+                  <option value="MAIN_REACHABLE">Main Contactable</option>
+                  <option value="NEVER_CALLED">Never Called</option>
+                </select>
+
+                <select
+                  aria-label="Filter by Main Standard Feedback"
+                  value={stdFbParam}
+                  onChange={(e) => updateParams({ standard_feedback: e.target.value || null })}
+                  className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                >
+                  <option value="">All Main Feedback</option>
+                  <option value="NEVER_CALLED">Never Called</option>
+                  {STANDARD_FEEDBACK_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>
+                      {opt}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filter by Non Contactable reason"
+                  value={ncReasonParam}
+                  onChange={(e) => updateParams({ non_contactable_reason: e.target.value || null })}
+                  className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                >
+                  <option value="">All NC Reasons</option>
+                  {NON_CONTACTABLE_REASONS.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filter by Availability"
+                  value={availParam}
+                  onChange={(e) => updateParams({ availability: e.target.value || null })}
+                  className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                >
+                  <option value="">All Availability</option>
+                  {AVAILABILITY_OPTIONS.map((a) => (
+                    <option key={a} value={a}>
+                      {a}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filter by Feedback Type"
+                  value={fbTypeParam}
+                  onChange={(e) => updateParams({ feedback_type: e.target.value || null })}
+                  className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                >
+                  <option value="">All Action Types</option>
+                  {FEEDBACK_TYPE_OPTIONS.map((t) => (
+                    <option key={t} value={t}>
+                      Type: {t}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filter by REF 1 Feedback"
+                  value={ref1FbParam}
+                  onChange={(e) => updateParams({ ref1_standard_feedback: e.target.value || null })}
+                  className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                >
+                  <option value="">All REF 1 Feedback</option>
+                  <option value="NOT_LOGGED">REF 1 Not Logged</option>
+                  {STANDARD_FEEDBACK_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>
+                      R1: {opt}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="Filter by REF 2 Feedback"
+                  value={ref2FbParam}
+                  onChange={(e) => updateParams({ ref2_standard_feedback: e.target.value || null })}
+                  className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                >
+                  <option value="">All REF 2 Feedback</option>
+                  <option value="NOT_LOGGED">REF 2 Not Logged</option>
+                  {STANDARD_FEEDBACK_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>
+                      R2: {opt}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <input
+                  type="number"
+                  min="0"
+                  placeholder="Min POS (₹)"
+                  value={posMinParam}
+                  onChange={(e) => updateParams({ pos_min: e.target.value || null })}
+                  className="focus-ring min-h-[36px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                />
+                <input
+                  type="number"
+                  min="0"
+                  placeholder="Max POS (₹)"
+                  value={posMaxParam}
+                  onChange={(e) => updateParams({ pos_max: e.target.value || null })}
+                  className="focus-ring min-h-[36px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                />
+                <input
+                  type="number"
+                  min="0"
+                  placeholder="Min EMI (₹)"
+                  value={emiMinParam}
+                  onChange={(e) => updateParams({ emi_min: e.target.value || null })}
+                  className="focus-ring min-h-[36px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                />
+                <input
+                  type="number"
+                  min="0"
+                  placeholder="Max EMI (₹)"
+                  value={emiMaxParam}
+                  onChange={(e) => updateParams({ emi_max: e.target.value || null })}
+                  className="focus-ring min-h-[36px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                />
+              </div>
+            </div>
+          )}
+
+          {activeChips.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              {activeChips.map((ch) => (
+                <span
+                  key={ch.key}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[6px] bg-[var(--brand-tint)] text-[var(--brand-primary)] text-[12px] font-medium"
+                >
+                  {ch.label}
+                  <button
+                    type="button"
+                    onClick={ch.clear}
+                    aria-label={`Remove ${ch.label}`}
+                    className="hover:opacity-75 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Case Register Grid & Mobile Cards */}
       <DataTable
         columns={columns}
         rows={rows}
@@ -1393,14 +1783,23 @@ export function CasesPage() {
         loading={loading}
         error={error}
         onRetry={loadCases}
+        columnPresets={COLUMN_PRESETS}
+        activePresetKey={activePresetKey}
+        onPresetChange={setActivePresetKey}
+        initialHiddenColumns={['client_name', 'owner_count', 'held_since']}
         hasActiveFilters={activeChips.length > 0}
         onResetFilters={resetFilters}
         emptyTitle="No cases found"
-        emptyDescription="Import a Master Allocation file to register loan accounts."
+        emptyDescription="Add a single case or import a Master Allocation file to register loan accounts."
         emptyAction={
-          <Button variant="primary" size="sm" onClick={() => navigate('/imports')}>
-            Go to Master Import
-          </Button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <Button variant="primary" size="sm" onClick={() => setAddCaseOpen(true)}>
+              Add Single Case
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => navigate('/imports')}>
+              Go to Master Import
+            </Button>
+          </div>
         }
         onRowClick={(r) => updateParams({ caseId: String(r.id) }, false)}
         page={page}
@@ -1476,6 +1875,7 @@ export function CasesPage() {
                   {r.agreement_id}
                 </div>
                 <div className="font-medium text-[var(--text-primary)]">{r.customer_name}</div>
+                <div className="text-[11px] font-mono text-[var(--text-muted)]">{r.mobile_number}</div>
               </div>
               <StatusBadge status={r.case_status} />
             </div>
@@ -1488,7 +1888,7 @@ export function CasesPage() {
               </span>
             </div>
             <div className="flex items-center justify-between text-[12px] text-[var(--text-muted)]">
-              <span>Owner: {r.owner_name ?? 'Unassigned'}</span>
+              <span>Executive: {r.owner_name ?? 'Unassigned'}</span>
               <span>EMI {formatINR(r.emi_amount)}</span>
             </div>
             <div className="grid grid-cols-3 gap-1 text-[10px] pt-1 border-t border-[var(--border-default)]">
@@ -1509,11 +1909,29 @@ export function CasesPage() {
         )}
       />
 
+      {/* Guided Single-Case Modal */}
+      <SingleCaseModal
+        open={addCaseOpen}
+        onClose={() => setAddCaseOpen(false)}
+        clients={clients}
+        defaultClientId={effectiveClientIds[0] ?? ''}
+        buckets={facets.buckets}
+        cities={facets.cities}
+        onCreated={() => {
+          loadCases();
+          loadPortfolioKpis();
+          loadMeta();
+        }}
+      />
+
       {/* 360° Case Drawer */}
       <CaseDrawer
         caseId={activeCaseId}
         onClose={() => updateParams({ caseId: null }, false)}
-        onUpdated={loadCases}
+        onUpdated={() => {
+          loadCases();
+          loadPortfolioKpis();
+        }}
       />
 
       {/* Bulk Lock / Unlock Confirmation */}
@@ -1543,6 +1961,7 @@ export function CasesPage() {
         onSuccess={() => {
           setSelectedIds([]);
           loadCases();
+          loadPortfolioKpis();
         }}
       />
 
@@ -1555,6 +1974,7 @@ export function CasesPage() {
         onSuccess={() => {
           setSelectedIds([]);
           loadCases();
+          loadPortfolioKpis();
         }}
       />
     </div>

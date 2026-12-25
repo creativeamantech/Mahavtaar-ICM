@@ -4,8 +4,11 @@ import {
   ArrowRightLeft,
   CheckCircle2,
   Copy,
+  FileClock,
+  History,
   IndianRupee,
   Lock,
+  MessageSquarePlus,
   Phone,
   Send,
   ShieldCheck,
@@ -441,6 +444,47 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
     return recipients.filter((r) => r.authorized_client_ids.includes(c.client_id));
   }, [recipients, c]);
 
+  const recentTimeline = useMemo(() => {
+    if (!detail || !c) return [];
+    const items: Array<{ id: string; title: string; subtitle: string; ts: number }> = [];
+
+    if (detail.feedback[0]) {
+      const f = detail.feedback[0];
+      items.push({
+        id: `fb-${f.id}`,
+        title: `Feedback logged · ${f.standard_feedback ?? f.contact_status}`,
+        subtitle: `${f.user_name} (${f.employee_code}) · ${formatISTDateTime(f.created_at)}`,
+        ts: new Date(f.created_at).getTime(),
+      });
+    }
+    if (casePayments[0]) {
+      const p = casePayments[0];
+      items.push({
+        id: `pay-${p.id}`,
+        title: `Payment ${p.payment_type} · ${formatINR(p.amount)} (${p.decision_status})`,
+        subtitle: `${p.attributed_owner_name ?? 'Pending attribution'} · ${formatISTDateTime(p.payment_ts ?? p.created_at)}`,
+        ts: new Date(p.payment_ts ?? p.created_at).getTime(),
+      });
+    }
+    if (detail.ownership_history[0]) {
+      const oh = detail.ownership_history[0];
+      items.push({
+        id: `oh-${oh.id}`,
+        title: oh.released_at ? 'Ownership released' : 'Ownership assigned',
+        subtitle: `${oh.owner_name} (${oh.owner_code}) · ${formatISTDateTime(oh.assigned_at)}`,
+        ts: new Date(oh.assigned_at).getTime(),
+      });
+    }
+    items.push({
+      id: `created-${c.id}`,
+      title: 'Master record registered',
+      subtitle: `${c.client_name} · ${formatISTDateTime(c.created_at)}`,
+      ts: new Date(c.created_at).getTime(),
+    });
+
+    return items.sort((a, b) => b.ts - a.ts).slice(0, 5);
+  }, [detail, c, casePayments]);
+
   const tabs = [
     { key: 'overview', label: 'Overview' },
     { key: 'payments', label: `Payments (${casePayments.length})` },
@@ -510,7 +554,7 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
           <div className="p-4 rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-default)] flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge status={c.case_status} />
-              {c.is_locked && <StatusBadge status="RESTRICTED" />}
+              {c.is_locked && c.case_status !== 'RESTRICTED' && <StatusBadge status="RESTRICTED" />}
             </div>
             <div className="flex items-center gap-2 text-[13px]">
               {c.owner_name ? (
@@ -529,6 +573,30 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
               ) : (
                 <span className="text-[var(--text-muted)]">No active owner</span>
               )}
+            </div>
+          </div>
+
+          {/* Prototype-aligned Case Summary Detail Grid */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[12px]">
+            <div className="p-3 rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-default)]">
+              <span className="block text-[10.5px] text-[var(--text-muted)] mb-0.5">Customer</span>
+              <strong className="text-[13px] text-[var(--text-primary)] truncate block">{c.customer_name}</strong>
+            </div>
+            <div className="p-3 rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-default)]">
+              <span className="block text-[10.5px] text-[var(--text-muted)] mb-0.5">Bucket</span>
+              <strong className="text-[13px] font-mono text-[var(--text-primary)]">{c.bucket}</strong>
+            </div>
+            <div className="p-3 rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-default)]">
+              <span className="block text-[10.5px] text-[var(--text-muted)] mb-0.5">POS</span>
+              <strong className="text-[13px] tabular-nums text-[var(--brand-primary)]">
+                {formatINR(c.principal_outstanding)}
+              </strong>
+            </div>
+            <div className="p-3 rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-default)]">
+              <span className="block text-[10.5px] text-[var(--text-muted)] mb-0.5">EMI</span>
+              <strong className="text-[13px] tabular-nums text-[var(--text-primary)]">
+                {formatINR(c.emi_amount)}
+              </strong>
             </div>
           </div>
 
@@ -881,6 +949,71 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
             <div className="text-[12px] text-[var(--text-muted)] pt-2 border-t border-[var(--border-default)] flex flex-wrap justify-between gap-2">
               <span>Record version: v{c.row_version}</span>
               <span>Updated: {formatISTDateTime(c.updated_at)}</span>
+            </div>
+          </div>
+
+          {/* Recent Activity Timeline (Real Backend Events) */}
+          {recentTimeline.length > 0 && (
+            <div className="border border-[var(--border-default)] rounded-[8px] p-4">
+              <div className="text-[12px] font-semibold text-[var(--text-muted)] mb-3 flex items-center gap-1.5">
+                <History className="w-3.5 h-3.5 text-[var(--brand-primary)]" aria-hidden="true" />
+                Activity Timeline
+              </div>
+              <div className="border-l-2 border-[var(--brand-tint)] ml-1.5 pl-4 flex flex-col gap-3.5">
+                {recentTimeline.map((item) => (
+                  <div key={item.id} className="relative text-[12px]">
+                    <span
+                      className="w-2.5 h-2.5 rounded-full bg-[var(--brand-primary)] border-2 border-[var(--bg-surface)] absolute -left-[22px] top-1"
+                      aria-hidden="true"
+                    />
+                    <div className="font-semibold text-[var(--text-primary)]">{item.title}</div>
+                    <div className="text-[11.5px] text-[var(--text-muted)] tabular-nums mt-0.5">
+                      {item.subtitle}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Prototype-aligned Quick Actions */}
+          <div className="border border-[var(--border-default)] rounded-[8px] p-3.5 bg-[var(--bg-canvas)] flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[12px] font-semibold text-[var(--text-muted)]">Quick Actions</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => setActiveTab('feedback')}
+                iconLeft={<MessageSquarePlus className="w-3.5 h-3.5" />}
+              >
+                Record Feedback
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setActiveTab('workflows')}
+                iconLeft={<ArrowRightLeft className="w-3.5 h-3.5" />}
+              >
+                Reassign / Release
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setActiveTab('payments')}
+                iconLeft={<IndianRupee className="w-3.5 h-3.5" />}
+              >
+                Payments
+              </Button>
+              {isManagement && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setActiveTab('audit')}
+                  iconLeft={<FileClock className="w-3.5 h-3.5" />}
+                >
+                  View Audit Log
+                </Button>
+              )}
             </div>
           </div>
         </div>

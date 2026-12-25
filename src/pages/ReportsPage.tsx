@@ -7,11 +7,13 @@ import {
   FileBarChart2,
   FileSpreadsheet,
   Filter,
+  Printer,
   RefreshCw,
   Search,
   Table2,
   X,
 } from 'lucide-react';
+import { BrandSpectrumBar, MahavtaarLogo } from '../components/brand/MahavtaarLogo';
 import { Button } from '../components/ui/Button';
 import { DataTable, type DataTableColumn } from '../components/ui/DataTable';
 import { useToast } from '../components/ui/Toast';
@@ -396,55 +398,69 @@ export function ReportsPage() {
 
   return (
     <div className="flex flex-col gap-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-[20px] font-semibold text-[var(--text-primary)] m-0">
-            Collection Reports Hub
-          </h1>
-          <p className="text-[13px] text-[var(--text-muted)] mt-1 mb-0">
-            All 29 operational, allocation, timestamp-attribution, EMI resolution, reassignment, ownership &amp; Excel
-            Pivot reports · DAC, ECS &amp; SPECIAL columns never combined
-          </p>
-        </div>
+      {/* Branded Report Header */}
+      <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[12px] overflow-hidden">
+        <BrandSpectrumBar heightClass="h-[2px]" />
+        <div className="p-4 flex flex-wrap items-start justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3.5">
+            <MahavtaarLogo size="md" showText={false} />
+            <div>
+              <h1 className="text-[20px] font-semibold text-[var(--text-primary)] m-0">
+                Collection Reports Hub
+              </h1>
+              <p className="text-[13px] text-[var(--text-muted)] mt-0.5 mb-0">
+                All 29 operational, allocation, timestamp-attribution, EMI resolution, reassignment, ownership &amp; Excel
+                Pivot reports · DAC, ECS &amp; SPECIAL columns never combined
+              </p>
+            </div>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={loadReport}
-            loading={loading}
-            iconLeft={<RefreshCw className="w-3.5 h-3.5" />}
-          >
-            Refresh
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={handleExportPivotCsv}
-            loading={exportingPivot}
-            iconLeft={<Download className="w-3.5 h-3.5" />}
-          >
-            Export Pivot Master CSV
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={handleExportMisWorkbook}
-            loading={exportingXlsx}
-            iconLeft={<FileSpreadsheet className="w-3.5 h-3.5" />}
-          >
-            Export Excel (.xlsx)
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={handleExportCsv}
-            loading={exporting}
-            iconLeft={<Download className="w-3.5 h-3.5" />}
-          >
-            Export CSV
-          </Button>
+          <div className="flex flex-wrap items-center gap-2 print:hidden">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={loadReport}
+              loading={loading}
+              iconLeft={<RefreshCw className="w-3.5 h-3.5" />}
+            >
+              Refresh
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => window.print()}
+              iconLeft={<Printer className="w-3.5 h-3.5" />}
+            >
+              Print Report
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleExportPivotCsv}
+              loading={exportingPivot}
+              iconLeft={<Download className="w-3.5 h-3.5" />}
+            >
+              Export Pivot Master CSV
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleExportMisWorkbook}
+              loading={exportingXlsx}
+              iconLeft={<FileSpreadsheet className="w-3.5 h-3.5" />}
+            >
+              Export Excel (.xlsx)
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={handleExportCsv}
+              loading={exporting}
+              iconLeft={<Download className="w-3.5 h-3.5" />}
+            >
+              Export CSV
+            </Button>
+          </div>
         </div>
       </div>
 

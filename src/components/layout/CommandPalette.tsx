@@ -243,7 +243,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
           },
         ];
 
-    if (isMgmt && organization?.is_demo) {
+    if (isMgmt) {
       navItems.push({
         id: 'nav-ds',
         group: 'Navigation',

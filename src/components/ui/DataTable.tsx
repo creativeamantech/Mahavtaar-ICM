@@ -1,19 +1,19 @@
 import { useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import {
-  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
   ChevronLeft,
   ChevronRight,
   Columns3,
-  Inbox,
-  RefreshCw,
   Rows3,
   X,
 } from 'lucide-react';
 import { formatCount } from '../../lib/format';
 import { Button } from './Button';
+import { EmptyState } from './EmptyState';
+import { ErrorState } from './ErrorState';
+import { LoadingState } from './LoadingState';
 
 export interface DataTableColumn<T> {
   key: string;
@@ -24,6 +24,12 @@ export interface DataTableColumn<T> {
   widthClass?: string;
   render: (row: T) => ReactNode;
   footerRender?: () => ReactNode;
+}
+
+export interface DataTableColumnPreset {
+  key: string;
+  label: string;
+  hiddenColumns: string[];
 }
 
 export interface DataTableProps<T> {
@@ -40,6 +46,10 @@ export interface DataTableProps<T> {
   onResetFilters?: () => void;
   onRowClick?: (row: T) => void;
   renderMobileCard?: (row: T) => ReactNode;
+  columnPresets?: DataTableColumnPreset[];
+  activePresetKey?: string;
+  onPresetChange?: (presetKey: string) => void;
+  initialHiddenColumns?: string[];
   // Pagination
   page: number;
   perPage: number;
@@ -74,6 +84,10 @@ export function DataTable<T>({
   onResetFilters,
   onRowClick,
   renderMobileCard,
+  columnPresets,
+  activePresetKey,
+  onPresetChange,
+  initialHiddenColumns = [],
   page,
   perPage,
   total,
@@ -89,8 +103,8 @@ export function DataTable<T>({
   showFooterTotals = false,
   toolbarExtra,
 }: DataTableProps<T>) {
-  const [density, setDensity] = useState<'compact' | 'comfortable'>('comfortable');
-  const [hiddenCols, setHiddenCols] = useState<string[]>([]);
+  const [density, setDensity] = useState<'compact' | 'comfortable'>('compact');
+  const [hiddenCols, setHiddenCols] = useState<string[]>(initialHiddenColumns);
   const [colMenuOpen, setColMenuOpen] = useState(false);
   const lastSelectedIndexRef = useRef<number | null>(null);
 
@@ -103,6 +117,11 @@ export function DataTable<T>({
   const rowKeysOnPage = useMemo(() => rows.map((row, idx) => rowKey(row, idx)), [rows, rowKey]);
   const allOnPageSelected =
     rowKeysOnPage.length > 0 && rowKeysOnPage.every((id) => selectedIds.includes(id));
+
+  const handleApplyPreset = (preset: DataTableColumnPreset) => {
+    setHiddenCols(preset.hiddenColumns);
+    onPresetChange?.(preset.key);
+  };
 
   const toggleAllOnPage = () => {
     if (!onSelectionChange) return;
@@ -135,63 +154,69 @@ export function DataTable<T>({
     }
   };
 
-  const cellPad = density === 'compact' ? 'py-1.5 px-3 text-[13px]' : 'py-2.5 px-3.5 text-[13px]';
+  const cellPad = density === 'compact' ? 'py-2 px-3 text-[13px]' : 'py-3 px-3.5 text-[13px]';
 
   if (error) {
-    return (
-      <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-10 text-center flex flex-col items-center gap-3">
-        <span
-          style={{ color: 'var(--status-danger-fg)', backgroundColor: 'var(--status-danger-bg)' }}
-          className="w-10 h-10 rounded-[8px] inline-flex items-center justify-center"
-        >
-          <AlertTriangle className="w-5 h-5" aria-hidden="true" />
-        </span>
-        <div>
-          <div className="text-[15px] font-semibold text-[var(--text-primary)]">
-            Unable to load records
-          </div>
-          <p className="text-[13px] text-[var(--text-muted)] mt-1 mb-0">{error}</p>
-        </div>
-        {onRetry && (
-          <Button variant="secondary" size="sm" iconLeft={<RefreshCw className="w-3.5 h-3.5" />} onClick={onRetry}>
-            Retry
-          </Button>
-        )}
-      </div>
-    );
+    return <ErrorState title="Unable to load records" message={error} onRetry={onRetry} />;
   }
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-2.5 min-w-0">
       {/* Table toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-[12px] text-[var(--text-muted)] tabular-nums">
-          {total > 0 ? (
-            <span>
-              Showing{' '}
-              <strong className="font-medium text-[var(--text-primary)]">
-                {formatCount((page - 1) * perPage + 1)}–{formatCount(Math.min(page * perPage, total))}
-              </strong>{' '}
-              of <strong className="font-medium text-[var(--text-primary)]">{formatCount(total)}</strong>
-            </span>
-          ) : (
-            <span>0 records</span>
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <div className="text-[12px] text-[var(--text-muted)] tabular-nums">
+            {total > 0 ? (
+              <span>
+                Showing{' '}
+                <strong className="font-medium text-[var(--text-primary)]">
+                  {formatCount((page - 1) * perPage + 1)}–{formatCount(Math.min(page * perPage, total))}
+                </strong>{' '}
+                of <strong className="font-medium text-[var(--text-primary)]">{formatCount(total)}</strong>
+              </span>
+            ) : (
+              <span>0 records</span>
+            )}
+          </div>
+
+          {columnPresets && columnPresets.length > 0 && (
+            <div className="hidden md:flex items-center gap-1 border border-[var(--border-default)] rounded-[8px] bg-[var(--bg-surface)] p-0.5">
+              {columnPresets.map((preset) => {
+                const isActive = activePresetKey === preset.key;
+                return (
+                  <button
+                    key={preset.key}
+                    type="button"
+                    onClick={() => handleApplyPreset(preset)}
+                    className={`focus-ring px-2.5 py-1 rounded-[4px] text-[12px] font-medium cursor-pointer transition-colors ${
+                      isActive
+                        ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)]'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
           )}
         </div>
 
-        <div className="flex items-center gap-2 relative">
+        <div className="flex flex-wrap items-center gap-2 relative">
           {toolbarExtra}
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => setDensity((d) => (d === 'compact' ? 'comfortable' : 'compact'))}
-            iconLeft={<Rows3 className="w-3.5 h-3.5" />}
-            title="Toggle row density"
-          >
-            {density === 'compact' ? 'Compact' : 'Comfortable'}
-          </Button>
+          <div className="hidden md:inline-flex">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setDensity((d) => (d === 'compact' ? 'comfortable' : 'compact'))}
+              iconLeft={<Rows3 className="w-3.5 h-3.5" />}
+              title="Toggle row density"
+            >
+              {density === 'compact' ? 'Compact' : 'Comfortable'}
+            </Button>
+          </div>
 
-          <div className="relative">
+          <div className="relative hidden md:block">
             <Button
               variant="secondary"
               size="sm"
@@ -203,20 +228,20 @@ export function DataTable<T>({
             {colMenuOpen && (
               <div
                 style={{ boxShadow: 'var(--shadow-overlay)' }}
-                className="absolute right-0 mt-1.5 w-52 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-2 z-20"
+                className="absolute right-0 mt-1.5 w-56 bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-2 z-20"
               >
                 <div className="flex items-center justify-between px-2 py-1 text-[12px] font-medium text-[var(--text-muted)]">
                   <span>Visible columns</span>
                   <button
                     type="button"
                     onClick={() => setColMenuOpen(false)}
-                    className="p-0.5 hover:text-[var(--text-primary)] cursor-pointer"
+                    className="p-1 hover:text-[var(--text-primary)] cursor-pointer"
                     aria-label="Close columns menu"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
-                <div className="flex flex-col gap-0.5 mt-1">
+                <div className="flex flex-col gap-0.5 mt-1 max-h-64 overflow-y-auto">
                   {columns
                     .filter((c) => c.hideable !== false)
                     .map((c) => {
@@ -224,7 +249,7 @@ export function DataTable<T>({
                       return (
                         <label
                           key={c.key}
-                          className="flex items-center gap-2 px-2 py-1.5 rounded-[6px] text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                          className="flex items-center gap-2 px-2 py-1.5 rounded-[4px] text-[13px] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
                         >
                           <input
                             type="checkbox"
@@ -248,11 +273,11 @@ export function DataTable<T>({
 
       {/* Floating bulk selection bar */}
       {selectable && selectedIds.length > 0 && bulkActionsRender && (
-        <div className="bg-[var(--brand-tint)] border border-[var(--brand-primary)] rounded-[8px] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-[13px] font-medium text-[var(--brand-primary)] tabular-nums">
+        <div className="bg-[var(--brand-tint)] border border-[var(--brand-primary)] rounded-[8px] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="text-[13px] font-semibold text-[var(--brand-primary)] tabular-nums">
             {formatCount(selectedIds.length)} selected
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {bulkActionsRender(selectedIds.length, () => onSelectionChange?.([]))}
             <Button variant="ghost" size="sm" onClick={() => onSelectionChange?.([])}>
               Clear
@@ -264,29 +289,21 @@ export function DataTable<T>({
       {/* Mobile card list below md when renderMobileCard is supplied */}
       {renderMobileCard && (
         <div className="md:hidden flex flex-col gap-2.5">
-          {loading
-            ? Array.from({ length: 4 }).map((_, i) => (
-                <div
-                  key={i}
-                  className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 animate-pulse"
-                >
-                  <div className="h-4 w-40 bg-[var(--bg-muted)] rounded mb-2" />
-                  <div className="h-3 w-28 bg-[var(--bg-subtle)] rounded" />
-                </div>
-              ))
-            : rows.length === 0
-              ? null
-              : rows.map((row, idx) => (
-                  <div
-                    key={rowKey(row, idx)}
-                    onClick={() => onRowClick?.(row)}
-                    className={`bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-3.5 ${
-                      onRowClick ? 'cursor-pointer hover:border-[var(--brand-primary)]' : ''
-                    }`}
-                  >
-                    {renderMobileCard(row)}
-                  </div>
-                ))}
+          {loading ? (
+            <LoadingState variant="cards" rows={4} />
+          ) : rows.length === 0 ? null : (
+            rows.map((row, idx) => (
+              <div
+                key={rowKey(row, idx)}
+                onClick={() => onRowClick?.(row)}
+                className={`bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-3.5 ${
+                  onRowClick ? 'cursor-pointer hover:border-[var(--brand-primary)]' : ''
+                }`}
+              >
+                {renderMobileCard(row)}
+              </div>
+            ))
+          )}
         </div>
       )}
 
@@ -296,75 +313,63 @@ export function DataTable<T>({
           renderMobileCard ? 'hidden md:block' : 'block'
         } bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] overflow-hidden`}
       >
-        <div className="overflow-x-auto max-w-full">
-          <table className="w-full border-collapse text-left">
-            <thead className="bg-[var(--bg-subtle)] border-b border-[var(--border-default)] sticky top-0 z-10">
-              <tr>
-                {selectable && (
-                  <th className="w-10 px-3 py-2.5">
-                    <input
-                      type="checkbox"
-                      aria-label="Select all on this page"
-                      checked={allOnPageSelected}
-                      onChange={toggleAllOnPage}
-                    />
-                  </th>
-                )}
-                {visibleColumns.map((col) => {
-                  const isSorted = sortKey === col.key;
-                  return (
-                    <th
-                      key={col.key}
-                      className={`px-3.5 py-2.5 text-[12px] font-medium text-[var(--text-muted)] whitespace-nowrap ${
-                        col.align === 'right' ? 'text-right' : 'text-left'
-                      } ${col.widthClass ?? ''}`}
-                    >
-                      {col.sortable && onSortChange ? (
-                        <button
-                          type="button"
-                          onClick={() => onSortChange(col.key)}
-                          className={`focus-ring inline-flex items-center gap-1 hover:text-[var(--text-primary)] cursor-pointer ${
-                            col.align === 'right' ? 'flex-row-reverse' : ''
-                          }`}
-                        >
-                          <span>{col.header}</span>
-                          {isSorted ? (
-                            sortOrder === 'asc' ? (
-                              <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
-                            ) : (
-                              <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
-                            )
-                          ) : (
-                            <ArrowUpDown className="w-3.5 h-3.5 opacity-50" aria-hidden="true" />
-                          )}
-                        </button>
-                      ) : (
-                        col.header
-                      )}
+        {loading ? (
+          <div className="p-0">
+            <LoadingState variant="table" rows={6} columns={Math.min(6, visibleColumns.length)} className="border-0 rounded-none" />
+          </div>
+        ) : (
+          <div className="overflow-x-auto max-w-full">
+            <table className="w-full border-collapse text-left">
+              <thead className="bg-[var(--bg-subtle)] border-b border-[var(--border-default)] sticky top-0 z-10">
+                <tr>
+                  {selectable && (
+                    <th className="w-10 px-3 py-2.5">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all on this page"
+                        checked={allOnPageSelected}
+                        onChange={toggleAllOnPage}
+                      />
                     </th>
-                  );
-                })}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-default)]">
-              {loading &&
-                Array.from({ length: 6 }).map((_, idx) => (
-                  <tr key={`skel-${idx}`} className="animate-pulse">
-                    {selectable && (
-                      <td className={cellPad}>
-                        <div className="w-4 h-4 bg-[var(--bg-muted)] rounded" />
-                      </td>
-                    )}
-                    {visibleColumns.map((col) => (
-                      <td key={col.key} className={cellPad}>
-                        <div className="h-4 w-24 bg-[var(--bg-muted)] rounded" />
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-
-              {!loading &&
-                rows.map((row, idx) => {
+                  )}
+                  {visibleColumns.map((col) => {
+                    const isSorted = sortKey === col.key;
+                    return (
+                      <th
+                        key={col.key}
+                        className={`px-3.5 py-2.5 text-[12px] font-medium text-[var(--text-muted)] whitespace-nowrap ${
+                          col.align === 'right' ? 'text-right' : 'text-left'
+                        } ${col.widthClass ?? ''}`}
+                      >
+                        {col.sortable && onSortChange ? (
+                          <button
+                            type="button"
+                            onClick={() => onSortChange(col.key)}
+                            className={`focus-ring inline-flex items-center gap-1 hover:text-[var(--text-primary)] cursor-pointer ${
+                              col.align === 'right' ? 'flex-row-reverse' : ''
+                            }`}
+                          >
+                            <span>{col.header}</span>
+                            {isSorted ? (
+                              sortOrder === 'asc' ? (
+                                <ArrowUp className="w-3.5 h-3.5" aria-hidden="true" />
+                              ) : (
+                                <ArrowDown className="w-3.5 h-3.5" aria-hidden="true" />
+                              )
+                            ) : (
+                              <ArrowUpDown className="w-3.5 h-3.5 opacity-50" aria-hidden="true" />
+                            )}
+                          </button>
+                        ) : (
+                          col.header
+                        )}
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-default)]">
+                {rows.map((row, idx) => {
                   const id = rowKey(row, idx);
                   const isSelected = selectedIds.includes(id);
                   return (
@@ -406,53 +411,49 @@ export function DataTable<T>({
                     </tr>
                   );
                 })}
-            </tbody>
+              </tbody>
 
-            {!loading && rows.length > 0 && showFooterTotals && (
-              <tfoot className="bg-[var(--bg-subtle)] border-t border-[var(--border-strong)] font-semibold">
-                <tr>
-                  {selectable && <td className={cellPad} />}
-                  {visibleColumns.map((col) => (
-                    <td
-                      key={col.key}
-                      className={`${cellPad} whitespace-nowrap ${
-                        col.align === 'right' ? 'text-right tabular-nums' : 'text-left'
-                      }`}
-                    >
-                      {col.footerRender ? col.footerRender() : null}
-                    </td>
-                  ))}
-                </tr>
-              </tfoot>
-            )}
-          </table>
-        </div>
+              {rows.length > 0 && showFooterTotals && (
+                <tfoot className="bg-[var(--bg-subtle)] border-t border-[var(--border-strong)] font-semibold">
+                  <tr>
+                    {selectable && <td className={cellPad} />}
+                    {visibleColumns.map((col) => (
+                      <td
+                        key={col.key}
+                        className={`${cellPad} whitespace-nowrap ${
+                          col.align === 'right' ? 'text-right tabular-nums' : 'text-left'
+                        }`}
+                      >
+                        {col.footerRender ? col.footerRender() : null}
+                      </td>
+                    ))}
+                  </tr>
+                </tfoot>
+              )}
+            </table>
+          </div>
+        )}
       </div>
 
       {/* Empty / No results state */}
       {!loading && rows.length === 0 && (
-        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] py-12 px-6 text-center flex flex-col items-center gap-3">
-          <span className="w-10 h-10 rounded-[8px] bg-[var(--bg-subtle)] text-[var(--text-muted)] inline-flex items-center justify-center">
-            <Inbox className="w-5 h-5" aria-hidden="true" />
-          </span>
-          <div>
-            <div className="text-[15px] font-semibold text-[var(--text-primary)]">
-              {hasActiveFilters ? 'No records match these filters' : emptyTitle}
-            </div>
-            <p className="text-[13px] text-[var(--text-muted)] mt-1 mb-0">
-              {hasActiveFilters
-                ? 'Try clearing or adjusting your active search and filters.'
-                : emptyDescription}
-            </p>
-          </div>
-          {hasActiveFilters && onResetFilters ? (
-            <Button variant="secondary" size="sm" onClick={onResetFilters}>
-              Reset filters
-            </Button>
-          ) : (
-            emptyAction
-          )}
-        </div>
+        <EmptyState
+          title={hasActiveFilters ? 'No records match these filters' : emptyTitle}
+          description={
+            hasActiveFilters
+              ? 'Try clearing or adjusting your active search and filters.'
+              : emptyDescription
+          }
+          action={
+            hasActiveFilters && onResetFilters ? (
+              <Button variant="secondary" size="sm" onClick={onResetFilters}>
+                Reset filters
+              </Button>
+            ) : (
+              emptyAction
+            )
+          }
+        />
       )}
 
       {/* Pagination footer */}
@@ -465,7 +466,7 @@ export function DataTable<T>({
                 aria-label="Rows per page"
                 value={perPage}
                 onChange={(e) => onPerPageChange(Number(e.target.value))}
-                className="focus-ring px-2 py-1 rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)]"
+                className="focus-ring min-h-[36px] px-2 py-1 rounded-[8px] bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)]"
               >
                 {[25, 50, 100, 200].map((n) => (
                   <option key={n} value={n}>
@@ -487,6 +488,7 @@ export function DataTable<T>({
             disabled={page <= 1}
             onClick={() => onPageChange(page - 1)}
             aria-label="Previous page"
+            className="min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px]"
             iconLeft={<ChevronLeft className="w-4 h-4" />}
           />
           <Button
@@ -495,6 +497,7 @@ export function DataTable<T>({
             disabled={page >= totalPages}
             onClick={() => onPageChange(page + 1)}
             aria-label="Next page"
+            className="min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px]"
             iconLeft={<ChevronRight className="w-4 h-4" />}
           />
         </div>

@@ -2,7 +2,7 @@ import type { ButtonHTMLAttributes, ReactNode } from 'react';
 import { Loader2 } from 'lucide-react';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'link';
-export type ButtonSize = 'sm' | 'md';
+export type ButtonSize = 'sm' | 'md' | 'touch';
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;
@@ -14,20 +14,21 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const variantClasses: Record<ButtonVariant, string> = {
   primary:
-    'bg-[var(--brand-primary)] text-[var(--brand-on-primary)] border border-transparent hover:bg-[var(--brand-hover)] shadow-xs',
+    'bg-[var(--brand-solid)] text-[var(--brand-on-solid)] border border-transparent hover:bg-[var(--brand-solid-hover)]',
   secondary:
     'bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-strong)] hover:bg-[var(--bg-subtle)]',
   ghost:
     'bg-transparent text-[var(--text-secondary)] border border-transparent hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]',
   danger:
-    'bg-[var(--status-danger-fg)] text-white border border-transparent hover:opacity-90',
+    'bg-[#B91C1C] dark:bg-[#991B1B] text-white border border-transparent hover:opacity-90',
   link:
-    'bg-transparent text-[var(--brand-primary)] border border-transparent hover:underline px-0 py-0',
+    'bg-transparent text-[var(--brand-primary)] border border-transparent hover:underline px-0 py-0 min-h-0',
 };
 
 const sizeClasses: Record<ButtonSize, string> = {
-  sm: 'min-h-[34px] px-3 py-1.5 text-[13px] rounded-[6px] gap-1.5',
-  md: 'min-h-[40px] px-4 py-2 text-[14px] rounded-[6px] gap-2',
+  sm: 'min-h-[36px] px-3 py-1.5 text-[13px] rounded-[8px] gap-1.5',
+  md: 'min-h-[44px] sm:min-h-[40px] px-4 py-2 text-[14px] rounded-[8px] gap-2',
+  touch: 'min-h-[44px] px-4 py-2.5 text-[14px] rounded-[8px] gap-2',
 };
 
 export function Button({

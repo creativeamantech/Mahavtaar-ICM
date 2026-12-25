@@ -21,6 +21,7 @@ import {
   Menu,
   Monitor,
   Moon,
+  MoreHorizontal,
   PhoneCall,
   Search,
   Shuffle,
@@ -37,6 +38,7 @@ import { useTheme } from '../../context/ThemeContext';
 import { apiRequest } from '../../lib/api';
 import { formatRelativeTime, getInitials } from '../../lib/format';
 import type { NotificationRecord, QueueCounts } from '../../types/domain';
+import { BrandSpectrumBar, MahavtaarLogo } from '../brand/MahavtaarLogo';
 import { CommandPalette } from './CommandPalette';
 
 interface NavItem {
@@ -44,6 +46,11 @@ interface NavItem {
   label: string;
   icon: ReactNode;
   badge?: number;
+}
+
+interface NavGroup {
+  heading: 'Daily Work' | 'Money' | 'Admin';
+  items: NavItem[];
 }
 
 const SIDEBAR_STORAGE_KEY = 'mahavtaar_sidebar_collapsed';
@@ -165,110 +172,107 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const isManagement = user?.role === 'MANAGEMENT';
 
-  const navGroups = useMemo(() => {
+  const navGroups = useMemo<NavGroup[]>(() => {
     if (isManagement) {
-      const dailyCommandItems: NavItem[] = [
-        { to: '/', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
-        { to: '/telecalling', label: 'Telecalling Queue', icon: <PhoneCall className="w-4 h-4 shrink-0" /> },
-      ];
-
-      const portfolioItems: NavItem[] = [
-        { to: '/imports', label: 'Master Imports', icon: <Upload className="w-4 h-4 shrink-0" /> },
-        { to: '/cases', label: 'Case Register', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
-      ];
-
-      const releasesPoolItems: NavItem[] = [
-        {
-          to: '/releases',
-          label: 'Release & Disposition Hub',
-          icon: <UploadCloud className="w-4 h-4 shrink-0" />,
-          badge: queueCounts.pending_releases,
-        },
-        {
-          to: '/releases?tab=ready',
-          label: 'Ready to Assign',
-          icon: <Layers className="w-4 h-4 shrink-0" />,
-          badge: queueCounts.ready_to_assign,
-        },
-        {
-          to: '/transfers',
-          label: 'Transfers',
-          icon: <ArrowRightLeft className="w-4 h-4 shrink-0" />,
-          badge: queueCounts.pending_transfers,
-        },
-      ];
-
-      const allocationItems: NavItem[] = [
-        { to: '/allocation', label: 'Allocation Engine', icon: <Shuffle className="w-4 h-4 shrink-0" /> },
-        {
-          to: '/allocation?view=ledger',
-          label: 'Date-Wise Ledger',
-          icon: <CalendarDays className="w-4 h-4 shrink-0" />,
-        },
-        { to: '/ownership-ledger', label: 'Ownership Ledger', icon: <History className="w-4 h-4 shrink-0" /> },
-      ];
-
-      const collectionsItems: NavItem[] = [
-        {
-          to: '/payments',
-          label: 'Payments & Collections',
-          icon: <IndianRupee className="w-4 h-4 shrink-0" />,
-          badge: queueCounts.pending_payments + queueCounts.unattributed_payments,
-        },
-        {
-          to: '/reassign-paid-cases',
-          label: 'Reassign Paid Cases',
-          icon: <UserCheck className="w-4 h-4 shrink-0" />,
-          badge: queueCounts.reassigned_paid_cases,
-        },
-      ];
-
-      const reportsSetupItems: NavItem[] = [
-        {
-          to: '/reports',
-          label: 'Collection Reports',
-          icon: <FileBarChart2 className="w-4 h-4 shrink-0" />,
-        },
-        { to: '/employees', label: 'Employees', icon: <Users className="w-4 h-4 shrink-0" /> },
-        { to: '/clients', label: 'Clients', icon: <Building2 className="w-4 h-4 shrink-0" /> },
-        { to: '/audit', label: 'Audit Log', icon: <FileClock className="w-4 h-4 shrink-0" /> },
-      ];
-
-      if (organization?.is_demo) {
-        reportsSetupItems.push({
-          to: '/design-system',
-          label: 'Design System',
-          icon: <Component className="w-4 h-4 shrink-0" />,
-        });
-      }
-
       return [
-        { heading: '1. Daily Command', items: dailyCommandItems },
-        { heading: '2. Portfolio & Calling', items: portfolioItems },
-        { heading: '3. Releases & Pool', items: releasesPoolItems },
-        { heading: '4. Allocation & Date Ledger', items: allocationItems },
-        { heading: '5. Collections', items: collectionsItems },
-        { heading: '6. Reports & Setup', items: reportsSetupItems },
+        {
+          heading: 'Daily Work',
+          items: [
+            { to: '/', label: 'Overview', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
+            { to: '/cases', label: 'Cases', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
+            {
+              to: '/telecalling',
+              label: 'Telecalling',
+              icon: <PhoneCall className="w-4 h-4 shrink-0" />,
+            },
+            {
+              to: '/releases',
+              label: 'Releases & Pool',
+              icon: <UploadCloud className="w-4 h-4 shrink-0" />,
+              badge: queueCounts.pending_releases,
+            },
+            {
+              to: '/releases?tab=ready',
+              label: 'Ready to Assign',
+              icon: <Layers className="w-4 h-4 shrink-0" />,
+              badge: queueCounts.ready_to_assign,
+            },
+            {
+              to: '/allocation',
+              label: 'Allocation',
+              icon: <Shuffle className="w-4 h-4 shrink-0" />,
+            },
+            {
+              to: '/transfers',
+              label: 'Transfers',
+              icon: <ArrowRightLeft className="w-4 h-4 shrink-0" />,
+              badge: queueCounts.pending_transfers,
+            },
+          ],
+        },
+        {
+          heading: 'Money',
+          items: [
+            {
+              to: '/payments',
+              label: 'Payments',
+              icon: <IndianRupee className="w-4 h-4 shrink-0" />,
+              badge: queueCounts.pending_payments + queueCounts.unattributed_payments,
+            },
+            {
+              to: '/reassign-paid-cases',
+              label: 'Reassign Paid',
+              icon: <UserCheck className="w-4 h-4 shrink-0" />,
+              badge: queueCounts.reassigned_paid_cases,
+            },
+            {
+              to: '/imports',
+              label: 'Master Imports',
+              icon: <Upload className="w-4 h-4 shrink-0" />,
+            },
+            {
+              to: '/reports',
+              label: 'Collection Reports',
+              icon: <FileBarChart2 className="w-4 h-4 shrink-0" />,
+            },
+          ],
+        },
+        {
+          heading: 'Admin',
+          items: [
+            {
+              to: '/allocation?view=ledger',
+              label: 'Date-Wise Ledger',
+              icon: <CalendarDays className="w-4 h-4 shrink-0" />,
+            },
+            {
+              to: '/ownership-ledger',
+              label: 'Ownership Ledger',
+              icon: <History className="w-4 h-4 shrink-0" />,
+            },
+            { to: '/clients', label: 'Clients', icon: <Building2 className="w-4 h-4 shrink-0" /> },
+            { to: '/employees', label: 'Employees', icon: <Users className="w-4 h-4 shrink-0" /> },
+            { to: '/audit', label: 'Audit Log', icon: <FileClock className="w-4 h-4 shrink-0" /> },
+            {
+              to: '/design-system',
+              label: 'Design System',
+              icon: <Component className="w-4 h-4 shrink-0" />,
+            },
+          ],
+        },
       ];
     }
 
     return [
       {
-        heading: 'Employee Workspace',
+        heading: 'Daily Work',
         items: [
           { to: '/employee', label: 'Home', icon: <Home className="w-4 h-4 shrink-0" /> },
           { to: '/my-cases', label: 'My Cases', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
-          { to: '/telecalling', label: 'Telecalling Queue', icon: <PhoneCall className="w-4 h-4 shrink-0" /> },
           {
-            to: '/transfers',
-            label: 'Transfers',
-            icon: <ArrowRightLeft className="w-4 h-4 shrink-0" />,
-            badge: queueCounts.pending_transfers,
-          },
-          {
-            to: '/payments',
-            label: 'Collection',
-            icon: <IndianRupee className="w-4 h-4 shrink-0" />,
+            to: '/telecalling',
+            label: 'Telecalling',
+            icon: <PhoneCall className="w-4 h-4 shrink-0" />,
           },
           {
             to: '/releases',
@@ -277,49 +281,89 @@ export function AppShell({ children }: { children: ReactNode }) {
             badge: queueCounts.pending_releases,
           },
           {
+            to: '/transfers',
+            label: 'Transfers',
+            icon: <ArrowRightLeft className="w-4 h-4 shrink-0" />,
+            badge: queueCounts.pending_transfers,
+          },
+        ],
+      },
+      {
+        heading: 'Money',
+        items: [
+          {
+            to: '/payments',
+            label: 'Collection',
+            icon: <IndianRupee className="w-4 h-4 shrink-0" />,
+          },
+        ],
+      },
+      {
+        heading: 'Admin',
+        items: [
+          {
             to: '/clients',
             label: 'Authorized Clients',
             icon: <Building2 className="w-4 h-4 shrink-0" />,
           },
-          {
-            to: '/profile',
-            label: 'Profile',
-            icon: <User className="w-4 h-4 shrink-0" />,
-          },
+          { to: '/profile', label: 'Profile', icon: <User className="w-4 h-4 shrink-0" /> },
         ],
       },
     ];
-  }, [isManagement, organization?.is_demo, queueCounts]);
+  }, [isManagement, queueCounts]);
+
+  const mobileTabs = useMemo<NavItem[]>(() => {
+    if (isManagement) {
+      return [
+        { to: '/', label: 'Home', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
+        { to: '/cases', label: 'Cases', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
+        { to: '/allocation', label: 'Allocate', icon: <Shuffle className="w-4 h-4 shrink-0" /> },
+        {
+          to: '/payments',
+          label: 'Money',
+          icon: <IndianRupee className="w-4 h-4 shrink-0" />,
+          badge: queueCounts.pending_payments + queueCounts.unattributed_payments,
+        },
+      ];
+    }
+
+    return [
+      { to: '/employee', label: 'Home', icon: <Home className="w-4 h-4 shrink-0" /> },
+      { to: '/my-cases', label: 'Cases', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
+      { to: '/telecalling', label: 'Calling', icon: <PhoneCall className="w-4 h-4 shrink-0" /> },
+      { to: '/payments', label: 'Money', icon: <IndianRupee className="w-4 h-4 shrink-0" /> },
+    ];
+  }, [isManagement, queueCounts.pending_payments, queueCounts.unattributed_payments]);
 
   const breadcrumbTitle = useMemo(() => {
     const path = location.pathname;
     if (path === '/') return 'Overview';
-    if (path.startsWith('/cases')) return 'Case Register';
-    if (path.startsWith('/telecalling')) return 'Telecalling Queue';
+    if (path.startsWith('/cases')) return 'Cases';
+    if (path.startsWith('/telecalling')) return 'Telecalling';
     if (path.startsWith('/ownership-ledger')) return 'Ownership Ledger';
     if (path.startsWith('/allocation')) {
       const sp = new URLSearchParams(location.search);
       const v = (sp.get('view') ?? '').toLowerCase();
-      if (v === 'ledger') return 'Date-Wise Allocation Ledger';
+      if (v === 'ledger') return 'Date-Wise Ledger';
       if (v === 'history') return 'Allocation History';
-      return 'Allocation Engine';
+      return 'Allocation';
     }
     if (path.startsWith('/releases')) {
       if (isManagement) {
         const sp = new URLSearchParams(location.search);
         const tab = (sp.get('tab') ?? '').toLowerCase();
         if (tab === 'ready') return 'Ready to Assign';
-        if (tab === 'paid') return 'Paid Disposition Hub';
-        if (tab === 'hold') return 'Hold & Restricted Hub';
+        if (tab === 'paid') return 'Paid Hub';
+        if (tab === 'hold') return 'Hold Hub';
         if (tab === 'shuffle') return 'Shuffle History';
-        return 'Release & Disposition Hub';
+        return 'Releases & Pool';
       }
-      return 'My Releases';
+      return 'Release Requests';
     }
     if (path.startsWith('/transfers')) return 'Transfers';
-    if (path.startsWith('/payments')) return isManagement ? 'Payments & Collections' : 'Collection';
+    if (path.startsWith('/payments')) return isManagement ? 'Payments' : 'Collection';
     if (path.startsWith('/reports')) return 'Collection Reports';
-    if (path.startsWith('/reassign-paid-cases')) return 'Reassign Paid Cases';
+    if (path.startsWith('/reassign-paid-cases')) return 'Reassign Paid';
     if (path.startsWith('/imports')) return 'Master Imports';
     if (path.startsWith('/my-cases')) return 'My Cases';
     if (path.startsWith('/profile')) return 'Profile';
@@ -378,42 +422,46 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   const ThemeIcon = preference === 'light' ? Sun : preference === 'dark' ? Moon : Monitor;
 
+  const isNavActive = (to: string) => {
+    if (to === '/') return location.pathname === '/';
+    if (to === '/releases?tab=ready') {
+      return location.pathname === '/releases' && location.search.includes('tab=ready');
+    }
+    if (to === '/releases') {
+      return location.pathname === '/releases' && !location.search.includes('tab=ready');
+    }
+    if (to === '/allocation?view=ledger') {
+      return location.pathname === '/allocation' && location.search.includes('view=ledger');
+    }
+    if (to === '/allocation') {
+      return location.pathname === '/allocation' && !location.search.includes('view=ledger');
+    }
+    return location.pathname.startsWith(to);
+  };
+
   const sidebarContent = (
-    <div className="flex flex-col h-full bg-[var(--bg-surface)] border-r border-[var(--border-default)]">
-      {/* Organization mark */}
-      <div className="h-14 px-3.5 flex items-center justify-between gap-2 border-b border-[var(--border-default)] shrink-0">
+    <div className="flex flex-col h-full bg-[var(--sidebar-bg)] border-r border-[var(--sidebar-border)] text-[var(--sidebar-text)]">
+      {/* Brand mark: Authoritative untouched multicolour Mahavtaar emblem inside white tile */}
+      <div className="h-[54px] lg:h-[60px] px-3.5 flex items-center justify-between gap-2 border-b border-[var(--sidebar-border)] shrink-0">
         <Link
           to={isManagement ? '/' : '/employee'}
-          className="focus-ring flex items-center gap-2.5 min-w-0 no-underline text-[var(--text-primary)]"
+          className="focus-ring flex items-center min-w-0 no-underline text-[var(--text-primary)]"
         >
-          <span
-            style={{ backgroundColor: 'var(--brand-primary)', color: 'var(--brand-on-primary)' }}
-            className="w-8 h-8 rounded-[8px] inline-flex items-center justify-center font-semibold text-[15px] shrink-0 relative"
-          >
-            M
-            <span
-              style={{ backgroundColor: 'var(--brand-accent)' }}
-              className="w-1.5 h-1.5 rounded-full absolute -top-0.5 -right-0.5"
-              aria-hidden="true"
-            />
-          </span>
-          {!collapsed && (
-            <span className="min-w-0">
-              <span className="block text-[14px] font-semibold truncate leading-tight">
-                {organization?.name ?? 'Mahavtaar'}
-              </span>
-              <span className="block text-[11px] text-[var(--text-muted)] truncate">
-                Case Manager
-              </span>
-            </span>
-          )}
+          <MahavtaarLogo
+            size="md"
+            compact={collapsed}
+            title="MAHAVTAAR"
+            subtitle="Intelligent Case Manager"
+            titleClassName="text-[var(--text-primary)] text-[14px]"
+            subtitleClassName="text-[var(--sidebar-muted)] text-[9.5px]"
+          />
         </Link>
 
         <button
           type="button"
           onClick={() => setCollapsed((c) => !c)}
           aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-          className="hidden lg:inline-flex focus-ring p-1.5 rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+          className="hidden lg:inline-flex focus-ring p-1.5 rounded-[8px] text-[var(--sidebar-muted)] hover:bg-[var(--sidebar-hover-bg)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
         >
           {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
         </button>
@@ -422,43 +470,34 @@ export function AppShell({ children }: { children: ReactNode }) {
           type="button"
           onClick={() => setMobileMenuOpen(false)}
           aria-label="Close navigation menu"
-          className="lg:hidden focus-ring p-1.5 rounded-[6px] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+          className="lg:hidden focus-ring min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-[8px] text-[var(--sidebar-muted)] hover:bg-[var(--sidebar-hover-bg)] cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
+      <BrandSpectrumBar heightClass="h-[2px]" />
 
-      {/* Navigation items */}
-      <nav className="flex-1 overflow-y-auto px-2.5 py-3 flex flex-col gap-4" aria-label="Main navigation">
+      {/* Grouped Navigation: Daily Work, Money, Admin */}
+      <nav className="flex-1 overflow-y-auto px-2.5 py-3.5 flex flex-col gap-5" aria-label="Main navigation">
         {navGroups.map((group) => (
           <div key={group.heading} className="flex flex-col gap-1">
             {!collapsed && (
-              <div className="px-2.5 py-1 text-[11px] font-semibold text-[var(--text-muted)]">
+              <div className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--sidebar-muted)]">
                 {group.heading}
               </div>
             )}
             {group.items.map((item) => {
-              const isActive =
-                item.to === '/'
-                  ? location.pathname === '/'
-                  : item.to === '/releases?tab=ready'
-                    ? location.pathname === '/releases' && location.search.includes('tab=ready')
-                    : item.to === '/releases'
-                      ? location.pathname === '/releases' && !location.search.includes('tab=ready')
-                      : item.to === '/allocation?view=ledger'
-                        ? location.pathname === '/allocation' && location.search.includes('view=ledger')
-                        : item.to === '/allocation'
-                          ? location.pathname === '/allocation' && !location.search.includes('view=ledger')
-                          : location.pathname.startsWith(item.to);
+              const isActive = isNavActive(item.to);
               return (
                 <Link
                   key={item.to}
                   to={item.to}
+                  aria-current={isActive ? 'page' : undefined}
                   title={collapsed ? item.label : undefined}
-                  className={`focus-ring flex items-center justify-between gap-2 px-2.5 min-h-[38px] rounded-[6px] text-[13px] font-medium whitespace-nowrap shrink-0 transition-colors no-underline ${
+                  className={`focus-ring flex items-center justify-between gap-2 px-2.5 min-h-[44px] lg:min-h-[38px] rounded-[8px] text-[13px] font-medium whitespace-nowrap shrink-0 transition-colors no-underline ${
                     isActive
-                      ? 'bg-[var(--brand-tint)] text-[var(--brand-primary)]'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'
+                      ? 'bg-[var(--sidebar-active-bg)] text-[var(--sidebar-active-text)] font-semibold'
+                      : 'text-[var(--sidebar-text)] hover:bg-[var(--sidebar-hover-bg)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   <span className="flex items-center gap-2.5 min-w-0">
@@ -468,8 +507,8 @@ export function AppShell({ children }: { children: ReactNode }) {
                   {!collapsed && typeof item.badge === 'number' && item.badge > 0 && (
                     <span
                       style={{
-                        backgroundColor: isActive ? 'var(--brand-primary)' : 'var(--bg-muted)',
-                        color: isActive ? 'var(--brand-on-primary)' : 'var(--text-primary)',
+                        backgroundColor: isActive ? 'var(--brand-solid)' : 'var(--sidebar-badge-bg)',
+                        color: isActive ? 'var(--brand-on-solid)' : 'var(--sidebar-badge-text)',
                       }}
                       className="px-1.5 py-0.5 rounded-[4px] text-[11px] font-semibold tabular-nums shrink-0"
                     >
@@ -484,11 +523,16 @@ export function AppShell({ children }: { children: ReactNode }) {
       </nav>
 
       {/* Bottom User Card */}
-      <div className="p-2.5 border-t border-[var(--border-default)] shrink-0">
-        <div className="flex items-center gap-2.5 p-1.5 rounded-[6px]">
+      <div className="p-2.5 border-t border-[var(--sidebar-border)] shrink-0">
+        {!collapsed && organization?.name && (
+          <div className="px-2 pb-1.5 text-[10.5px] font-medium text-[var(--sidebar-muted)] truncate">
+            Workspace · {organization.name}
+          </div>
+        )}
+        <div className="flex items-center gap-2.5 p-1.5 rounded-[8px]">
           <span
             style={{ backgroundColor: 'var(--brand-tint)', color: 'var(--brand-primary)' }}
-            className="w-8 h-8 rounded-full inline-flex items-center justify-center text-[12px] font-semibold shrink-0"
+            className="w-8 h-8 rounded-[8px] inline-flex items-center justify-center text-[12px] font-semibold shrink-0"
           >
             {getInitials(user?.full_name ?? 'User')}
           </span>
@@ -497,7 +541,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               <div className="text-[13px] font-medium text-[var(--text-primary)] truncate">
                 {user?.full_name}
               </div>
-              <div className="text-[11px] text-[var(--text-muted)] truncate">
+              <div className="text-[11px] text-[var(--sidebar-muted)] truncate">
                 {user?.role === 'MANAGEMENT' ? 'Management' : 'Employee'} · {user?.employee_code}
               </div>
             </div>
@@ -507,7 +551,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             onClick={logout}
             title="Sign out"
             aria-label="Sign out"
-            className="focus-ring p-1.5 rounded-[6px] text-[var(--text-muted)] hover:text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] cursor-pointer shrink-0"
+            className="focus-ring min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-[8px] text-[var(--sidebar-muted)] hover:text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)] cursor-pointer shrink-0"
           >
             <LogOut className="w-4 h-4" aria-hidden="true" />
           </button>
@@ -521,13 +565,13 @@ export function AppShell({ children }: { children: ReactNode }) {
       {/* Desktop Sidebar */}
       <aside
         className={`hidden lg:block shrink-0 transition-all duration-150 ${
-          collapsed ? 'w-[72px]' : 'w-[256px]'
+          collapsed ? 'w-[72px]' : 'w-[248px]'
         }`}
       >
         <div className="sticky top-0 h-screen">{sidebarContent}</div>
       </aside>
 
-      {/* Mobile Drawer Sidebar */}
+      {/* Mobile Drawer Sidebar (triggered via Menu or Bottom "More" tab) */}
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
@@ -535,28 +579,32 @@ export function AppShell({ children }: { children: ReactNode }) {
             onClick={() => setMobileMenuOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative z-10 w-[264px] max-w-[85vw] h-full">{sidebarContent}</aside>
+          <aside className="relative z-10 w-[272px] max-w-[85vw] h-full">{sidebarContent}</aside>
         </div>
       )}
 
       {/* Main Content Column */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top Bar (56px sticky) */}
-        <header className="sticky top-0 z-30 h-14 bg-[var(--bg-surface)] border-b border-[var(--border-default)] px-3 sm:px-5 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
+        {/* Top Bar (52px mobile / 56px desktop sticky) */}
+        <header className="sticky top-0 z-30 h-[52px] lg:h-14 bg-[var(--bg-surface)] border-b border-[var(--border-default)] px-3 sm:px-5 flex items-center justify-between gap-2 sm:gap-3">
+          <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
-              className="lg:hidden focus-ring min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-[6px] border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer shrink-0"
+              className="lg:hidden focus-ring min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-[8px] border border-[var(--border-default)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer shrink-0"
             >
               <Menu className="w-4 h-4" />
             </button>
 
+            <span className="sm:hidden text-[14px] font-semibold text-[var(--text-primary)] truncate">
+              {breadcrumbTitle}
+            </span>
+
             <nav aria-label="Breadcrumb" className="hidden sm:flex items-center gap-1.5 text-[13px] min-w-0">
               <span className="text-[var(--text-muted)] truncate">{organization?.code}</span>
               <span className="text-[var(--text-muted)]" aria-hidden="true">/</span>
-              <span className="font-medium text-[var(--text-primary)] truncate">
+              <span className="font-semibold text-[var(--text-primary)] truncate">
                 {breadcrumbTitle}
               </span>
             </nav>
@@ -566,19 +614,21 @@ export function AppShell({ children }: { children: ReactNode }) {
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
-            className="focus-ring flex-1 max-w-[380px] min-h-[36px] px-3 rounded-[6px] bg-[var(--bg-canvas)] border border-[var(--border-default)] hover:border-[var(--border-strong)] flex items-center justify-between gap-2 text-[13px] text-[var(--text-muted)] cursor-pointer min-w-0"
+            aria-label="Search cases, clients, and employees"
+            className="focus-ring flex-1 max-w-[380px] min-h-[44px] lg:min-h-[36px] px-2.5 sm:px-3 rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-default)] hover:border-[var(--border-strong)] flex items-center justify-between gap-2 text-[13px] text-[var(--text-muted)] cursor-pointer min-w-0"
           >
             <span className="flex items-center gap-2 min-w-0 truncate">
               <Search className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-              <span className="truncate">Search Agreement ID, customer, mobile…</span>
+              <span className="truncate hidden sm:inline">Search Agreement ID, customer, mobile…</span>
+              <span className="truncate sm:hidden">Search…</span>
             </span>
-            <kbd className="hidden md:inline-block text-[11px] px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-muted)] shrink-0">
+            <kbd className="hidden md:inline-block text-[11px] px-1.5 py-0.5 rounded-[4px] bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-muted)] shrink-0">
               Ctrl K
             </kbd>
           </button>
 
           {/* Right Utilities */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <select
               aria-label="Active client scope"
               value={selectedClientId}
@@ -586,9 +636,9 @@ export function AppShell({ children }: { children: ReactNode }) {
                 const v = e.target.value;
                 setSelectedClientId(v === 'ALL' ? 'ALL' : Number(v));
               }}
-              className="hidden md:block focus-ring min-h-[36px] max-w-[190px] px-2.5 py-1 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)]"
+              className="hidden md:block focus-ring min-h-[36px] max-w-[190px] px-2.5 py-1 text-[13px] rounded-[8px] bg-[var(--bg-surface)] border border-[var(--border-default)] text-[var(--text-primary)]"
             >
-              <option value="ALL">All authorized clients ({authorizedClients.length})</option>
+              <option value="ALL">All clients ({authorizedClients.length})</option>
               {authorizedClients.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
@@ -598,14 +648,14 @@ export function AppShell({ children }: { children: ReactNode }) {
 
             {organization?.is_demo && (
               <span
-                title="You are viewing synthetic Demo Organization data. Production data is strictly isolated."
+                title="Synthetic Demo Organization data."
                 style={{
                   color: 'var(--status-warn-fg)',
                   backgroundColor: 'var(--status-warn-bg)',
                 }}
-                className="px-2 py-1 rounded-[6px] text-[11px] font-semibold whitespace-nowrap shrink-0"
+                className="hidden sm:inline-flex px-2 py-1 rounded-[4px] text-[11px] font-semibold whitespace-nowrap shrink-0"
               >
-                DEMO DATA
+                DEMO
               </span>
             )}
 
@@ -622,13 +672,13 @@ export function AppShell({ children }: { children: ReactNode }) {
                 }}
                 aria-label={`Notifications (${unreadCount} unread)`}
                 aria-expanded={notifOpen}
-                className="relative focus-ring min-h-[36px] min-w-[36px] px-2 inline-flex items-center justify-center rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                className="relative focus-ring min-h-[44px] min-w-[44px] lg:min-h-[36px] lg:min-w-[36px] px-2 inline-flex items-center justify-center rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
               >
                 <Bell className="w-4 h-4 shrink-0" aria-hidden="true" />
                 {unreadCount > 0 && (
                   <span
-                    style={{ backgroundColor: 'var(--status-danger-fg)', color: '#fff' }}
-                    className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full text-[10px] font-bold inline-flex items-center justify-center tabular-nums"
+                    style={{ backgroundColor: '#B91C1C', color: '#FFFFFF' }}
+                    className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-[4px] text-[10px] font-bold inline-flex items-center justify-center tabular-nums"
                   >
                     {unreadCount > 99 ? '99+' : unreadCount}
                   </span>
@@ -677,7 +727,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                           }`}
                         >
                           <span
-                            className={`mt-1.5 w-2 h-2 rounded-full shrink-0 ${
+                            className={`mt-1.5 w-2 h-2 rounded-[2px] shrink-0 ${
                               n.is_read ? 'bg-transparent border border-[var(--border-strong)]' : 'bg-[var(--brand-primary)]'
                             }`}
                             aria-hidden="true"
@@ -712,15 +762,32 @@ export function AppShell({ children }: { children: ReactNode }) {
               onClick={handleCycleTheme}
               title={`Theme: ${preference} (click to switch)`}
               aria-label={`Switch theme (current: ${preference})`}
-              className="focus-ring min-h-[36px] min-w-[36px] px-2 inline-flex items-center gap-1.5 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer text-[12px]"
+              className="focus-ring min-h-[44px] min-w-[44px] lg:min-h-[36px] lg:min-w-[36px] px-2 inline-flex items-center justify-center gap-1.5 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] cursor-pointer text-[12px]"
             >
               <ThemeIcon className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span className="hidden xl:inline capitalize">{preference}</span>
             </button>
+
+            <div className="hidden xl:flex items-center gap-2 pl-2 ml-0.5 border-l border-[var(--border-default)]">
+              <span
+                style={{ backgroundColor: 'var(--brand-tint)', color: 'var(--brand-primary)' }}
+                className="w-7 h-7 rounded-full inline-flex items-center justify-center text-[11px] font-semibold shrink-0"
+              >
+                {getInitials(user?.full_name ?? 'User')}
+              </span>
+              <div className="min-w-0 leading-tight">
+                <div className="text-[12px] font-semibold text-[var(--text-primary)] truncate max-w-[130px]">
+                  {user?.full_name}
+                </div>
+                <div className="text-[10px] text-[var(--text-muted)] truncate">
+                  {user?.role === 'MANAGEMENT' ? 'Management' : 'Employee'}
+                </div>
+              </div>
+            </div>
           </div>
         </header>
 
-        {/* Demo Organization Notice Strip */}
+        {/* Demo Organization Notice Strip (compact on mobile so sticky chrome stays <= 15%) */}
         {organization?.is_demo && (
           <div
             style={{
@@ -731,61 +798,60 @@ export function AppShell({ children }: { children: ReactNode }) {
             className="px-4 sm:px-6 py-1.5 border-b text-[12px] flex flex-wrap items-center justify-between gap-2"
           >
             <span>
-              <strong>Demo Organization Active:</strong> Showing synthetic sample portfolios,
-              cases, clients, and employees for evaluation.
+              <strong>Demo Organization:</strong> Synthetic portfolio data for testing.
             </span>
-            <span className="opacity-85">Time zone: Asia/Kolkata (IST)</span>
+            <span className="hidden sm:inline opacity-85">Time zone: Asia/Kolkata (IST)</span>
           </div>
         )}
 
-        {/* Viewport */}
-        <main className="flex-1 p-4 sm:p-6 max-w-full overflow-x-hidden">{children}</main>
+        {/* Viewport (bottom padding keeps 360px mobile bottom bar clear) */}
+        <main className="flex-1 p-4 sm:p-6 pb-20 lg:pb-6 max-w-full overflow-x-hidden">
+          {children}
+        </main>
       </div>
 
-      {/* Employee Mobile Bottom Navigation (< md): Exact 5 M3 Tabs */}
-      {!isManagement && (
-        <nav
-          aria-label="Employee mobile navigation"
-          className="md:hidden fixed bottom-0 inset-x-0 z-30 h-14 bg-[var(--bg-surface)] border-t border-[var(--border-default)] grid grid-cols-5"
+      {/* Unified Mobile Bottom Navigation Bar (< lg): 4 Role Tabs + More Drawer Trigger */}
+      <nav
+        aria-label="Mobile quick navigation"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-[56px] bg-[var(--bg-surface)] border-t border-[var(--border-default)] grid grid-cols-5"
+      >
+        {mobileTabs.map((tab) => {
+          const active = isNavActive(tab.to);
+          return (
+            <Link
+              key={tab.to}
+              to={tab.to}
+              aria-current={active ? 'page' : undefined}
+              className={`focus-ring relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium no-underline ${
+                active ? 'text-[var(--brand-primary)]' : 'text-[var(--text-muted)]'
+              }`}
+            >
+              <span className="relative">
+                {tab.icon}
+                {typeof tab.badge === 'number' && tab.badge > 0 && (
+                  <span
+                    style={{ backgroundColor: '#B91C1C', color: '#FFFFFF' }}
+                    className="absolute -top-1.5 -right-3 min-w-[15px] h-[15px] px-1 rounded-[4px] text-[9px] font-bold inline-flex items-center justify-center tabular-nums"
+                  >
+                    {tab.badge > 99 ? '99+' : tab.badge}
+                  </span>
+                )}
+              </span>
+              <span className="truncate max-w-[64px]">{tab.label}</span>
+            </Link>
+          );
+        })}
+
+        <button
+          type="button"
+          onClick={() => setMobileMenuOpen(true)}
+          aria-label="Open more navigation links"
+          className="focus-ring min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer bg-transparent border-0"
         >
-          {[
-            { to: '/employee', label: 'Home', icon: <Home className="w-4 h-4" /> },
-            { to: '/my-cases', label: 'My Cases', icon: <Briefcase className="w-4 h-4" /> },
-            {
-              to: '/transfers',
-              label: 'Transfers',
-              icon: <ArrowRightLeft className="w-4 h-4" />,
-              badge: queueCounts.pending_transfers,
-            },
-            { to: '/payments', label: 'Collection', icon: <IndianRupee className="w-4 h-4" /> },
-            { to: '/profile', label: 'Profile', icon: <User className="w-4 h-4" /> },
-          ].map((tab) => {
-            const active = location.pathname.startsWith(tab.to);
-            return (
-              <Link
-                key={tab.to}
-                to={tab.to}
-                className={`relative flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium no-underline ${
-                  active ? 'text-[var(--brand-primary)]' : 'text-[var(--text-muted)]'
-                }`}
-              >
-                <span className="relative">
-                  {tab.icon}
-                  {typeof tab.badge === 'number' && tab.badge > 0 && (
-                    <span
-                      style={{ backgroundColor: 'var(--brand-accent)' }}
-                      className="absolute -top-1 -right-2 min-w-[14px] h-[14px] px-0.5 rounded-full text-[9px] font-bold text-white inline-flex items-center justify-center tabular-nums"
-                    >
-                      {tab.badge}
-                    </span>
-                  )}
-                </span>
-                <span>{tab.label}</span>
-              </Link>
-            );
-          })}
-        </nav>
-      )}
+          <MoreHorizontal className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>More</span>
+        </button>
+      </nav>
 
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </div>

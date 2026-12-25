@@ -2,98 +2,171 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ==========================================================================
-   Mahavtaar Intelligent Case Manager — Section 20 Design Tokens
+   Mahavtaar Intelligent Case Manager — Private Banking Operations Tokens
+   - Primary Indigo: #3730A3 (dark-mode text compensated to #818CF8)
+   - Saffron Brand & Target Runway Fill ONLY: #F59E0B (never small text on white)
+   - 3 Radius Levels: 4px (sm), 8px (md), 12px (lg)
+   - 4/8px Spacing Scale & Tabular Numerals
    ========================================================================== */
 :root {
   color-scheme: light;
-  --font-sans: 'Inter', 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans Devanagari', sans-serif;
-  --font-mono: 'JetBrains Mono', 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-sans: 'IBM Plex Sans', 'IBM Plex Sans Devanagari', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  /* Neutrals (Slate scale) */
-  --bg-canvas: #F8FAFC;
+  /* Strict 3-tier radius system */
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  /* 4/8px spacing rhythm */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Neutrals (Crisp Enterprise Operations Canvas) */
+  --bg-canvas: #F4F6FA;
   --bg-surface: #FFFFFF;
-  --bg-subtle: #F1F5F9;
+  --bg-subtle: #F8FAFC;
   --bg-muted: #E2E8F0;
 
-  --border-default: #E2E8F0;
+  --border-default: #E5EAF1;
   --border-strong: #CBD5E1;
 
-  --text-primary: #0F172A;
+  --text-primary: #172033;
   --text-secondary: #334155;
-  --text-muted: #64748B;
+  --text-muted: #5A677A;
 
-  /* Brand (Deep Indigo + optional Saffron mark accent) */
+  /* Sidebar (Professional Light surface in Light Theme) */
+  --sidebar-bg: #FFFFFF;
+  --sidebar-border: #E5EAF1;
+  --sidebar-text: #334155;
+  --sidebar-muted: #64748B;
+  --sidebar-hover-bg: #F1F5F9;
+  --sidebar-active-bg: #EEF2FF;
+  --sidebar-active-text: #3730A3;
+  --sidebar-badge-bg: #E2E8F0;
+  --sidebar-badge-text: #172033;
+
+  /* Primary Operational Indigo & Official Mahavtaar Multicolour Spectrum */
   --brand-primary: #3730A3;
   --brand-hover: #312E81;
   --brand-tint: #EEF2FF;
   --brand-on-primary: #FFFFFF;
-  --brand-accent: #F59E0B;
+  --brand-solid: #3730A3;
+  --brand-solid-hover: #312E81;
+  --brand-on-solid: #FFFFFF;
+  --brand-accent: #F7941D;
+  --brand-accent-track: #E2E8F0;
 
-  /* Semantic Statuses (paired with icon & text) */
-  --status-ok-fg: #15803D;
-  --status-ok-bg: #DCFCE7;
-  --status-warn-fg: #B45309;
-  --status-warn-bg: #FEF3C7;
-  --status-danger-fg: #B91C1C;
-  --status-danger-bg: #FEE2E2;
-  --status-info-fg: #1D4ED8;
+  /* Official Mahavtaar Logo Palette (full spectrum preservation) */
+  --brand-violet: #85258F;
+  --brand-magenta: #D51B91;
+  --brand-blue: #079BD2;
+  --brand-cyan: #18B8D0;
+  --brand-green: #39A94A;
+  --brand-lime: #A6CE39;
+  --brand-yellow: #F4D323;
+  --brand-orange: #F7941D;
+  --brand-red: #E52B35;
+  --brand-spectrum-gradient: linear-gradient(
+    90deg,
+    #85258F 0%,
+    #D51B91 14%,
+    #079BD2 28%,
+    #18B8D0 42%,
+    #39A94A 56%,
+    #A6CE39 68%,
+    #F4D323 78%,
+    #F7941D 89%,
+    #E52B35 100%
+  );
+
+  /* Semantic Statuses (WCAG AA compliant foreground on tinted bg) */
+  --status-ok-fg: #0F764D;
+  --status-ok-bg: #E8F8F1;
+  --status-warn-fg: #92400E;
+  --status-warn-bg: #FFF6DF;
+  --status-danger-fg: #991B1B;
+  --status-danger-bg: #FFF0F0;
+  --status-info-fg: #1E40AF;
   --status-info-bg: #DBEAFE;
-  --status-neutral-fg: #475569;
-  --status-neutral-bg: #F1F5F9;
-  --status-violet-fg: #6D28D9;
+  --status-neutral-fg: #334155;
+  --status-neutral-bg: #EEF2F7;
+  --status-violet-fg: #5B21B6;
   --status-violet-bg: #EDE9FE;
-  --status-teal-fg: #0F766E;
+  --status-teal-fg: #115E59;
   --status-teal-bg: #CCFBF1;
 
-  /* Payment type colors (never merged) */
-  --pay-dac: #4F46E5;
-  --pay-ecs: #0D9488;
-  --pay-special: #D97706;
+  /* Payment channels (strictly separated; never combined) */
+  --pay-dac: #3730A3;
+  --pay-ecs: #0F766E;
+  --pay-special: #B45309;
 
-  /* Elevation */
-  --shadow-overlay: 0 12px 32px -8px rgba(15, 23, 42, 0.16), 0 4px 12px -4px rgba(15, 23, 42, 0.08);
+  /* Subtle elevation + overlay shadows */
+  --shadow-card: 0 4px 16px -4px rgba(22, 34, 55, 0.05);
+  --shadow-overlay: 0 12px 28px -8px rgba(15, 23, 42, 0.16), 0 4px 10px -4px rgba(15, 23, 42, 0.08);
 }
 
 .dark {
   color-scheme: dark;
   --bg-canvas: #0B1120;
   --bg-surface: #111A2E;
-  --bg-subtle: #18233B;
+  --bg-subtle: #17223B;
   --bg-muted: #1E293B;
 
-  --border-default: #243049;
+  --border-default: #24314D;
   --border-strong: #334155;
 
   --text-primary: #F1F5F9;
   --text-secondary: #CBD5E1;
   --text-muted: #94A3B8;
 
+  /* Sidebar (Dark Navy-Charcoal in Dark Theme) */
+  --sidebar-bg: #111827;
+  --sidebar-border: #1F2937;
+  --sidebar-text: #CBD5E1;
+  --sidebar-muted: #94A3B8;
+  --sidebar-hover-bg: #1E293B;
+  --sidebar-active-bg: #27334A;
+  --sidebar-active-text: #FFFFFF;
+  --sidebar-badge-bg: #334155;
+  --sidebar-badge-text: #E2E8F0;
+
   --brand-primary: #818CF8;
-  --brand-hover: #6366F1;
-  --brand-tint: #1B2442;
+  --brand-hover: #A5B4FC;
+  --brand-tint: #1E294B;
   --brand-on-primary: #0B1120;
-  --brand-accent: #FBBF24;
+  --brand-solid: #4338CA;
+  --brand-solid-hover: #3730A3;
+  --brand-on-solid: #FFFFFF;
+  --brand-accent: #F7941D;
+  --brand-accent-track: #1E293B;
 
   --status-ok-fg: #4ADE80;
   --status-ok-bg: #12301F;
   --status-warn-fg: #FBBF24;
-  --status-warn-bg: #3A2B0A;
-  --status-danger-fg: #F87171;
+  --status-warn-bg: #362709;
+  --status-danger-fg: #FCA5A5;
   --status-danger-bg: #3B1414;
-  --status-info-fg: #60A5FA;
+  --status-info-fg: #93C5FD;
   --status-info-bg: #14264A;
-  --status-neutral-fg: #94A3B8;
+  --status-neutral-fg: #CBD5E1;
   --status-neutral-bg: #1A2540;
-  --status-violet-fg: #A78BFA;
+  --status-violet-fg: #C4B5FD;
   --status-violet-bg: #2A1F4D;
-  --status-teal-fg: #2DD4BF;
+  --status-teal-fg: #5EEAD4;
   --status-teal-bg: #0F2E2B;
 
   --pay-dac: #818CF8;
   --pay-ecs: #2DD4BF;
   --pay-special: #FBBF24;
 
-  --shadow-overlay: 0 16px 40px -8px rgba(0, 0, 0, 0.55);
+  --shadow-card: 0 6px 20px -6px rgba(0, 0, 0, 0.35);
+  --shadow-overlay: 0 16px 36px -8px rgba(0, 0, 0, 0.55);
 }
 
 html,
@@ -107,6 +180,11 @@ body,
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+
+.font-mono {
+  font-family: var(--font-mono);
 }
 
 .tabular-nums {
@@ -118,11 +196,18 @@ body,
   outline-offset: 2px;
 }
 
+/* Calm skeleton loading surface (no rapid pulse animation) */
+.skeleton-block {
+  background-color: var(--bg-muted);
+  border-radius: var(--radius-sm);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

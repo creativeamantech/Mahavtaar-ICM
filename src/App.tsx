@@ -1,36 +1,90 @@
+import { lazy, Suspense } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrandSpectrumBar, MahavtaarLogo } from './components/brand/MahavtaarLogo';
 import { AppShell } from './components/layout/AppShell';
+import { LoadingState } from './components/ui/LoadingState';
 import { ToastProvider } from './components/ui/Toast';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
-import { AuditLogPage } from './pages/AuditLogPage';
-import { AllocationPage } from './pages/AllocationPage';
-import { CasesPage } from './pages/CasesPage';
-import { ClientsPage } from './pages/ClientsPage';
-import { DesignSystemPage } from './pages/DesignSystemPage';
-import { EmployeeHomePage } from './pages/EmployeeHomePage';
-import { EmployeeProfilePage } from './pages/EmployeeProfilePage';
-import { EmployeesPage } from './pages/EmployeesPage';
-import { ImportsPage } from './pages/ImportsPage';
 import { LoginPage } from './pages/LoginPage';
-import { ManagementOverviewPage } from './pages/ManagementOverviewPage';
-import { MyCasesPage } from './pages/MyCasesPage';
-import { OwnershipLedgerPage } from './pages/OwnershipLedgerPage';
-import { PaymentsPage } from './pages/PaymentsPage';
-import { ReleasesPage } from './pages/ReleasesPage';
-import { ReassignPaidCasesPage } from './pages/ReassignPaidCasesPage';
-import { ReportsPage } from './pages/ReportsPage';
-import { TelecallingPage } from './pages/TelecallingPage';
-import { TransfersPage } from './pages/TransfersPage';
+
+const AllocationPage = lazy(() =>
+  import('./pages/AllocationPage').then((m) => ({ default: m.AllocationPage }))
+);
+const AuditLogPage = lazy(() =>
+  import('./pages/AuditLogPage').then((m) => ({ default: m.AuditLogPage }))
+);
+const CasesPage = lazy(() =>
+  import('./pages/CasesPage').then((m) => ({ default: m.CasesPage }))
+);
+const ClientsPage = lazy(() =>
+  import('./pages/ClientsPage').then((m) => ({ default: m.ClientsPage }))
+);
+const DesignSystemPage = lazy(() =>
+  import('./pages/DesignSystemPage').then((m) => ({ default: m.DesignSystemPage }))
+);
+const EmployeeHomePage = lazy(() =>
+  import('./pages/EmployeeHomePage').then((m) => ({ default: m.EmployeeHomePage }))
+);
+const EmployeeProfilePage = lazy(() =>
+  import('./pages/EmployeeProfilePage').then((m) => ({ default: m.EmployeeProfilePage }))
+);
+const EmployeesPage = lazy(() =>
+  import('./pages/EmployeesPage').then((m) => ({ default: m.EmployeesPage }))
+);
+const ImportsPage = lazy(() =>
+  import('./pages/ImportsPage').then((m) => ({ default: m.ImportsPage }))
+);
+const ManagementOverviewPage = lazy(() =>
+  import('./pages/ManagementOverviewPage').then((m) => ({ default: m.ManagementOverviewPage }))
+);
+const MyCasesPage = lazy(() =>
+  import('./pages/MyCasesPage').then((m) => ({ default: m.MyCasesPage }))
+);
+const OwnershipLedgerPage = lazy(() =>
+  import('./pages/OwnershipLedgerPage').then((m) => ({ default: m.OwnershipLedgerPage }))
+);
+const PaymentsPage = lazy(() =>
+  import('./pages/PaymentsPage').then((m) => ({ default: m.PaymentsPage }))
+);
+const ReassignPaidCasesPage = lazy(() =>
+  import('./pages/ReassignPaidCasesPage').then((m) => ({ default: m.ReassignPaidCasesPage }))
+);
+const ReleasesPage = lazy(() =>
+  import('./pages/ReleasesPage').then((m) => ({ default: m.ReleasesPage }))
+);
+const ReportsPage = lazy(() =>
+  import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage }))
+);
+const TelecallingPage = lazy(() =>
+  import('./pages/TelecallingPage').then((m) => ({ default: m.TelecallingPage }))
+);
+const TransfersPage = lazy(() =>
+  import('./pages/TransfersPage').then((m) => ({ default: m.TransfersPage }))
+);
 
 function AppRoutes() {
-  const { loading, user, organization } = useAuth();
+  const { loading, user } = useAuth();
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-[var(--bg-canvas)] flex items-center justify-center p-6">
-        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] px-6 py-4 text-[13px] text-[var(--text-muted)]">
-          Loading Mahavtaar Intelligent Case Manager…
+      <div className="min-h-screen bg-[var(--bg-canvas)] flex flex-col items-center justify-center p-6">
+        <div className="w-full max-w-[440px] bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[12px] overflow-hidden shadow-[var(--shadow-card)]">
+          <BrandSpectrumBar heightClass="h-[3px]" />
+          <div className="p-6 flex flex-col items-center text-center gap-4">
+            <MahavtaarLogo size="xl" showText={false} />
+            <div>
+              <div className="text-[16px] font-bold tracking-[0.04em] text-[var(--text-primary)]">
+                MAHAVTAAR
+              </div>
+              <div className="text-[11px] font-medium tracking-[0.08em] uppercase text-[var(--text-muted)] mt-0.5">
+                Intelligent Case Manager
+              </div>
+            </div>
+            <div className="w-full pt-2">
+              <LoadingState variant="page" label="Loading Mahavtaar Intelligent Case Manager" />
+            </div>
+          </div>
         </div>
       </div>
     );
@@ -49,39 +103,39 @@ function AppRoutes() {
 
   return (
     <AppShell>
-      <Routes>
-        <Route path="/login" element={<Navigate to={isManagement ? '/' : '/employee'} replace />} />
-        <Route
-          path="/"
-          element={isManagement ? <ManagementOverviewPage /> : <Navigate to="/employee" replace />}
-        />
-        <Route path="/employee" element={<EmployeeHomePage />} />
-        <Route path="/my-cases" element={<MyCasesPage />} />
-        <Route path="/profile" element={<EmployeeProfilePage />} />
-        <Route path="/cases" element={<CasesPage />} />
-        <Route path="/telecalling" element={<TelecallingPage />} />
-        <Route
-          path="/ownership-ledger"
-          element={isManagement ? <OwnershipLedgerPage /> : <Navigate to="/employee" replace />}
-        />
-        <Route path="/allocation" element={<AllocationPage />} />
-        <Route path="/releases" element={<ReleasesPage />} />
-        <Route path="/transfers" element={<TransfersPage />} />
-        <Route path="/payments" element={<PaymentsPage />} />
-        <Route path="/reports" element={<ReportsPage />} />
-        <Route
-          path="/reassign-paid-cases"
-          element={isManagement ? <ReassignPaidCasesPage /> : <Navigate to="/employee" replace />}
-        />
-        <Route path="/imports" element={<ImportsPage />} />
-        <Route path="/clients" element={<ClientsPage />} />
-        <Route path="/employees" element={<EmployeesPage />} />
-        <Route path="/audit" element={<AuditLogPage />} />
-        {isManagement && organization?.is_demo && (
+      <Suspense fallback={<LoadingState variant="page" label="Loading screen" />}>
+        <Routes>
+          <Route path="/login" element={<Navigate to={isManagement ? '/' : '/employee'} replace />} />
+          <Route
+            path="/"
+            element={isManagement ? <ManagementOverviewPage /> : <Navigate to="/employee" replace />}
+          />
+          <Route path="/employee" element={<EmployeeHomePage />} />
+          <Route path="/my-cases" element={<MyCasesPage />} />
+          <Route path="/profile" element={<EmployeeProfilePage />} />
+          <Route path="/cases" element={<CasesPage />} />
+          <Route path="/telecalling" element={<TelecallingPage />} />
+          <Route
+            path="/ownership-ledger"
+            element={isManagement ? <OwnershipLedgerPage /> : <Navigate to="/employee" replace />}
+          />
+          <Route path="/allocation" element={<AllocationPage />} />
+          <Route path="/releases" element={<ReleasesPage />} />
+          <Route path="/transfers" element={<TransfersPage />} />
+          <Route path="/payments" element={<PaymentsPage />} />
+          <Route path="/reports" element={<ReportsPage />} />
+          <Route
+            path="/reassign-paid-cases"
+            element={isManagement ? <ReassignPaidCasesPage /> : <Navigate to="/employee" replace />}
+          />
+          <Route path="/imports" element={<ImportsPage />} />
+          <Route path="/clients" element={<ClientsPage />} />
+          <Route path="/employees" element={<EmployeesPage />} />
+          <Route path="/audit" element={<AuditLogPage />} />
           <Route path="/design-system" element={<DesignSystemPage />} />
-        )}
-        <Route path="*" element={<Navigate to={isManagement ? '/' : '/employee'} replace />} />
-      </Routes>
+          <Route path="*" element={<Navigate to={isManagement ? '/' : '/employee'} replace />} />
+        </Routes>
+      </Suspense>
     </AppShell>
   );
 }
