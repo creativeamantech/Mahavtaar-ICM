@@ -55,7 +55,10 @@ export type DomainStatus =
   | 'VERIFIED_FACT'
   | 'CALCULATED_INDICATOR'
   | 'SUGGESTED_ACTION'
-  | 'INCOMPLETE_DATA';
+  | 'INCOMPLETE_DATA'
+  | 'OPEN'
+  | 'ACKNOWLEDGED'
+  | 'RESOLVED';
 
 interface StatusMeta {
   label: string;
@@ -338,6 +341,27 @@ const STATUS_REGISTRY: Record<DomainStatus, StatusMeta> = {
     fg: 'var(--status-warn-fg)',
     bg: 'var(--status-warn-bg)',
     icon: <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+  },
+  OPEN: {
+    label: 'Open',
+    tooltip: 'Ping waiting for Management review',
+    fg: 'var(--status-warn-fg)',
+    bg: 'var(--status-warn-bg)',
+    icon: <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+  },
+  ACKNOWLEDGED: {
+    label: 'Acknowledged',
+    tooltip: 'Management has seen this ping and is reviewing the account',
+    fg: 'var(--status-info-fg)',
+    bg: 'var(--status-info-bg)',
+    icon: <MessageSquare className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
+  },
+  RESOLVED: {
+    label: 'Resolved',
+    tooltip: 'Reviewed and closed by Management',
+    fg: 'var(--status-ok-fg)',
+    bg: 'var(--status-ok-bg)',
+    icon: <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />,
   },
 };
 

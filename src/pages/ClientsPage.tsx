@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Building2, Plus, RefreshCw, Search, SlidersHorizontal } from 'lucide-react';
+import { Building2, Plus, RefreshCw, Search, Settings2, SlidersHorizontal } from 'lucide-react';
 import { ClientBucketRulesDrawer } from '../components/banking/ClientBucketRulesDrawer';
+import { CustomFeedbackOptionsModal } from '../components/cases/CustomFeedbackOptionsModal';
 import { Button } from '../components/ui/Button';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { DataTable, type DataTableColumn } from '../components/ui/DataTable';
@@ -61,6 +62,7 @@ export function ClientsPage() {
   // Status toggle confirm dialog
   const [statusTarget, setStatusTarget] = useState<ClientRecord | null>(null);
   const [rulesClientId, setRulesClientId] = useState<number | null>(null);
+  const [feedbackFormatOpen, setFeedbackFormatOpen] = useState(false);
 
   const updateParams = (updates: Record<string, string | null>) => {
     const next = new URLSearchParams(searchParams);
@@ -352,7 +354,17 @@ export function ClientsPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {isManagement && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setFeedbackFormatOpen(true)}
+              iconLeft={<Settings2 className="w-3.5 h-3.5" />}
+            >
+              Feedback Format
+            </Button>
+          )}
           <Button
             variant="secondary"
             size="sm"
@@ -711,6 +723,13 @@ export function ClientsPage() {
         clientId={rulesClientId}
         clients={rows}
       />
+
+      {isManagement && (
+        <CustomFeedbackOptionsModal
+          open={feedbackFormatOpen}
+          onClose={() => setFeedbackFormatOpen(false)}
+        />
+      )}
     </div>
   );
 }

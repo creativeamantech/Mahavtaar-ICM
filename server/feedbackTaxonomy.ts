@@ -46,6 +46,41 @@ export function matchOption<T extends string>(
   return exact ?? null;
 }
 
+export function getMergedFeedbackOptions(
+  customOptions: Array<{
+    organization_id: number;
+    category: 'STANDARD_FEEDBACK' | 'NON_CONTACTABLE_REASON' | 'FEEDBACK_TYPE';
+    label: string;
+    is_active: boolean;
+  }>,
+  orgId: number
+): {
+  availability_options: string[];
+  standard_feedback_options: string[];
+  non_contactable_reasons: string[];
+  feedback_type_options: string[];
+} {
+  const active = customOptions.filter((o) => o.organization_id === orgId && o.is_active);
+  const mergeUnique = (base: readonly string[], cat: 'STANDARD_FEEDBACK' | 'NON_CONTACTABLE_REASON' | 'FEEDBACK_TYPE') => {
+    const out = [...base];
+    const seen = new Set(out.map((v) => v.toLowerCase()));
+    for (const item of active) {
+      if (item.category !== cat) continue;
+      const lbl = item.label.trim();
+      if (!lbl || seen.has(lbl.toLowerCase())) continue;
+      seen.add(lbl.toLowerCase());
+      out.push(lbl);
+    }
+    return out;
+  };
+  return {
+    availability_options: [...AVAILABILITY_OPTIONS],
+    standard_feedback_options: mergeUnique(STANDARD_FEEDBACK_OPTIONS, 'STANDARD_FEEDBACK'),
+    non_contactable_reasons: mergeUnique(NON_CONTACTABLE_REASONS, 'NON_CONTACTABLE_REASON'),
+    feedback_type_options: mergeUnique(FEEDBACK_TYPE_OPTIONS, 'FEEDBACK_TYPE'),
+  };
+}
+
 export function mapStandardFeedbackToLegacyStatus(standardFeedback: string): string {
   switch (standardFeedback) {
     case 'PTP':

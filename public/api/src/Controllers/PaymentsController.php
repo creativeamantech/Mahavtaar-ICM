@@ -855,6 +855,7 @@ final class PaymentsController
         if ($ctx['role_code'] !== 'MANAGEMENT' && (int)$tx['attributed_owner_id'] !== (int)$ctx['user_id']) {
             Http::error(403, 'FORBIDDEN_ROLE', 'Employees may only view payments attributed to them.');
         }
+        $tx['mobile_number'] = WorkActivityController::maskPhone($tx['mobile_number'] ?? null) ?? '';
 
         $ohStmt = $pdo->prepare(
             'SELECT oh.*, u.full_name AS owner_name, u.employee_code AS owner_code

@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Mahavtaar\Controllers;
 
 use Mahavtaar\Middleware\AuthMiddleware;
+use Mahavtaar\Services\AllocationEngine;
 use Mahavtaar\Services\AuditService;
 use Mahavtaar\Support\Http;
 use PDO;
@@ -16,6 +17,241 @@ final class WorkActivityController
         $digits = trim($raw);
         if (strlen($digits) <= 4) return 'XXXX';
         return str_repeat('X', max(4, strlen($digits) - 4)) . substr($digits, -4);
+    }
+
+    public static function fetchOpenCallSessionsByCaseIds(PDO $pdo, int $orgId, int $userId, array $caseIds): array
+    {
+        $ids = array_values(array_unique(array_filter(array_map('intval', $caseIds), static fn(int $v): bool => $v > 0)));
+        if ($ids === []) {
+            return [[], []];
+        }
+        $inSql = implode(',', $ids);
+        $stmt = $pdo->prepare(
+            "SELECT * FROM case_call_sessions
+             WHERE organization_id = :org_id AND user_id = :uid AND status = 'OPEN' AND case_id IN ({$inSql})
+             ORDER BY started_at DESC, id DESC"
+        );
+        $stmt->execute([':org_id' => $orgId, ':uid' => $userId]);
+        $slotsByCase = [];
+        $sessionByCase = [];
+        foreach ($stmt->fetchAll() as $cs) {
+            $cid = (int)$cs['case_id'];
+            if (!isset($slotsByCase[$cid])) {
+                $slotsByCase[$cid] = [];
+            }
+            $slot = strtoupper((string)$cs['phone_slot']);
+            if (!in_array($slot, $slotsByCase[$cid], true)) {
+                $slotsByCase[$cid][] = $slot;
+            }
+            if (!isset($sessionByCase[$cid])) {
+                $sessionByCase[$cid] = $cs;
+            }
+        }
+        return [$slotsByCase, $sessionByCase];
+    }
+
+    public static function applyStrictPhoneMasking(array &$row, array $revealedSlots = [], ?array $openSession = null): void
+    {
+        $slots = array_values(array_unique(array_map(static fn($s) => strtoupper((string)$s), $revealedSlots)));
+        $maskedMain = self::maskPhone(isset($row['mobile_number']) ? (string)$row['mobile_number'] : null) ?? '';
+        $maskedR1 = self::maskPhone(isset($row['ref1_mobile']) ? (string)$row['ref1_mobile'] : null);
+        $maskedR2 = self::maskPhone(isset($row['ref2_mobile']) ? (string)$row['ref2_mobile'] : null);
+        $maskedAlt = self::maskPhone(isset($row['alternate_mobile']) ? (string)$row['alternate_mobile'] : null);
+
+        $row['masked_mobile_number'] = $maskedMain;
+        $row['masked_ref1_mobile'] = $maskedR1;
+        $row['masked_ref2_mobile'] = $maskedR2;
+        $row['masked_alternate_mobile'] = $maskedAlt;
+
+        if (!in_array('MAIN', $slots, true)) {
+            $row['mobile_number'] = $maskedMain;
+        }
+        if (array_key_exists('ref1_mobile', $row) && !in_array('REF1', $slots, true)) {
+            $row['ref1_mobile'] = $maskedR1;
+        }
+        if (array_key_exists('ref2_mobile', $row) && !in_array('REF2', $slots, true)) {
+            $row['ref2_mobile'] = $maskedR2;
+        }
+        if (array_key_exists('alternate_mobile', $row) && !in_array('ALT', $slots, true)) {
+            $row['alternate_mobile'] = $maskedAlt;
+        }
+        if (array_key_exists('co_borrower_mobile', $row)) {
+            $row['co_borrower_mobile'] = self::maskPhone($row['co_borrower_mobile'] !== null ? (string)$row['co_borrower_mobile'] : null);
+        }
+        if (array_key_exists('guarantor_mobile', $row)) {
+            $row['guarantor_mobile'] = self::maskPhone($row['guarantor_mobile'] !== null ? (string)$row['guarantor_mobile'] : null);
+        }
+
+        $row['revealed_slots'] = $slots;
+        $row['phone_revealed'] = $slots !== [];
+        $row['is_phone_masked'] = !in_array('MAIN', $slots, true);
+        if ($openSession !== null || array_key_exists('active_call_session', $row)) {
+            $row['active_call_session'] = $openSession;
+        }
+    }
+
+    public static function computeFilterSummary(PDO $pdo, int $orgId, array $rows): array
+    {
+        $paidStmt = $pdo->prepare(
+            "SELECT DISTINCT case_id FROM payment_transactions WHERE organization_id = :org_id AND decision_status = 'PAID'"
+        );
+        $paidStmt->execute([':org_id' => $orgId]);
+        $paidCaseIds = array_flip(array_map('intval', $paidStmt->fetchAll(PDO::FETCH_COLUMN)));
+
+        $fbTodayStmt = $pdo->prepare(
+            "SELECT DISTINCT case_id FROM case_feedback
+             WHERE organization_id = :org_id
+               AND DATE(CONVERT_TZ(created_at, '+00:00', '+05:30')) = DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'))"
+        );
+        $fbTodayStmt->execute([':org_id' => $orgId]);
+        $fbTodayCaseIds = array_flip(array_map('intval', $fbTodayStmt->fetchAll(PDO::FETCH_COLUMN)));
+        $todayIst = gmdate('Y-m-d', time() + 19800);
+
+        $totalPosP = 0;
+        $paidCases = 0;
+        $paidPosP = 0;
+        $unpaidCases = 0;
+        $unpaidPosP = 0;
+        $assignedCases = 0;
+        $assignedPosP = 0;
+        $unassignedCases = 0;
+        $unassignedPosP = 0;
+        $feedbackTodayCases = 0;
+
+        $bucketMap = [];
+        $cityMap = [];
+        $fbMap = [];
+
+        foreach ($rows as $c) {
+            $cid = (int)($c['id'] ?? $c['case_id'] ?? 0);
+            $posP = AllocationEngine::toPaise((string)($c['principal_outstanding'] ?? '0.00'));
+            $totalPosP += $posP;
+
+            $isPaid = isset($paidCaseIds[$cid])
+                || (($c['case_status'] ?? '') === 'ALREADY_PAID')
+                || (($c['settlement_status'] ?? '') === 'CONFIRMED_SETTLED');
+            if ($isPaid) {
+                $paidCases++;
+                $paidPosP += $posP;
+            } else {
+                $unpaidCases++;
+                $unpaidPosP += $posP;
+            }
+
+            if (($c['current_owner_id'] ?? null) !== null && (int)$c['current_owner_id'] > 0) {
+                $assignedCases++;
+                $assignedPosP += $posP;
+            } else {
+                $unassignedCases++;
+                $unassignedPosP += $posP;
+            }
+
+            $lastFbAt = (string)($c['last_feedback_at'] ?? '');
+            $lastFbIst = '';
+            if ($lastFbAt !== '') {
+                $ts = strtotime($lastFbAt . (str_contains($lastFbAt, 'Z') || str_contains($lastFbAt, '+') ? '' : ' UTC'));
+                if ($ts !== false) {
+                    $lastFbIst = gmdate('Y-m-d', $ts + 19800);
+                }
+            }
+            if (isset($fbTodayCaseIds[$cid]) || ($lastFbIst !== '' && $lastFbIst === $todayIst)) {
+                $feedbackTodayCases++;
+            }
+
+            $bKey = trim((string)($c['bucket'] ?? '')) ?: 'Unknown';
+            if (!isset($bucketMap[$bKey])) {
+                $bucketMap[$bKey] = [
+                    'count' => 0,
+                    'posP' => 0,
+                    'paid_count' => 0,
+                    'unpaid_count' => 0,
+                    'cities' => [],
+                ];
+            }
+            $bucketMap[$bKey]['count']++;
+            $bucketMap[$bKey]['posP'] += $posP;
+            if ($isPaid) {
+                $bucketMap[$bKey]['paid_count']++;
+            } else {
+                $bucketMap[$bKey]['unpaid_count']++;
+            }
+
+            $cityKey = trim((string)($c['city'] ?? '')) ?: 'Unknown';
+            if (!isset($bucketMap[$bKey]['cities'][$cityKey])) {
+                $bucketMap[$bKey]['cities'][$cityKey] = ['count' => 0, 'posP' => 0];
+            }
+            $bucketMap[$bKey]['cities'][$cityKey]['count']++;
+            $bucketMap[$bKey]['cities'][$cityKey]['posP'] += $posP;
+
+            if (!isset($cityMap[$cityKey])) {
+                $cityMap[$cityKey] = ['count' => 0, 'posP' => 0];
+            }
+            $cityMap[$cityKey]['count']++;
+            $cityMap[$cityKey]['posP'] += $posP;
+
+            $fbKey = trim((string)($c['last_standard_feedback'] ?? '')) ?: 'Never Called';
+            if (!isset($fbMap[$fbKey])) {
+                $fbMap[$fbKey] = ['count' => 0, 'posP' => 0];
+            }
+            $fbMap[$fbKey]['count']++;
+            $fbMap[$fbKey]['posP'] += $posP;
+        }
+
+        ksort($bucketMap, SORT_STRING);
+        $byBucket = [];
+        foreach ($bucketMap as $bucket => $val) {
+            $citiesList = [];
+            foreach ($val['cities'] as $city => $cv) {
+                $citiesList[] = [
+                    'city' => $city,
+                    'count' => $cv['count'],
+                    'pos' => AllocationEngine::paiseToDecimal($cv['posP']),
+                    '_posP' => $cv['posP'],
+                ];
+            }
+            usort($citiesList, static fn(array $a, array $b): int => ($b['count'] <=> $a['count']) ?: strcmp($a['city'], $b['city']));
+            foreach ($citiesList as &$cl) {
+                unset($cl['_posP']);
+            }
+            unset($cl);
+            $byBucket[] = [
+                'bucket' => $bucket,
+                'count' => $val['count'],
+                'pos' => AllocationEngine::paiseToDecimal($val['posP']),
+                'paid_count' => $val['paid_count'],
+                'unpaid_count' => $val['unpaid_count'],
+                'cities' => $citiesList,
+            ];
+        }
+
+        $byCity = [];
+        foreach ($cityMap as $city => $val) {
+            $byCity[] = ['city' => $city, 'count' => $val['count'], 'pos' => AllocationEngine::paiseToDecimal($val['posP'])];
+        }
+        usort($byCity, static fn(array $a, array $b): int => ($b['count'] <=> $a['count']) ?: strcmp($a['city'], $b['city']));
+
+        $byFeedback = [];
+        foreach ($fbMap as $label => $val) {
+            $byFeedback[] = ['label' => $label, 'count' => $val['count'], 'pos' => AllocationEngine::paiseToDecimal($val['posP'])];
+        }
+        usort($byFeedback, static fn(array $a, array $b): int => ($b['count'] <=> $a['count']) ?: strcmp($a['label'], $b['label']));
+
+        return [
+            'total_cases' => count($rows),
+            'total_pos' => AllocationEngine::paiseToDecimal($totalPosP),
+            'paid_cases' => $paidCases,
+            'paid_pos' => AllocationEngine::paiseToDecimal($paidPosP),
+            'unpaid_cases' => $unpaidCases,
+            'unpaid_pos' => AllocationEngine::paiseToDecimal($unpaidPosP),
+            'assigned_cases' => $assignedCases,
+            'assigned_pos' => AllocationEngine::paiseToDecimal($assignedPosP),
+            'unassigned_cases' => $unassignedCases,
+            'unassigned_pos' => AllocationEngine::paiseToDecimal($unassignedPosP),
+            'feedback_today_cases' => $feedbackTodayCases,
+            'by_bucket' => $byBucket,
+            'by_city' => $byCity,
+            'by_feedback' => $byFeedback,
+        ];
     }
 
     public static function revealPhone(PDO $pdo, int $caseId): never
@@ -170,12 +406,29 @@ final class WorkActivityController
         }
         $reason = trim((string)($body['reason'] ?? ''));
         $heartbeat = !empty($body['heartbeat']);
+        $hasActiveCaseKey = array_key_exists('active_case_id', $body);
+        $activeCaseId = $hasActiveCaseKey && $body['active_case_id'] !== null ? (int)$body['active_case_id'] : null;
 
         $curStmt = $pdo->prepare(
             'SELECT * FROM user_work_sessions WHERE organization_id = :org_id AND user_id = :uid AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1'
         );
         $curStmt->execute([':org_id' => $orgId, ':uid' => $uid]);
         $current = $curStmt->fetch();
+
+        if ($hasActiveCaseKey && $current) {
+            if ($activeCaseId === null || $activeCaseId <= 0) {
+                $pdo->prepare('UPDATE user_work_sessions SET active_case_id = NULL, active_case_opened_at = NULL WHERE id = :id')
+                    ->execute([':id' => $current['id']]);
+            } else {
+                $cChk = $pdo->prepare('SELECT id, current_owner_id FROM cases WHERE id = :cid AND organization_id = :org_id LIMIT 1');
+                $cChk->execute([':cid' => $activeCaseId, ':org_id' => $orgId]);
+                $caseMatch = $cChk->fetch();
+                if ($caseMatch && ($ctx['role_code'] === 'MANAGEMENT' || (int)$caseMatch['current_owner_id'] === $uid)) {
+                    $pdo->prepare('UPDATE user_work_sessions SET active_case_id = :acid, active_case_opened_at = UTC_TIMESTAMP(6) WHERE id = :id')
+                        ->execute([':acid' => $activeCaseId, ':id' => $current['id']]);
+                }
+            }
+        }
 
         if ($heartbeat && $current && $current['state'] === $state) {
             $pdo->prepare('UPDATE user_work_sessions SET last_heartbeat_at = UTC_TIMESTAMP(6) WHERE id = :id')
@@ -206,8 +459,16 @@ final class WorkActivityController
             $finalReason = $reason !== '' ? $reason : $defaultReason;
 
             $pdo->prepare(
-                'INSERT INTO user_work_sessions (organization_id, user_id, state, reason) VALUES (:org_id, :uid, :st, :rsn)'
-            )->execute([':org_id' => $orgId, ':uid' => $uid, ':st' => $state, ':rsn' => $finalReason]);
+                'INSERT INTO user_work_sessions (organization_id, user_id, state, reason, active_case_id, active_case_opened_at)
+                 VALUES (:org_id, :uid, :st, :rsn, :acid, :ac_at)'
+            )->execute([
+                ':org_id' => $orgId,
+                ':uid' => $uid,
+                ':st' => $state,
+                ':rsn' => $finalReason,
+                ':acid' => $hasActiveCaseKey && $activeCaseId ? $activeCaseId : ($current['active_case_id'] ?? null),
+                ':ac_at' => $hasActiveCaseKey && $activeCaseId ? gmdate('Y-m-d H:i:s') : ($current['active_case_opened_at'] ?? null),
+            ]);
             $newId = (int)$pdo->lastInsertId();
 
             AuditService::log(
@@ -282,6 +543,49 @@ final class WorkActivityController
             $fbStmt->execute([':org_id' => $orgId, ':uid' => $eid]);
             $fb = $fbStmt->fetch() ?: [];
 
+            $openCallStmt = $pdo->prepare(
+                "SELECT ccs.*, c.agreement_id, c.customer_name, c.city, c.bucket, c.principal_outstanding
+                 FROM case_call_sessions ccs
+                 INNER JOIN cases c ON c.id = ccs.case_id
+                 WHERE ccs.organization_id = :org_id AND ccs.user_id = :uid AND ccs.status = 'OPEN'
+                 ORDER BY ccs.started_at DESC LIMIT 1"
+            );
+            $openCallStmt->execute([':org_id' => $orgId, ':uid' => $eid]);
+            $openCall = $openCallStmt->fetch() ?: null;
+
+            $activeCaseObj = null;
+            if ($openCall) {
+                $activeCaseObj = [
+                    'case_id' => (int)$openCall['case_id'],
+                    'agreement_id' => (string)$openCall['agreement_id'],
+                    'customer_name' => (string)$openCall['customer_name'],
+                    'city' => (string)$openCall['city'],
+                    'bucket' => (string)$openCall['bucket'],
+                    'principal_outstanding' => (string)$openCall['principal_outstanding'],
+                    'opened_at' => (string)$openCall['started_at'],
+                ];
+            } elseif (!empty($cur['active_case_id'])) {
+                $acStmt = $pdo->prepare('SELECT id, agreement_id, customer_name, city, bucket, principal_outstanding FROM cases WHERE id = :id LIMIT 1');
+                $acStmt->execute([':id' => (int)$cur['active_case_id']]);
+                $ac = $acStmt->fetch();
+                if ($ac) {
+                    $activeCaseObj = [
+                        'case_id' => (int)$ac['id'],
+                        'agreement_id' => (string)$ac['agreement_id'],
+                        'customer_name' => (string)$ac['customer_name'],
+                        'city' => (string)$ac['city'],
+                        'bucket' => (string)$ac['bucket'],
+                        'principal_outstanding' => (string)$ac['principal_outstanding'],
+                        'opened_at' => (string)($cur['active_case_opened_at'] ?? $cur['started_at']),
+                    ];
+                }
+            }
+
+            $pCntStmt = $pdo->prepare(
+                "SELECT COUNT(*) FROM management_pings WHERE organization_id = :org_id AND from_user_id = :uid AND status IN ('OPEN','ACKNOWLEDGED')"
+            );
+            $pCntStmt->execute([':org_id' => $orgId, ':uid' => $eid]);
+
             $rows[] = [
                 'user_id' => $eid,
                 'full_name' => $emp['full_name'],
@@ -298,10 +602,97 @@ final class WorkActivityController
                 'last_feedback_at' => $fb['last_fb'] ?? null,
                 'avg_call_duration_seconds' => $fb['avg_call'] !== null ? (int)round((float)$fb['avg_call']) : null,
                 'avg_feedback_gap_seconds' => $fb['avg_gap'] !== null ? (int)round((float)$fb['avg_gap']) : null,
+                'active_case' => $activeCaseObj,
+                'active_call' => $openCall ? [
+                    'session_id' => (int)$openCall['id'],
+                    'case_id' => (int)$openCall['case_id'],
+                    'agreement_id' => (string)$openCall['agreement_id'],
+                    'customer_name' => (string)$openCall['customer_name'],
+                    'slot' => (string)$openCall['phone_slot'],
+                    'started_at' => (string)$openCall['started_at'],
+                    'elapsed_seconds' => max(0, $now - (int)strtotime((string)$openCall['started_at'])),
+                ] : null,
+                'open_pings_count' => (int)$pCntStmt->fetchColumn(),
             ];
         }
 
-        Http::success(['executives' => $rows]);
+        $pingStmt = $pdo->prepare(
+            "SELECT mp.*, c.customer_name, c.city, c.bucket, c.principal_outstanding,
+                    u.full_name AS from_user_name, u.employee_code AS from_employee_code
+             FROM management_pings mp
+             LEFT JOIN cases c ON c.id = mp.case_id
+             LEFT JOIN users u ON u.id = mp.from_user_id
+             WHERE mp.organization_id = :org_id AND mp.status <> 'RESOLVED'
+             ORDER BY mp.created_at DESC, mp.id DESC
+             LIMIT 30"
+        );
+        $pingStmt->execute([':org_id' => $orgId]);
+        $openPings = $pingStmt->fetchAll();
+
+        $movement = [];
+        $shStmt = $pdo->prepare(
+            "SELECT sh.id, sh.source_event, sh.case_id, sh.from_case_status, sh.to_case_status, sh.reason, sh.created_at,
+                    c.agreement_id, COALESCE(u.full_name, 'System') AS actor_name
+             FROM case_status_history sh
+             LEFT JOIN cases c ON c.id = sh.case_id
+             LEFT JOIN users u ON u.id = sh.changed_by
+             WHERE sh.organization_id = :org_id
+             ORDER BY sh.created_at DESC LIMIT 30"
+        );
+        $shStmt->execute([':org_id' => $orgId]);
+        foreach ($shStmt->fetchAll() as $sh) {
+            $movement[] = [
+                'id' => 'sh-' . $sh['id'],
+                'event_type' => (string)$sh['source_event'],
+                'actor_name' => (string)$sh['actor_name'],
+                'case_id' => (int)$sh['case_id'],
+                'agreement_id' => $sh['agreement_id'] ?? null,
+                'summary' => ($sh['agreement_id'] ?? ('Case #' . $sh['case_id'])) . ': ' . ($sh['from_case_status'] ?? 'NEW') . ' -> ' . $sh['to_case_status'] . ($sh['reason'] ? " ({$sh['reason']})" : ''),
+                'created_at' => (string)$sh['created_at'],
+            ];
+        }
+
+        $csLogStmt = $pdo->prepare(
+            "SELECT cs.id, cs.phone_slot, cs.masked_number, cs.case_id, cs.duration_seconds, cs.status, cs.started_at,
+                    c.agreement_id, COALESCE(u.full_name, 'Executive') AS actor_name
+             FROM case_call_sessions cs
+             LEFT JOIN cases c ON c.id = cs.case_id
+             LEFT JOIN users u ON u.id = cs.user_id
+             WHERE cs.organization_id = :org_id
+             ORDER BY cs.started_at DESC LIMIT 30"
+        );
+        $csLogStmt->execute([':org_id' => $orgId]);
+        foreach ($csLogStmt->fetchAll() as $cs) {
+            $movement[] = [
+                'id' => 'cs-' . $cs['id'],
+                'event_type' => 'CALL_' . $cs['phone_slot'] . '_' . $cs['status'],
+                'actor_name' => (string)$cs['actor_name'],
+                'case_id' => (int)$cs['case_id'],
+                'agreement_id' => $cs['agreement_id'] ?? null,
+                'summary' => "Dialed {$cs['phone_slot']} ({$cs['masked_number']}) on " . ($cs['agreement_id'] ?? ('Case #' . $cs['case_id'])) . ($cs['duration_seconds'] ? " · {$cs['duration_seconds']}s" : ' · Live'),
+                'created_at' => (string)$cs['started_at'],
+            ];
+        }
+
+        foreach ($openPings as $p) {
+            $movement[] = [
+                'id' => 'ping-' . $p['id'],
+                'event_type' => 'PING_' . $p['status'],
+                'actor_name' => (string)($p['from_user_name'] ?? 'Executive'),
+                'case_id' => (int)$p['case_id'],
+                'agreement_id' => (string)$p['agreement_id'],
+                'summary' => "[{$p['category']}] {$p['agreement_id']}: {$p['note']}",
+                'created_at' => (string)$p['created_at'],
+            ];
+        }
+
+        usort($movement, static fn(array $a, array $b): int => strcmp((string)$b['created_at'], (string)$a['created_at']));
+
+        Http::success([
+            'executives' => $rows,
+            'open_pings' => $openPings,
+            'movement_timeline' => array_slice($movement, 0, 60),
+        ]);
     }
 
     public static function masterPivot(PDO $pdo): never

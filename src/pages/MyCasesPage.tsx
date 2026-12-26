@@ -5,21 +5,26 @@ import {
   Filter,
   MessageSquarePlus,
   Phone,
+  PhoneCall,
   RefreshCw,
   Search,
-  Send,
   UploadCloud,
   X,
 } from 'lucide-react';
 import { CaseDrawer } from '../components/cases/CaseDrawer';
+import { FilterSummaryNote } from '../components/cases/FilterSummaryNote';
+import { RevealAndDialModal } from '../components/cases/RevealAndDialModal';
+import { QuickTransferModal } from '../components/transfers/QuickTransferModal';
 import { Button } from '../components/ui/Button';
 import { DataTable, type DataTableColumn } from '../components/ui/DataTable';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { useToast } from '../components/ui/Toast';
 import { useAuth } from '../context/AuthContext';
+import { useSummaryDock } from '../context/SummaryDockContext';
+import { useFeedbackOptions } from '../hooks/useFeedbackOptions';
 import { ApiRequestError, apiRequest, generateIdempotencyKey } from '../lib/api';
 import { formatCount, formatINR, formatINRCompact, formatRelativeTime } from '../lib/format';
-import type { CaseRecord, ReleaseReasonRecord, TransferRecipientRecord } from '../types/domain';
+import type { CaseRecord, FilterSummaryMeta, ReleaseReasonRecord } from '../types/domain';
 
 interface MyCaseFacets {
   buckets: string[];
@@ -33,6 +38,8 @@ function notifyQueuesUpdated() {
 export function MyCasesPage() {
   const { user } = useAuth();
   const { pushToast } = useToast();
+  const { setSummaryDock, clearSummaryDock } = useSummaryDock();
+  const { options: fbOptions } = useFeedbackOptions();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -40,6 +47,9 @@ export function MyCasesPage() {
   const bucketParam = searchParams.get('bucket') ?? '';
   const cityParam = searchParams.get('city') ?? '';
   const statusParam = searchParams.get('case_status') ?? '';
+  const stdFbParam = searchParams.get('standard_feedback') ?? '';
+  const paymentStateParam = searchParams.get('payment_state') ?? '';
+  const fbTodayParam = searchParams.get('feedback_today') ?? '';
   const sortKey = searchParams.get('sort') ?? 'principal_outstanding';
   const sortOrder = (searchParams.get('order') === 'asc' ? 'asc' : 'desc') as 'asc' | 'desc';
   const page = Math.max(1, Number(searchParams.get('page') ?? 1) || 1);
@@ -50,10 +60,16 @@ export function MyCasesPage() {
   const [rows, setRows] = useState<CaseRecord[]>([]);
   const [total, setTotal] = useState(0);
   const [totalPos, setTotalPos] = useState('0.00');
+  const [filterSummary, setFilterSummary] = useState<FilterSummaryMeta | null>(null);
   const [facets, setFacets] = useState<MyCaseFacets>({ buckets: [], cities: [] });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Array<string | number>>([]);
+
+  // Reveal & Dial inline modal + Transfer modal
+  const [dialCase, setDialCase] = useState<CaseRecord | null>(null);
+  const [transferModalCases, setTransferModalCases] = useState<CaseRecord[] | null>(null);
+  const [transferContextLabel, setTransferContextLabel] = useState<string | undefined>(undefined);
 
   // Batch Release Modal
   const [releaseModalOpen, setReleaseModalOpen] = useState(false);
@@ -62,13 +78,6 @@ export function MyCasesPage() {
   const [relFeedback, setRelFeedback] = useState('');
   const [relRemarks, setRelRemarks] = useState('');
   const [submittingRelease, setSubmittingRelease] = useState(false);
-
-  // Batch Transfer Modal
-  const [transferModalOpen, setTransferModalOpen] = useState(false);
-  const [recipients, setRecipients] = useState<TransferRecipientRecord[]>([]);
-  const [trRecipientId, setTrRecipientId] = useState('');
-  const [trReason, setTrReason] = useState('');
-  const [submittingTransfer, setSubmittingTransfer] = useState(false);
 
   useEffect(() => {
     setSearchInput(qParam);
@@ -113,6 +122,9 @@ export function MyCasesPage() {
       if (bucketParam) qs.set('bucket', bucketParam);
       if (cityParam) qs.set('city', cityParam);
       if (statusParam) qs.set('case_status', statusParam);
+      if (stdFbParam) qs.set('standard_feedback', stdFbParam);
+      if (paymentStateParam) qs.set('payment_state', paymentStateParam);
+      if (fbTodayParam === '1') qs.set('feedback_today', '1');
       qs.set('sort', sortKey);
       qs.set('order', sortOrder);
       qs.set('page', String(page));
@@ -122,12 +134,25 @@ export function MyCasesPage() {
       setRows(res.data);
       setTotal(res.meta?.total ?? res.data.length);
       setTotalPos(res.meta?.total_pos ?? '0.00');
+      setFilterSummary(res.meta?.filter_summary ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load your cases.');
     } finally {
       setLoading(false);
     }
-  }, [qParam, bucketParam, cityParam, statusParam, sortKey, sortOrder, page, perPage]);
+  }, [
+    qParam,
+    bucketParam,
+    cityParam,
+    statusParam,
+    stdFbParam,
+    paymentStateParam,
+    fbTodayParam,
+    sortKey,
+    sortOrder,
+    page,
+    perPage,
+  ]);
 
   useEffect(() => {
     loadFacets();
@@ -150,11 +175,75 @@ export function MyCasesPage() {
     [selectedCases]
   );
 
-  const eligibleRecipients = useMemo(() => {
-    if (selectedActiveCases.length === 0) return [];
-    const clientIds = Array.from(new Set(selectedActiveCases.map((c) => c.client_id)));
-    return recipients.filter((r) => clientIds.every((cid) => r.authorized_client_ids.includes(cid)));
-  }, [recipients, selectedActiveCases]);
+  const pageActiveCases = useMemo(
+    () =>
+      rows.filter(
+        (c) => c.case_status === 'ACTIVE' && !c.is_locked && c.settlement_status !== 'CONFIRMED_SETTLED'
+      ),
+    [rows]
+  );
+
+  const activeFilterLabels = useMemo(() => {
+    const labels: string[] = [];
+    if (qParam) labels.push(`Search: ${qParam}`);
+    if (bucketParam) labels.push(`Bucket: ${bucketParam}`);
+    if (cityParam) labels.push(`City: ${cityParam}`);
+    if (statusParam) labels.push(`Status: ${statusParam}`);
+    if (stdFbParam) labels.push(`Feedback: ${stdFbParam === 'NEVER_CALLED' ? 'Never Called' : stdFbParam}`);
+    if (paymentStateParam) labels.push(`Pay: ${paymentStateParam}`);
+    if (fbTodayParam === '1') labels.push('Worked Today');
+    return labels;
+  }, [qParam, bucketParam, cityParam, statusParam, stdFbParam, paymentStateParam, fbTodayParam]);
+
+  useEffect(() => {
+    if (!filterSummary) {
+      clearSummaryDock();
+      return;
+    }
+    const targetCases = selectedActiveCases.length > 0 ? selectedActiveCases : pageActiveCases;
+    setSummaryDock({
+      title: 'My Cases Summary',
+      subtitle: `${formatCount(total)} matching cases`,
+      summary: filterSummary,
+      activeFilterLabels,
+      quickActions: [
+        {
+          id: 'my-cases-transfer',
+          label:
+            selectedActiveCases.length > 0
+              ? `Transfer Selected (${selectedActiveCases.length})`
+              : `Transfer Visible (${pageActiveCases.length})`,
+          variant: 'primary',
+          disabled: targetCases.length === 0,
+          onClick: () => {
+            setTransferContextLabel(
+              selectedActiveCases.length > 0
+                ? `${selectedActiveCases.length} selected active case(s)`
+                : `${pageActiveCases.length} active filtered case(s) on this page`
+            );
+            setTransferModalCases(targetCases);
+          },
+        },
+        {
+          id: 'my-cases-telecalling',
+          label: 'Open Calling Desk',
+          variant: 'secondary',
+          onClick: () => navigate('/telecalling'),
+        },
+      ],
+    });
+  }, [
+    filterSummary,
+    total,
+    activeFilterLabels,
+    selectedActiveCases,
+    pageActiveCases,
+    setSummaryDock,
+    clearSummaryDock,
+    navigate,
+  ]);
+
+  useEffect(() => () => clearSummaryDock(), [clearSummaryDock]);
 
   const openReleaseModal = async () => {
     if (selectedActiveCases.length === 0) {
@@ -181,8 +270,11 @@ export function MyCasesPage() {
     }
   };
 
-  const openTransferModal = async () => {
-    if (selectedActiveCases.length === 0) {
+  const openTransferModalForCases = (casesToTransfer: CaseRecord[], label?: string) => {
+    const eligible = casesToTransfer.filter(
+      (c) => c.case_status === 'ACTIVE' && !c.is_locked && c.settlement_status !== 'CONFIRMED_SETTLED'
+    );
+    if (eligible.length === 0) {
       pushToast({
         kind: 'info',
         title: 'Select ACTIVE cases',
@@ -190,15 +282,8 @@ export function MyCasesPage() {
       });
       return;
     }
-    setTrReason('');
-    setTrRecipientId('');
-    setTransferModalOpen(true);
-    try {
-      const res = await apiRequest<TransferRecipientRecord[]>('/transfers/recipients');
-      setRecipients(res.data);
-    } catch {
-      // Ignore
-    }
+    setTransferContextLabel(label);
+    setTransferModalCases(eligible);
   };
 
   const handleBatchReleaseSubmit = async (e: FormEvent) => {
@@ -235,46 +320,13 @@ export function MyCasesPage() {
     }
   };
 
-  const handleBatchTransferSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!trRecipientId || !trReason.trim() || selectedActiveCases.length === 0) return;
-    setSubmittingTransfer(true);
-    try {
-      const res = await apiRequest<{ cases_count: number; requires_management_approval: boolean }>('/transfers', {
-        method: 'POST',
-        body: {
-          case_ids: selectedActiveCases.map((c) => c.id),
-          receiving_user_id: Number(trRecipientId),
-          reason: trReason.trim(),
-        },
-        idempotencyKey: generateIdempotencyKey(),
-      });
-      pushToast({
-        kind: 'success',
-        title: `Transfer request sent (${res.data.cases_count} case(s))`,
-        message: res.data.requires_management_approval
-          ? 'Recipient acceptance + Management approval required for at least one selected client.'
-          : 'Waiting for receiving colleague acceptance.',
-        requestId: res.requestId,
-      });
-      setTransferModalOpen(false);
-      setSelectedIds([]);
-      notifyQueuesUpdated();
-      await loadCases();
-    } catch (err) {
-      if (err instanceof ApiRequestError) {
-        pushToast({ kind: 'error', title: 'Transfer request failed', message: err.message, requestId: err.requestId });
-      }
-    } finally {
-      setSubmittingTransfer(false);
-    }
-  };
-
   if (user?.role === 'MANAGEMENT') {
     return <Navigate to="/cases" replace />;
   }
 
-  const hasFilters = Boolean(qParam || bucketParam || cityParam || statusParam);
+  const hasFilters = Boolean(
+    qParam || bucketParam || cityParam || statusParam || stdFbParam || paymentStateParam || fbTodayParam
+  );
   const resetFilters = () => {
     setSearchInput('');
     setSearchParams(new URLSearchParams({ page: '1', per_page: String(perPage) }), { replace: true });
@@ -365,34 +417,42 @@ export function MyCasesPage() {
       key: 'actions',
       header: 'Quick Action',
       hideable: false,
-      render: (r) => (
-        <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-          <a
-            href={`tel:+91${r.mobile_number}`}
-            aria-label={`Call ${r.customer_name}`}
-            className="focus-ring p-1.5 rounded-[6px] border border-[var(--border-default)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
-          >
-            <Phone className="w-3.5 h-3.5" aria-hidden="true" />
-          </a>
-          <a
-            href={`https://wa.me/91${r.mobile_number}`}
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label={`WhatsApp ${r.customer_name}`}
-            className="focus-ring p-1.5 rounded-[6px] border border-[var(--border-default)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
-          >
-            <Send className="w-3.5 h-3.5" aria-hidden="true" />
-          </a>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => updateParams({ caseId: String(r.id) }, false)}
-            iconLeft={<MessageSquarePlus className="w-3.5 h-3.5" />}
-          >
-            Feedback
-          </Button>
-        </div>
-      ),
+      render: (r) => {
+        const canTransfer =
+          r.case_status === 'ACTIVE' && !r.is_locked && r.settlement_status !== 'CONFIRMED_SETTLED';
+        return (
+          <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => setDialCase(r)}
+              iconLeft={<PhoneCall className="w-3.5 h-3.5" />}
+            >
+              Reveal &amp; Dial
+            </Button>
+            {canTransfer && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() =>
+                  openTransferModalForCases([r], `${r.agreement_id} · ${r.customer_name}`)
+                }
+                iconLeft={<ArrowRightLeft className="w-3.5 h-3.5" />}
+              >
+                Transfer
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => updateParams({ caseId: String(r.id) }, false)}
+              iconLeft={<MessageSquarePlus className="w-3.5 h-3.5" />}
+            >
+              360°
+            </Button>
+          </div>
+        );
+      },
     },
   ];
 
@@ -437,6 +497,24 @@ export function MyCasesPage() {
           <Button
             variant="secondary"
             size="sm"
+            disabled={pageActiveCases.length === 0}
+            onClick={() =>
+              openTransferModalForCases(
+                selectedActiveCases.length > 0 ? selectedActiveCases : pageActiveCases,
+                selectedActiveCases.length > 0
+                  ? `${selectedActiveCases.length} selected active case(s)`
+                  : `${pageActiveCases.length} filtered active case(s) on page`
+              )
+            }
+            iconLeft={<ArrowRightLeft className="w-3.5 h-3.5" />}
+          >
+            {selectedActiveCases.length > 0
+              ? `Transfer Selected (${selectedActiveCases.length})`
+              : `Transfer Active (${pageActiveCases.length})`}
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={loadCases}
             loading={loading}
             iconLeft={<RefreshCw className="w-3.5 h-3.5" />}
@@ -446,67 +524,137 @@ export function MyCasesPage() {
         </div>
       </div>
 
-      {/* Filters */}
-      <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-        <div className="lg:col-span-2 relative">
-          <Search
-            className="w-4 h-4 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-            aria-hidden="true"
-          />
-          <input
-            aria-label="Search my cases"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="Search Agreement ID, customer, mobile…"
-            className="focus-ring w-full min-h-[38px] pl-9 pr-3 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-          />
-        </div>
+      {/* Filters & Sorting */}
+      <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-3.5 flex flex-col gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+          <div className="lg:col-span-2 relative">
+            <Search
+              className="w-4 h-4 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              aria-hidden="true"
+            />
+            <input
+              aria-label="Search my cases"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Search Agreement ID, customer, masked phone…"
+              className="focus-ring w-full min-h-[40px] pl-9 pr-3 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+            />
+          </div>
 
-        <select
-          aria-label="Filter by bucket"
-          value={bucketParam}
-          onChange={(e) => updateParams({ bucket: e.target.value || null })}
-          className="focus-ring min-h-[38px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-        >
-          <option value="">All Buckets</option>
-          {facets.buckets.map((b) => (
-            <option key={b} value={b}>
-              {b}
-            </option>
-          ))}
-        </select>
+          <select
+            aria-label="Filter by bucket"
+            value={bucketParam}
+            onChange={(e) => updateParams({ bucket: e.target.value || null })}
+            className="focus-ring min-h-[40px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+          >
+            <option value="">All Buckets</option>
+            {facets.buckets.map((b) => (
+              <option key={b} value={b}>
+                {b}
+              </option>
+            ))}
+          </select>
 
-        <select
-          aria-label="Filter by city"
-          value={cityParam}
-          onChange={(e) => updateParams({ city: e.target.value || null })}
-          className="focus-ring min-h-[38px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-        >
-          <option value="">All Cities</option>
-          {facets.cities.map((c) => (
-            <option key={c} value={c}>
-              {c}
-            </option>
-          ))}
-        </select>
+          <select
+            aria-label="Filter by city"
+            value={cityParam}
+            onChange={(e) => updateParams({ city: e.target.value || null })}
+            className="focus-ring min-h-[40px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+          >
+            <option value="">All Cities</option>
+            {facets.cities.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
 
-        <div className="flex items-center gap-2">
           <select
             aria-label="Filter by status"
             value={statusParam}
             onChange={(e) => updateParams({ case_status: e.target.value || null })}
-            className="focus-ring flex-1 min-h-[38px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+            className="focus-ring min-h-[40px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
           >
             <option value="">All Statuses</option>
             <option value="ACTIVE">Active</option>
             <option value="RELEASE_REQUESTED">Release Requested</option>
             <option value="ALREADY_PAID">Already Paid (Reassigned)</option>
           </select>
-          {hasFilters && (
-            <Button variant="ghost" size="sm" onClick={resetFilters} aria-label="Reset filters" iconLeft={<Filter className="w-3.5 h-3.5" />} />
-          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-center">
+          <select
+            aria-label="Filter by feedback"
+            value={stdFbParam}
+            onChange={(e) => updateParams({ standard_feedback: e.target.value || null })}
+            className="focus-ring min-h-[40px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+          >
+            <option value="">All Feedback</option>
+            <option value="NEVER_CALLED">Never Called</option>
+            {fbOptions.standard_feedback_options.map((opt) => (
+              <option key={opt} value={opt}>
+                {opt}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filter by paid or unpaid"
+            value={paymentStateParam}
+            onChange={(e) => updateParams({ payment_state: e.target.value || null })}
+            className="focus-ring min-h-[40px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+          >
+            <option value="">Paid &amp; Unpaid (All)</option>
+            <option value="UNPAID">Unpaid Cases Only</option>
+            <option value="PAID">Paid / Settled Only</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={() => updateParams({ feedback_today: fbTodayParam === '1' ? null : '1' })}
+            className={`focus-ring min-h-[40px] px-3 py-1.5 rounded-[6px] border text-[12.5px] font-medium cursor-pointer transition-colors ${
+              fbTodayParam === '1'
+                ? 'border-[var(--brand-primary)] bg-[var(--brand-tint)] text-[var(--brand-primary)] font-semibold'
+                : 'border-[var(--border-strong)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'
+            }`}
+          >
+            {fbTodayParam === '1' ? '✓ Worked Today (IST)' : 'Worked Today (IST)'}
+          </button>
+
+          <select
+            aria-label="Sort my cases"
+            value={`${sortKey}:${sortOrder}`}
+            onChange={(e) => {
+              const [k, o] = e.target.value.split(':');
+              updateParams({ sort: k, order: o }, false);
+            }}
+            className="focus-ring min-h-[40px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+          >
+            <option value="principal_outstanding:desc">Sort: Highest POS</option>
+            <option value="last_feedback_at:desc">Sort: Latest Feedback</option>
+            <option value="last_standard_feedback:asc">Sort: Feedback Category (A–Z)</option>
+            <option value="paid_status:asc">Sort: Unpaid First</option>
+            <option value="paid_status:desc">Sort: Paid First</option>
+            <option value="emi_amount:desc">Sort: Highest EMI</option>
+            <option value="updated_at:desc">Sort: Recently Updated</option>
+          </select>
+
+          <div className="flex items-center justify-end gap-2">
+            {hasFilters && (
+              <Button variant="ghost" size="sm" onClick={resetFilters} iconLeft={<Filter className="w-3.5 h-3.5" />}>
+                Reset Filters
+              </Button>
+            )}
+          </div>
         </div>
       </div>
+
+      <FilterSummaryNote
+        summary={filterSummary}
+        activeFilterLabels={activeFilterLabels}
+        onSelectBucket={(b) => updateParams({ bucket: b === bucketParam ? null : b })}
+        onSelectCity={(c) => updateParams({ city: c === cityParam ? null : c })}
+      />
 
       <DataTable
         columns={columns}
@@ -517,8 +665,8 @@ export function MyCasesPage() {
         onRetry={loadCases}
         hasActiveFilters={hasFilters}
         onResetFilters={resetFilters}
-        emptyTitle="No cases assigned yet"
-        emptyDescription="Cases distributed to you by Management will appear here."
+        emptyTitle="No cases match these filters"
+        emptyDescription="Adjust filters or view all cases assigned to you."
         onRowClick={(r) => updateParams({ caseId: String(r.id) }, false)}
         page={page}
         perPage={perPage}
@@ -546,10 +694,15 @@ export function MyCasesPage() {
             <Button
               variant="secondary"
               size="sm"
-              onClick={openTransferModal}
+              onClick={() =>
+                openTransferModalForCases(
+                  selectedActiveCases,
+                  `${selectedActiveCases.length} selected active case(s)`
+                )
+              }
               iconLeft={<ArrowRightLeft className="w-3.5 h-3.5" />}
             >
-              Request Transfer ({selectedActiveCases.length || count})
+              Transfer ({selectedActiveCases.length || count})
             </Button>
           </>
         )}
@@ -600,28 +753,36 @@ export function MyCasesPage() {
                 </div>
               </div>
 
-              <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
-                <a
-                  href={`tel:+91${r.mobile_number}`}
-                  className="focus-ring flex-1 min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-[6px] border border-[var(--border-strong)] text-[13px] font-medium text-[var(--text-primary)] no-underline hover:bg-[var(--bg-subtle)]"
-                >
-                  <Phone className="w-3.5 h-3.5" aria-hidden="true" /> Call
-                </a>
-                <a
-                  href={`https://wa.me/91${r.mobile_number}`}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="focus-ring flex-1 min-h-[38px] inline-flex items-center justify-center gap-1.5 rounded-[6px] border border-[var(--border-strong)] text-[13px] font-medium text-[var(--text-primary)] no-underline hover:bg-[var(--bg-subtle)]"
-                >
-                  <Send className="w-3.5 h-3.5" aria-hidden="true" /> WhatsApp
-                </a>
+              <div className="flex flex-wrap items-center gap-2" onClick={(e) => e.stopPropagation()}>
                 <Button
                   variant="primary"
                   size="sm"
-                  className="flex-1"
+                  className="flex-1 min-h-[44px]"
+                  onClick={() => setDialCase(r)}
+                  iconLeft={<PhoneCall className="w-3.5 h-3.5" />}
+                >
+                  Reveal &amp; Dial
+                </Button>
+                {r.case_status === 'ACTIVE' && !r.is_locked && r.settlement_status !== 'CONFIRMED_SETTLED' && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="flex-1 min-h-[44px]"
+                    onClick={() =>
+                      openTransferModalForCases([r], `${r.agreement_id} · ${r.customer_name}`)
+                    }
+                    iconLeft={<ArrowRightLeft className="w-3.5 h-3.5" />}
+                  >
+                    Transfer
+                  </Button>
+                )}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="min-h-[44px]"
                   onClick={() => updateParams({ caseId: String(r.id) }, false)}
                 >
-                  Details
+                  360°
                 </Button>
               </div>
             </div>
@@ -714,85 +875,31 @@ export function MyCasesPage() {
         </div>
       )}
 
-      {/* Batch Request Transfer Modal */}
-      {transferModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true">
-          <div className="fixed inset-0 bg-slate-950/50" onClick={() => !submittingTransfer && setTransferModalOpen(false)} />
-          <form
-            onSubmit={handleBatchTransferSubmit}
-            style={{ boxShadow: 'var(--shadow-overlay)' }}
-            className="relative z-10 w-full max-w-[500px] bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[12px] overflow-hidden"
-          >
-            <div className="px-5 py-4 border-b border-[var(--border-default)] flex items-center justify-between">
-              <h3 className="text-[16px] font-semibold m-0">
-                Request Transfer ({selectedActiveCases.length} ACTIVE case{selectedActiveCases.length === 1 ? '' : 's'})
-              </h3>
-              <button
-                type="button"
-                onClick={() => setTransferModalOpen(false)}
-                className="p-1 rounded hover:bg-[var(--bg-subtle)] cursor-pointer"
-                aria-label="Close"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-5 flex flex-col gap-3.5">
-              <div className="text-[12px] text-[var(--text-muted)]">
-                Only active colleagues authorized for all selected cases&apos; clients can receive this batch.
-              </div>
-              {eligibleRecipients.length === 0 ? (
-                <div className="p-3 rounded-[6px] bg-[var(--status-warn-bg)] text-[var(--status-warn-fg)] text-[12px]">
-                  No active colleague holds client authorization for all selected cases together. Try selecting cases from a single client.
-                </div>
-              ) : (
-                <>
-                  <div className="flex flex-col gap-1.5">
-                    <label htmlFor="batch-tr-exec" className="text-[13px] font-medium text-[var(--text-secondary)]">
-                      Receiving Colleague *
-                    </label>
-                    <select
-                      id="batch-tr-exec"
-                      required
-                      value={trRecipientId}
-                      onChange={(e) => setTrRecipientId(e.target.value)}
-                      className="focus-ring min-h-[40px] px-3 py-2 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-                    >
-                      <option value="">Select colleague…</option>
-                      {eligibleRecipients.map((u) => (
-                        <option key={u.id} value={u.id}>
-                          {u.full_name} ({u.employee_code}) · {u.city ?? 'Any city'}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    <label htmlFor="batch-tr-reason" className="text-[13px] font-medium text-[var(--text-secondary)]">
-                      Transfer Reason *
-                    </label>
-                    <textarea
-                      id="batch-tr-reason"
-                      required
-                      rows={3}
-                      value={trReason}
-                      onChange={(e) => setTrReason(e.target.value)}
-                      placeholder="Explain territory handover or workload reason…"
-                      className="focus-ring px-3 py-2 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-                    />
-                  </div>
-                </>
-              )}
-            </div>
-            <div className="px-5 py-3.5 bg-[var(--bg-canvas)] border-t border-[var(--border-default)] flex justify-end gap-2">
-              <Button type="button" variant="secondary" onClick={() => setTransferModalOpen(false)} disabled={submittingTransfer}>
-                Cancel
-              </Button>
-              <Button type="submit" variant="primary" disabled={eligibleRecipients.length === 0} loading={submittingTransfer}>
-                Send Transfer Request
-              </Button>
-            </div>
-          </form>
-        </div>
-      )}
+      <RevealAndDialModal
+        caseRecord={dialCase}
+        onClose={() => setDialCase(null)}
+        onContactsUpdated={(updated) => {
+          setDialCase(updated);
+          void loadCases();
+        }}
+        onSaved={async () => {
+          await loadCases();
+        }}
+      />
+
+      <QuickTransferModal
+        open={Boolean(transferModalCases)}
+        onClose={() => {
+          setTransferModalCases(null);
+          setTransferContextLabel(undefined);
+        }}
+        cases={transferModalCases ?? []}
+        contextLabel={transferContextLabel}
+        onTransferred={async () => {
+          setSelectedIds([]);
+          await loadCases();
+        }}
+      />
 
       <CaseDrawer
         caseId={activeCaseId}

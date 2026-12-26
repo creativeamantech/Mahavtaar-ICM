@@ -158,10 +158,18 @@ export interface CaseRecord {
   current_owner_id: number | null;
   owner_name: string | null;
   owner_code: string | null;
+  owner_role?: RoleCode | null;
   assigned_at: string | null;
   owner_count?: number;
   first_assigned_at?: string | null;
   prior_owner_names?: string | null;
+  first_call_owner_id?: number | null;
+  first_call_owner_name?: string | null;
+  first_called_at?: string | null;
+  switched_call_count?: number;
+  zero_credit_excluded?: boolean;
+  zero_credit_reason?: string | null;
+  open_pings_count?: number;
   case_status: CaseStatus;
   settlement_status: SettlementStatus;
   is_locked: boolean;
@@ -231,7 +239,7 @@ export interface CaseFeedbackRecord {
   ref2_standard_feedback: string | null;
   ref2_non_contactable_reason: string | null;
   ref2_detailed_feedback: string | null;
-  feedback_type: 'Paid' | 'Hold' | 'Release' | null;
+  feedback_type: string | null;
   auto_release_request_id?: number | null;
   call_session_id?: number | null;
   call_duration_seconds?: number | null;
@@ -292,6 +300,7 @@ export interface CaseDetailResponse {
   settlement?: CaseSettlementRecord | null;
   reassignment_history?: PaidCaseReassignmentRecord[];
   emi_analytics?: CaseEmiAnalytics;
+  management_pings?: ManagementPingRecord[];
 }
 
 export interface ImportBatchRecord {
@@ -362,6 +371,64 @@ export interface AuditEntry {
   created_at: string;
 }
 
+export interface BucketBifurcationItem {
+  bucket: string;
+  count: number;
+  pos: string;
+  paid_count: number;
+  unpaid_count: number;
+  cities: Array<{ city: string; count: number; pos: string }>;
+}
+
+export interface FilterSummaryMeta {
+  total_cases: number;
+  total_pos: string;
+  paid_cases: number;
+  paid_pos: string;
+  unpaid_cases: number;
+  unpaid_pos: string;
+  assigned_cases: number;
+  assigned_pos: string;
+  unassigned_cases: number;
+  unassigned_pos: string;
+  feedback_today_cases: number;
+  by_bucket: BucketBifurcationItem[];
+  by_city: Array<{ city: string; count: number; pos: string }>;
+  by_feedback: Array<{ label: string; count: number; pos: string }>;
+}
+
+export type CustomFeedbackOptionCategory =
+  | 'STANDARD_FEEDBACK'
+  | 'NON_CONTACTABLE_REASON'
+  | 'FEEDBACK_TYPE';
+
+export interface CustomFeedbackOptionRecord {
+  id: number;
+  organization_id: number;
+  category: CustomFeedbackOptionCategory;
+  label: string;
+  is_active: boolean;
+  created_by: number;
+  created_by_name?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FeedbackOptionsPayload {
+  availability_options: string[];
+  standard_feedback_options: string[];
+  non_contactable_reasons: string[];
+  feedback_type_options: string[];
+  defaults: {
+    availability_options: string[];
+    standard_feedback_options: string[];
+    non_contactable_reasons: string[];
+    feedback_type_options: string[];
+  };
+  custom_options: CustomFeedbackOptionRecord[];
+  can_manage: boolean;
+}
+
 export interface ApiMeta {
   page: number;
   per_page: number;
@@ -370,6 +437,7 @@ export interface ApiMeta {
   skipped_paid_count?: number;
   skipped_paid_pos?: string;
   unread_count?: number;
+  filter_summary?: FilterSummaryMeta;
 }
 
 export interface ApiErrorPayload {
@@ -1254,6 +1322,7 @@ export interface ManagementDashboardResponse {
       total_pos: string;
     }>;
   };
+  city_pipeline?: CityPipelineRow[];
   reconciliation: ReconciliationSummary;
   banking_summary: BankingResolutionSummary;
   active_targets: MonthlyTargetRecord[];
@@ -1264,6 +1333,31 @@ export interface ManagementDashboardResponse {
   feedback_analytics?: FeedbackAnalyticsBundle;
   bucket_matrix?: BucketMatrixRow[];
   generated_at_utc: string;
+}
+
+export interface CityPipelineExecutiveRow {
+  user_id: number;
+  full_name: string;
+  employee_code: string;
+  role: RoleCode;
+  case_count: number;
+  pos: string;
+  first_call_cases: number;
+  switched_call_cases: number;
+}
+
+export interface CityPipelineRow {
+  city: string;
+  total_cases: number;
+  total_pos: string;
+  assigned_cases: number;
+  assigned_pos: string;
+  unassigned_cases: number;
+  unassigned_pos: string;
+  ready_pool_cases: number;
+  ready_pool_pos: string;
+  switched_call_cases: number;
+  executives: CityPipelineExecutiveRow[];
 }
 
 export interface BucketCityMatrixRow {
@@ -1861,7 +1955,7 @@ export interface BulkQuickAssignActionResponse {
   batch_id?: number;
 }
 
-export type ReleaseHubTab = 'PAID' | 'HOLD' | 'RELEASE' | 'READY';
+export type ReleaseHubTab = 'PAID' | 'HOLD' | 'RELEASE' | 'READY' | 'NO_WORK_PAID';
 
 export interface ReleaseHubItem {
   case_id: number;
@@ -1879,6 +1973,8 @@ export interface ReleaseHubItem {
   case_status: CaseStatus;
   settlement_status: SettlementStatus;
   is_locked: boolean;
+  zero_credit_excluded?: boolean;
+  zero_credit_reason?: string | null;
   current_owner_id: number | null;
   current_owner_name: string | null;
   current_owner_code: string | null;
@@ -1930,6 +2026,8 @@ export interface ReleaseHubResponse {
       count: number;
       pos: string;
     }>;
+    no_work_count?: number;
+    no_work_pos?: string;
   };
   facets: {
     buckets: string[];
@@ -1994,6 +2092,36 @@ export interface WorkModeResponse {
   };
 }
 
+export type ManagementPingCategory =
+  | 'NEED_GUIDANCE'
+  | 'CUSTOMER_ESCALATION'
+  | 'DISPUTE_OR_SETTLEMENT'
+  | 'NUMBER_ISSUE'
+  | 'OTHER';
+
+export interface ManagementPingRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  case_id: number;
+  agreement_id: string;
+  from_user_id: number;
+  from_user_name?: string;
+  from_employee_code?: string;
+  customer_name?: string;
+  city?: string;
+  bucket?: string;
+  principal_outstanding?: string;
+  category: ManagementPingCategory;
+  note: string;
+  status: 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED';
+  resolved_by: number | null;
+  resolved_by_name?: string | null;
+  resolution_note: string | null;
+  resolved_at: string | null;
+  created_at: string;
+}
+
 export interface WorkActivityMonitorRow {
   user_id: number;
   full_name: string;
@@ -2010,6 +2138,72 @@ export interface WorkActivityMonitorRow {
   last_feedback_at: string | null;
   avg_call_duration_seconds: number | null;
   avg_feedback_gap_seconds: number | null;
+  active_case?: {
+    case_id: number;
+    agreement_id: string;
+    customer_name: string;
+    city: string;
+    bucket: string;
+    principal_outstanding: string;
+    opened_at: string;
+  } | null;
+  active_call?: {
+    session_id: number;
+    case_id: number;
+    agreement_id: string;
+    customer_name: string;
+    slot: 'MAIN' | 'REF1' | 'REF2' | 'ALT';
+    started_at: string;
+    elapsed_seconds: number;
+  } | null;
+  open_pings_count?: number;
+}
+
+export interface MovementTimelineItem {
+  id: string;
+  event_type: string;
+  actor_name: string;
+  case_id: number | null;
+  agreement_id: string | null;
+  summary: string;
+  created_at: string;
+}
+
+export interface WorkActivityMonitorResponse {
+  executives: WorkActivityMonitorRow[];
+  open_pings: ManagementPingRecord[];
+  movement_timeline: MovementTimelineItem[];
+}
+
+export interface BulkDirectReassignResponse {
+  dry_run: boolean;
+  target_executive: {
+    id: number;
+    full_name: string;
+    employee_code: string;
+    role: RoleCode;
+  };
+  eligible_count: number;
+  eligible_pos: string;
+  eligible_case_ids: number[];
+  skipped_count: number;
+  skipped_reasons: Record<string, number>;
+  affected_prior_owners_count: number;
+  reassigned_count?: number;
+  transfer_request_id?: number;
+}
+
+export interface BulkMarkZeroCreditResponse {
+  dry_run: boolean;
+  eligible_count: number;
+  eligible_pos: string;
+  eligible_case_ids: number[];
+  skipped_count: number;
+  skipped_reasons: Record<string, number>;
+  affected_owners_count: number;
+  zero_credit_guarantee: boolean;
+  closed_count?: number;
+  closed_release_requests_count?: number;
 }
 
 export interface MasterPivotResponse {

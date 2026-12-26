@@ -1423,9 +1423,18 @@ async function main() {
     const created = search.json.data.find((c) => c.agreement_id === agrId);
     assert.ok(created, 'Imported REF case must exist');
     assert.equal(created.ref1_name, 'Suresh Deshpande');
-    assert.equal(created.ref1_mobile, '9820011224');
+    assert.equal(created.ref1_mobile, 'XXXXXX1224');
     assert.equal(created.ref2_mobile, null);
     fbCaseId = created.id;
+
+    // Explicit reveal-phone on REF1 exposes the full 10-digit mobile for calling
+    const ref1Rev = await api(`/cases/${fbCaseId}/reveal-phone`, {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ slot: 'REF1' }),
+    });
+    assert.equal(ref1Rev.status, 201);
+    assert.equal(ref1Rev.json.data.phone_number, '9820011224');
 
     // Invalid 10-digit REF 2 mobile must reject with 422
     const badPatch = await api(`/cases/${fbCaseId}/contacts`, {
@@ -2242,6 +2251,490 @@ async function main() {
         'Direct reassignment must appear in /transfers with MANAGEMENT_DIRECT_REASSIGN request_kind'
       );
     }
+  });
+
+  // -------------------------------------------------------------------------
+  // 11. PHASE 10 REGRESSION TESTS (Per-Slot Feedback, Pings, Bulk Reassign, Zero-Credit Audit, Batch Targets)
+  // -------------------------------------------------------------------------
+  console.log('11. Phase 10 Operational Upgrades');
+  await test('Phase10', 'WF-11', 'Independent 3-number slot feedback (MAIN vs REF1 vs REF2) never cross-overwrites', async () => {
+    const myQueue = await api('/telecalling/queue?per_page=10', { headers: empHeaders });
+    assert.equal(myQueue.status, 200);
+    const target = myQueue.json.data.rows[0];
+    assert.ok(target, 'Need an assigned telecalling case');
+
+    // 1. Submit MAIN feedback
+    const mainRes = await api(`/cases/${target.id}/feedback`, {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({
+        dialed_slot: 'MAIN',
+        availability: 'Yes',
+        standard_feedback: 'PTP',
+        detailed_feedback: 'Customer promised EMI tomorrow via UPI.',
+        feedback_type: 'Hold',
+      }),
+    });
+    assert.equal(mainRes.status, 201);
+    assert.equal(mainRes.json.data.dialed_slot, 'MAIN');
+
+    // 2. Submit REF1 feedback independently
+    const ref1Res = await api(`/cases/${target.id}/feedback`, {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({
+        dialed_slot: 'REF1',
+        ref1_availability: 'Third Party',
+        ref1_standard_feedback: 'CB',
+        ref1_detailed_feedback: 'Brother confirmed callback after 6 PM.',
+      }),
+    });
+    assert.equal(ref1Res.status, 201);
+    assert.equal(ref1Res.json.data.dialed_slot, 'REF1');
+
+    // Verify MAIN remained PTP while REF1 became CB
+    const afterRef1 = await api(`/cases/${target.id}`, { headers: empHeaders });
+    assert.equal(afterRef1.status, 200);
+    assert.equal(afterRef1.json.data.case.last_standard_feedback, 'PTP', 'REF1 feedback must NOT overwrite MAIN standard feedback');
+    assert.equal(afterRef1.json.data.case.last_ref1_standard_feedback, 'CB');
+    assert.ok(afterRef1.json.data.case.first_call_owner_id, 'first_call_owner_id must be stamped on call feedback');
+
+    // 3. Submit REF2 feedback independently
+    const ref2Res = await api(`/cases/${target.id}/feedback`, {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({
+        dialed_slot: 'REF2',
+        ref2_availability: 'No',
+        ref2_standard_feedback: 'Non Contactable',
+        ref2_non_contactable_reason: 'Switch off',
+        ref2_detailed_feedback: 'REF2 phone switched off during morning check.',
+      }),
+    });
+    assert.equal(ref2Res.status, 201);
+    assert.equal(ref2Res.json.data.dialed_slot, 'REF2');
+
+    const afterRef2 = await api(`/cases/${target.id}`, { headers: empHeaders });
+    assert.equal(afterRef2.json.data.case.last_standard_feedback, 'PTP', 'REF2 must NOT overwrite MAIN');
+    assert.equal(afterRef2.json.data.case.last_ref1_standard_feedback, 'CB', 'REF2 must NOT overwrite REF1');
+    assert.equal(afterRef2.json.data.case.last_ref2_standard_feedback, 'Non Contactable');
+    assert.equal(afterRef2.json.data.case.last_ref2_non_contactable_reason, 'Switch off');
+  });
+
+  await test('Phase10', 'WF-12', 'Employee Ping Management + Active Case Monitor + Resolution', async () => {
+    const myQueue = await api('/telecalling/queue?per_page=5', { headers: empHeaders });
+    const c = myQueue.json.data.rows[0];
+    assert.ok(c);
+
+    // Track active case inside work-mode
+    const wmRes = await api('/work-mode', {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({ state: 'WORKING', reason: 'Dialing top POS case', active_case_id: c.id }),
+    });
+    assert.equal(wmRes.status, 200);
+
+    // Send Ping to Management
+    const pingRes = await api(`/cases/${c.id}/ping-management`, {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({
+        category: 'PAID_VERIFICATION',
+        note: 'Customer claims EMI cleared yesterday, please check UTR.',
+      }),
+    });
+    assert.equal(pingRes.status, 201);
+    const pingId = pingRes.json.data.id;
+
+    // Live Monitor exposes active_case, open_pings, and movement_timeline
+    const monRes = await api('/work-mode/monitor', { headers: mgmtHeaders });
+    assert.equal(monRes.status, 200);
+    const empRow = monRes.json.data.executives.find((e) => e.user_id === empUser.id);
+    assert.ok(empRow);
+    assert.equal(empRow.active_case?.case_id, c.id);
+    assert.ok((monRes.json.data.open_pings ?? []).some((p) => p.id === pingId), 'Open ping must show in live monitor');
+    assert.ok(Array.isArray(monRes.json.data.movement_timeline) && monRes.json.data.movement_timeline.length > 0);
+
+    // Management resolves ping
+    const resPing = await api(`/management-pings/${pingId}/resolve`, {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ status: 'RESOLVED', resolution_note: 'Verified in bank statement — pending.' }),
+    });
+    assert.equal(resPing.status, 200);
+    assert.equal(resPing.json.data.status, 'RESOLVED');
+
+    // Employee cannot resolve pings
+    const empResolveDenied = await api(`/management-pings/${pingId}/resolve`, {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({ status: 'RESOLVED' }),
+    });
+    assert.equal(empResolveDenied.status, 403);
+  });
+
+  await test('Phase10', 'WF-13', 'Management optional ownership + City x Bucket x Feedback bulk direct reassign + City Pipeline', async () => {
+    const facetsRes = await api('/cases/facets', { headers: mgmtHeaders });
+    assert.equal(facetsRes.status, 200);
+    assert.ok(Array.isArray(facetsRes.json.data.management_owners) && facetsRes.json.data.management_owners.length >= 1);
+    const mgmtOwner = facetsRes.json.data.management_owners[0];
+
+    const poolCases = await api('/cases?assignment_state=UNASSIGNED&per_page=10', { headers: mgmtHeaders });
+    const sampleUnassigned = poolCases.json.data.find((c) => c.case_status === 'UNASSIGNED' && !c.is_locked);
+    if (sampleUnassigned) {
+      const qaMgmt = await api('/cases/bulk-quick-assign', {
+        method: 'POST',
+        headers: mgmtHeaders,
+        body: JSON.stringify({
+          case_ids: [sampleUnassigned.id],
+          target_executive_id: mgmtOwner.id,
+          override_capacity: true,
+          reason: 'Optional Management test allocation',
+        }),
+      });
+      assert.equal(qaMgmt.status, 200);
+      assert.equal(qaMgmt.json.data.assigned_count, 1);
+
+      // Now bulk-direct-reassign that case from Management to an Employee using dry_run + commit
+      const targetEmp = activeEmps.find((e) => e.authorized_clients?.some((cl) => cl.id === sampleUnassigned.client_id));
+      if (targetEmp) {
+        const dryRes = await api('/cases/bulk-direct-reassign', {
+          method: 'POST',
+          headers: mgmtHeaders,
+          body: JSON.stringify({
+            dry_run: true,
+            case_ids: [sampleUnassigned.id],
+            target_executive_id: targetEmp.id,
+          }),
+        });
+        assert.equal(dryRes.status, 200);
+        assert.equal(dryRes.json.data.eligible_count, 1);
+
+        const commitRes = await api('/cases/bulk-direct-reassign', {
+          method: 'POST',
+          headers: mgmtHeaders,
+          body: JSON.stringify({
+            dry_run: false,
+            case_ids: [sampleUnassigned.id],
+            target_executive_id: targetEmp.id,
+            reason: 'Move from Management test back to field executive',
+          }),
+        });
+        assert.equal(commitRes.status, 200);
+        assert.equal(commitRes.json.data.reassigned_count, 1);
+      }
+    }
+
+    const dashMgmt = await api('/dashboard/management', { headers: mgmtHeaders });
+    assert.equal(dashMgmt.status, 200);
+    assert.ok(Array.isArray(dashMgmt.json.data.city_pipeline), 'Management dashboard must expose city_pipeline breakdown');
+  });
+
+  await test('Phase10', 'WF-14', 'Admin Zero-Credit Paid Audit for NO / Non Contactable enforces 0 executive credit', async () => {
+    const hubRes = await api('/releases/hub?tab=NO_WORK_PAID', { headers: mgmtHeaders });
+    assert.equal(hubRes.status, 200);
+    assert.ok(hubRes.json.data.summary.no_work_count >= 0);
+
+    // Pick an unlocked ACTIVE Non Contactable case (or create one on an unassigned/assigned case without PAID tx)
+    const activeRes = await api('/cases?case_status=ACTIVE&per_page=50', { headers: mgmtHeaders });
+    const candidate = activeRes.json.data.find(
+      (c) => !c.is_locked && c.settlement_status !== 'CONFIRMED_SETTLED' && c.case_status === 'ACTIVE' && c.current_owner_id !== empUser.id
+    );
+    if (candidate) {
+      const dryAudit = await api('/cases/bulk-mark-already-paid-zero-credit', {
+        method: 'POST',
+        headers: mgmtHeaders,
+        body: JSON.stringify({
+          dry_run: true,
+          case_ids: [candidate.id],
+        }),
+      });
+      assert.equal(dryAudit.status, 200);
+
+      if (dryAudit.json.data.eligible_count === 1) {
+        const execAudit = await api('/cases/bulk-mark-already-paid-zero-credit', {
+          method: 'POST',
+          headers: mgmtHeaders,
+          body: JSON.stringify({
+            dry_run: false,
+            case_ids: [candidate.id],
+            reason: 'Admin verification: customer paid before executive contact (0 credit)',
+          }),
+        });
+        assert.equal(execAudit.status, 200);
+        assert.equal(execAudit.json.data.closed_count, 1);
+
+        const verifyCase = await api(`/cases/${candidate.id}`, { headers: mgmtHeaders });
+        assert.equal(verifyCase.status, 200);
+        assert.equal(verifyCase.json.data.case.case_status, 'ALREADY_PAID');
+        assert.equal(verifyCase.json.data.case.zero_credit_excluded, true);
+        assert.equal(verifyCase.json.data.emi_analytics.qualifies_team_paid, false, 'Zero-credit excluded case must give 0 team paid credit');
+      }
+    }
+  });
+
+  await test('Phase10', 'WF-15', 'Batch target creation with custom end_date and percentage', async () => {
+    const today = new Date();
+    const ym = `${today.getUTCFullYear()}-${String(today.getUTCMonth() + 1).padStart(2, '0')}`;
+    const start = `${ym}-01`;
+    const end = `${ym}-28`;
+    const batchRes = await api('/targets/batch', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({
+        targets: [
+          {
+            target_name: 'Phase 10 Batch Sprint Target',
+            target_month: ym,
+            target_percentage: 22.5,
+            start_date: start,
+            end_date: end,
+            bucket_code: '60',
+            target_scope: 'MAIN',
+          },
+        ],
+      }),
+    });
+    assert.equal(batchRes.status, 201);
+    assert.equal(batchRes.json.data.created_count, 1);
+    assert.equal(batchRes.json.data.targets[0].end_date, end);
+  });
+
+  await test('Privacy', 'WF-16', 'Strict phone masking across all roles and surfaces until explicit Reveal-to-Dial, then re-mask on feedback', async () => {
+    const [mgmtCases, empQueue, empDash, hubRes, eligRes, searchRes, paidList] = await Promise.all([
+      api('/cases?per_page=10', { headers: mgmtHeaders }),
+      api('/telecalling/queue?per_page=10', { headers: empHeaders }),
+      api('/dashboard/employee', { headers: empHeaders }),
+      api('/releases/hub?tab=RELEASE&per_page=10', { headers: mgmtHeaders }),
+      api('/reassign-paid-cases/eligible?per_page=10', { headers: mgmtHeaders }),
+      api('/search?q=Pune', { headers: mgmtHeaders }),
+      api('/payments?queue=PAID&per_page=5', { headers: mgmtHeaders }),
+    ]);
+
+    assert.equal(mgmtCases.status, 200);
+    assert.ok(mgmtCases.json.data.length > 0);
+    for (const c of mgmtCases.json.data) {
+      assert.ok(String(c.mobile_number).includes('X'), `Management /cases mobile must be masked, got ${c.mobile_number}`);
+      if (c.ref1_mobile) assert.ok(String(c.ref1_mobile).includes('X'), `Management /cases ref1_mobile must be masked`);
+      if (c.ref2_mobile) assert.ok(String(c.ref2_mobile).includes('X'), `Management /cases ref2_mobile must be masked`);
+    }
+
+    assert.equal(empQueue.status, 200);
+    const target = empQueue.json.data.rows.find((c) => c.case_status === 'ACTIVE' && !c.is_locked);
+    assert.ok(target, 'Need an active unlocked case assigned to employee');
+    assert.ok(String(target.mobile_number).includes('X'));
+
+    if (empDash.json.data.ptp_followups?.items?.length > 0) {
+      for (const item of empDash.json.data.ptp_followups.items) {
+        assert.ok(String(item.mobile_number).includes('X'), 'Employee dashboard PTP items must keep mobile masked');
+      }
+    }
+    if (hubRes.json.data.rows?.length > 0) {
+      for (const item of hubRes.json.data.rows) {
+        assert.ok(String(item.mobile_number).includes('X'), 'Release hub mobile must be masked');
+      }
+    }
+    if (eligRes.json.data?.length > 0) {
+      for (const item of eligRes.json.data) {
+        assert.ok(String(item.mobile_number).includes('X'), 'Reassign-paid eligible mobile must be masked');
+      }
+    }
+    if (searchRes.json.data?.length > 0) {
+      for (const item of searchRes.json.data) {
+        assert.ok(String(item.mobile_number).includes('X'), 'Global search mobile must be masked');
+      }
+    }
+    if (paidList.json.data?.length > 0) {
+      const payDet = await api(`/payments/${paidList.json.data[0].id}`, { headers: mgmtHeaders });
+      assert.equal(payDet.status, 200);
+      if (payDet.json.data.case_info?.mobile_number) {
+        assert.ok(String(payDet.json.data.case_info.mobile_number).includes('X'), 'Payment detail case mobile must be masked');
+      }
+    }
+
+    // Management GET /cases/:id must also mask before reveal
+    const mgmtDetBefore = await api(`/cases/${target.id}`, { headers: mgmtHeaders });
+    assert.equal(mgmtDetBefore.status, 200);
+    assert.ok(String(mgmtDetBefore.json.data.case.mobile_number).includes('X'), 'Management detail mobile must stay masked until reveal');
+
+    // Reveal MAIN slot -> unmasked during active call session
+    const rev = await api(`/cases/${target.id}/reveal-phone`, {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({ slot: 'MAIN' }),
+    });
+    assert.equal(rev.status, 201);
+    assert.ok(/^\d{10}$/.test(rev.json.data.phone_number));
+
+    const detWhileOpen = await api(`/cases/${target.id}`, { headers: empHeaders });
+    assert.equal(detWhileOpen.status, 200);
+    assert.equal(detWhileOpen.json.data.case.mobile_number, rev.json.data.phone_number);
+    assert.ok((detWhileOpen.json.data.case.revealed_slots ?? []).includes('MAIN'));
+    if (detWhileOpen.json.data.case.ref1_mobile) {
+      assert.ok(String(detWhileOpen.json.data.case.ref1_mobile).includes('X'), 'Unrevealed REF1 slot must stay masked');
+    }
+
+    // Submit feedback on MAIN -> session closes -> GET /cases/:id re-masks immediately
+    const fb = await api(`/cases/${target.id}/feedback`, {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({
+        dialed_slot: 'MAIN',
+        availability: 'Yes',
+        standard_feedback: 'CB',
+        detailed_feedback: 'WF-16 strict privacy re-mask test call completed.',
+        feedback_type: 'Hold',
+      }),
+    });
+    assert.equal(fb.status, 201);
+
+    const detAfterClose = await api(`/cases/${target.id}`, { headers: empHeaders });
+    assert.equal(detAfterClose.status, 200);
+    assert.ok(String(detAfterClose.json.data.case.mobile_number).includes('X'), 'Mobile must re-mask immediately after feedback closes session');
+    assert.equal((detAfterClose.json.data.case.revealed_slots ?? []).length, 0);
+  });
+
+  await test('FeedbackTaxonomy', 'WF-17', 'Official Feedback Taxonomy defaults & Management-only Custom Feedback Options CRUD', async () => {
+    const optsRes = await api('/feedback-options', { headers: empHeaders });
+    assert.equal(optsRes.status, 200);
+    const d = optsRes.json.data;
+    assert.equal(d.defaults.availability_options.length, 3);
+    assert.equal(d.defaults.standard_feedback_options.length, 15);
+    assert.equal(d.defaults.non_contactable_reasons.length, 9);
+    assert.equal(d.defaults.feedback_type_options.length, 3);
+    assert.equal(d.can_manage, false);
+
+    // Employee blocked from creating or updating custom options
+    const empCreate = await api('/feedback-options', {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({ category: 'STANDARD_FEEDBACK', label: 'Emp Unauthorized Option' }),
+    });
+    assert.equal(empCreate.status, 403);
+
+    const customLabel = `QA Field PTP ${String(Date.now()).slice(-4)}`;
+    const mgmtCreate = await api('/feedback-options', {
+      method: 'POST',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ category: 'STANDARD_FEEDBACK', label: customLabel }),
+    });
+    assert.equal(mgmtCreate.status, 201, `Custom option create failed: ${mgmtCreate.text}`);
+    const optId = mgmtCreate.json.data.id;
+
+    const afterCreate = await api('/feedback-options', { headers: empHeaders });
+    assert.ok(afterCreate.json.data.standard_feedback_options.includes(customLabel));
+
+    // Employee blocked from patching custom option
+    const empPatch = await api(`/feedback-options/${optId}`, {
+      method: 'PATCH',
+      headers: empHeaders,
+      body: JSON.stringify({ is_active: false }),
+    });
+    assert.equal(empPatch.status, 403);
+
+    // Employee logs feedback using the newly added custom option
+    const empQueue = await api('/telecalling/queue?per_page=5', { headers: empHeaders });
+    const c = empQueue.json.data.rows[0];
+    assert.ok(c);
+    const customFb = await api(`/cases/${c.id}/feedback`, {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({
+        dialed_slot: 'MAIN',
+        availability: 'Yes',
+        standard_feedback: customLabel,
+        detailed_feedback: 'Logged using Management custom option.',
+        feedback_type: 'Hold',
+      }),
+    });
+    assert.equal(customFb.status, 201, `Custom option feedback failed: ${customFb.text}`);
+    assert.equal(customFb.json.data.standard_feedback, customLabel);
+
+    // Management disables custom option
+    const disableRes = await api(`/feedback-options/${optId}`, {
+      method: 'PATCH',
+      headers: mgmtHeaders,
+      body: JSON.stringify({ is_active: false }),
+    });
+    assert.equal(disableRes.status, 200);
+    assert.equal(disableRes.json.data.is_active, false);
+
+    const afterDisable = await api('/feedback-options', { headers: mgmtHeaders });
+    assert.ok(!afterDisable.json.data.standard_feedback_options.includes(customLabel));
+  });
+
+  await test('Filters & Summary', 'WF-18', 'Feedback today filter, payment_state filter, feedback/paid sorts & live filter_summary reconciliation', async () => {
+    const [empTodayCases, mgmtUnpaidCases, tqSorted] = await Promise.all([
+      api('/cases?feedback_today=1&payment_state=UNPAID&sort=last_standard_feedback&order=asc&per_page=50', { headers: empHeaders }),
+      api('/cases?feedback_today=1&sort=last_feedback_at&order=desc&per_page=50', { headers: mgmtHeaders }),
+      api('/telecalling/queue?feedback_today=1&sort=paid_status&order=desc&per_page=30', { headers: empHeaders }),
+    ]);
+
+    assert.equal(empTodayCases.status, 200);
+    assert.equal(mgmtUnpaidCases.status, 200);
+    assert.equal(tqSorted.status, 200);
+
+    for (const resp of [empTodayCases, mgmtUnpaidCases, tqSorted]) {
+      const fs = resp.json.meta.filter_summary;
+      assert.ok(fs, 'Expected meta.filter_summary');
+      assert.equal(fs.total_cases, resp.json.meta.total);
+      assert.equal(fs.total_pos, resp.json.meta.total_pos);
+      const bSum = fs.by_bucket.reduce((acc, b) => acc + b.count, 0);
+      assert.equal(bSum, fs.total_cases, 'filter_summary.by_bucket must sum to total_cases');
+      for (const b of fs.by_bucket) {
+        const cSum = b.cities.reduce((acc, c) => acc + c.count, 0);
+        assert.equal(cSum, b.count, `Nested cities for ${b.bucket} must sum to bucket count`);
+      }
+    }
+
+    assert.ok(empTodayCases.json.data.length >= 1, 'Expected >=1 feedback-today unpaid case from WF-16/WF-17');
+    assert.equal(empTodayCases.json.meta.filter_summary.paid_cases, 0, 'UNPAID filter must return 0 paid cases');
+    assert.equal(empTodayCases.json.meta.filter_summary.feedback_today_cases, empTodayCases.json.meta.total);
+    assert.ok(
+      empTodayCases.json.data.every((c) => c.case_status !== 'ALREADY_PAID' && c.settlement_status !== 'CONFIRMED_SETTLED')
+    );
+  });
+
+  await test('Peer Transfer', 'WF-19', 'Employee peer transfer initiation from filtered cases & recipient scoping', async () => {
+    const [recRes, empCasesRes] = await Promise.all([
+      api('/transfers/recipients', { headers: empHeaders }),
+      api('/cases?payment_state=UNPAID&per_page=50', { headers: empHeaders }),
+    ]);
+    assert.equal(recRes.status, 200);
+    assert.equal(empCasesRes.status, 200);
+    assert.ok(Array.isArray(recRes.json.data) && recRes.json.data.length >= 1, 'Employee must see active peer recipients');
+
+    const activeCase = empCasesRes.json.data.find((c) => c.case_status === 'ACTIVE' && !c.is_locked);
+    assert.ok(activeCase, 'Need an active unlocked unpaid case for peer transfer');
+    const peer = recRes.json.data.find(
+      (r) => r.id !== empUser.id && (!Array.isArray(r.authorized_client_ids) || r.authorized_client_ids.includes(activeCase.client_id))
+    );
+    if (!peer) return;
+
+    const createTr = await api('/transfers', {
+      method: 'POST',
+      headers: { ...empHeaders, 'Idempotency-Key': `wf19-tr-${Date.now()}` },
+      body: JSON.stringify({
+        receiving_user_id: peer.id,
+        case_ids: [activeCase.id],
+        reason: 'WF-19 filtered unpaid case handover test',
+      }),
+    });
+    assert.equal(createTr.status, 201, `Peer transfer create failed: ${createTr.text}`);
+    assert.equal(createTr.json.data.status, 'PENDING_RECIPIENT');
+    const trId = createTr.json.data.id;
+
+    const trList = await api('/transfers?scope=outgoing&per_page=20', { headers: empHeaders });
+    assert.equal(trList.status, 200);
+    assert.ok(trList.json.data.some((t) => t.id === trId));
+
+    // Cleanly cancel so employee portfolio remains stable
+    const cancelRes = await api(`/transfers/${trId}/cancel`, {
+      method: 'POST',
+      headers: empHeaders,
+      body: JSON.stringify({ reason: 'Cleanup after WF-19 verification' }),
+    });
+    assert.equal(cancelRes.status, 200);
   });
 
   const passed = results.filter((r) => r.status === 'PASS').length;

@@ -2,6 +2,7 @@ import { paiseToDecimal, toPaise } from './allocationEngine';
 import {
   IDFC_DEFAULT_BUCKETS,
   inferStateFromCity,
+  maskPhoneNumber,
   normalizeBucketCode,
   store,
   sumDecimalStrings,
@@ -464,18 +465,20 @@ export function evaluateCaseEmiAnalytics(
   const isForeclosed = fcPaise > 0n && totalPaidPaise >= fcPaise;
 
   const qualifiesMainPaid =
-    fullEmisPaid >= rule.main_min_emis ||
-    (rule.main_allows_pos_clear && isPosCleared) ||
-    (rule.settlement_counts_for_main && isSettled) ||
-    (rule.foreclosure_counts_for_main && isForeclosed);
+    !caseRec.zero_credit_excluded &&
+    (fullEmisPaid >= rule.main_min_emis ||
+      (rule.main_allows_pos_clear && isPosCleared) ||
+      (rule.settlement_counts_for_main && isSettled) ||
+      (rule.foreclosure_counts_for_main && isForeclosed));
 
   const qualifiesTeamPaid =
-    fullEmisPaid >= rule.team_min_emis ||
-    (rule.team_allows_pos_clear && isPosCleared) ||
-    (rule.settlement_counts_for_team && isSettled) ||
-    (rule.foreclosure_counts_for_team && isForeclosed);
+    !caseRec.zero_credit_excluded &&
+    (fullEmisPaid >= rule.team_min_emis ||
+      (rule.team_allows_pos_clear && isPosCleared) ||
+      (rule.settlement_counts_for_team && isSettled) ||
+      (rule.foreclosure_counts_for_team && isForeclosed));
 
-  const rbAllowed = !(rule.rollback_excludes_settlement && isSettled);
+  const rbAllowed = !caseRec.zero_credit_excluded && !(rule.rollback_excludes_settlement && isSettled);
   const qualifiesMainRollback =
     rbAllowed &&
     (fullEmisPaid >= rule.rollback_min_emis ||
@@ -2262,6 +2265,126 @@ export function buildManagementDashboard(
     authorizedClientIds
   );
 
+  // City x Executive x Unassigned Pipeline + Call-Switch Attribution
+  const feedbackCallersByCase = new Map<number, Set<number>>();
+  for (const f of store.feedback) {
+    if (f.organization_id !== orgId) continue;
+    const set = feedbackCallersByCase.get(f.case_id) ?? new Set<number>();
+    set.add(f.user_id);
+    feedbackCallersByCase.set(f.case_id, set);
+  }
+  const ownerCountByCase = new Map<number, number>();
+  for (const oh of store.ownershipHistory) {
+    if (oh.organization_id !== orgId) continue;
+    ownerCountByCase.set(oh.case_id, (ownerCountByCase.get(oh.case_id) ?? 0) + 1);
+  }
+
+  interface CityExecAcc {
+    user_id: number;
+    case_count: number;
+    pos: bigint;
+    first_call_cases: number;
+    switched_call_cases: number;
+  }
+  interface CityPipelineAcc {
+    city: string;
+    total_cases: number;
+    total_pos: bigint;
+    assigned_cases: number;
+    assigned_pos: bigint;
+    unassigned_cases: number;
+    unassigned_pos: bigint;
+    ready_pool_cases: number;
+    ready_pool_pos: bigint;
+    switched_call_cases: number;
+    execMap: Map<number, CityExecAcc>;
+  }
+  const cityPipeMap = new Map<string, CityPipelineAcc>();
+  for (const c of scopedCases) {
+    const cityKey = c.city || 'Unknown';
+    const acc = cityPipeMap.get(cityKey) ?? {
+      city: cityKey,
+      total_cases: 0,
+      total_pos: 0n,
+      assigned_cases: 0,
+      assigned_pos: 0n,
+      unassigned_cases: 0,
+      unassigned_pos: 0n,
+      ready_pool_cases: 0,
+      ready_pool_pos: 0n,
+      switched_call_cases: 0,
+      execMap: new Map<number, CityExecAcc>(),
+    };
+    const posP = toPaise(c.principal_outstanding);
+    const callers = feedbackCallersByCase.get(c.id);
+    const ohCount = ownerCountByCase.get(c.id) ?? 0;
+    const isSwitchedCase =
+      (callers && callers.size > 1) ||
+      (c.first_call_owner_id && c.current_owner_id && c.first_call_owner_id !== c.current_owner_id) ||
+      (ohCount >= 2 && (callers?.size ?? 0) >= 1);
+
+    acc.total_cases++;
+    acc.total_pos += posP;
+    if (isSwitchedCase) acc.switched_call_cases++;
+
+    if (c.current_owner_id !== null) {
+      acc.assigned_cases++;
+      acc.assigned_pos += posP;
+      const exAcc = acc.execMap.get(c.current_owner_id) ?? {
+        user_id: c.current_owner_id,
+        case_count: 0,
+        pos: 0n,
+        first_call_cases: 0,
+        switched_call_cases: 0,
+      };
+      exAcc.case_count++;
+      exAcc.pos += posP;
+      if (c.first_call_owner_id === c.current_owner_id) exAcc.first_call_cases++;
+      else if (c.first_call_owner_id && c.first_call_owner_id !== c.current_owner_id) {
+        exAcc.switched_call_cases++;
+      }
+      acc.execMap.set(c.current_owner_id, exAcc);
+    } else {
+      acc.unassigned_cases++;
+      acc.unassigned_pos += posP;
+      if (c.case_status === 'READY_TO_ASSIGN') {
+        acc.ready_pool_cases++;
+        acc.ready_pool_pos += posP;
+      }
+    }
+    cityPipeMap.set(cityKey, acc);
+  }
+
+  const city_pipeline = Array.from(cityPipeMap.values())
+    .map((acc) => ({
+      city: acc.city,
+      total_cases: acc.total_cases,
+      total_pos: paiseToDecimal(acc.total_pos),
+      assigned_cases: acc.assigned_cases,
+      assigned_pos: paiseToDecimal(acc.assigned_pos),
+      unassigned_cases: acc.unassigned_cases,
+      unassigned_pos: paiseToDecimal(acc.unassigned_pos),
+      ready_pool_cases: acc.ready_pool_cases,
+      ready_pool_pos: paiseToDecimal(acc.ready_pool_pos),
+      switched_call_cases: acc.switched_call_cases,
+      executives: Array.from(acc.execMap.values())
+        .map((ex) => {
+          const u = store.users.find((usr) => usr.id === ex.user_id);
+          return {
+            user_id: ex.user_id,
+            full_name: u?.full_name ?? `User #${ex.user_id}`,
+            employee_code: u?.employee_code ?? '',
+            role: u?.role ?? 'EMPLOYEE',
+            case_count: ex.case_count,
+            pos: paiseToDecimal(ex.pos),
+            first_call_cases: ex.first_call_cases,
+            switched_call_cases: ex.switched_call_cases,
+          };
+        })
+        .sort((a, b) => b.case_count - a.case_count),
+    }))
+    .sort((a, b) => b.total_cases - a.total_cases || a.city.localeCompare(b.city));
+
   return {
     kpis: {
       total_cases: scopedCases.length,
@@ -2316,6 +2439,7 @@ export function buildManagementDashboard(
       allocation_gap_by_bucket: allocationGapByBucket,
       ready_to_assign_ageing: readyToAssignAgeing,
     },
+    city_pipeline,
     reconciliation: computeReconciliation(orgId, params.clientId),
     ...bankingBundle,
     bucket_matrix: computeBucketMatrix(
@@ -2570,7 +2694,7 @@ function computeHierarchyRows(
         id: c.id,
         agreement_id: c.agreement_id,
         customer_name: c.customer_name,
-        mobile_number: c.mobile_number,
+        mobile_number: maskPhoneNumber(c.mobile_number) ?? '',
         city: c.city,
         bucket: c.bucket,
         principal_outstanding: c.principal_outstanding,
@@ -3188,7 +3312,7 @@ export function buildEmployeeDashboard(orgId: number, userId: number, authorized
       case_id: c.id,
       agreement_id: c.agreement_id,
       customer_name: c.customer_name,
-      mobile_number: c.mobile_number,
+      mobile_number: maskPhoneNumber(c.mobile_number) ?? '',
       client_name: cl?.name ?? 'Client',
       city: c.city,
       bucket: c.bucket,
@@ -4555,7 +4679,7 @@ export function computeOwnershipLedger(
         case_id: c.id,
         agreement_id: c.agreement_id,
         customer_name: c.customer_name,
-        mobile_number: c.mobile_number,
+        mobile_number: maskPhoneNumber(c.mobile_number) ?? '',
         city: c.city,
         bucket: c.bucket,
         client_id: c.client_id,
@@ -4723,11 +4847,11 @@ export function buildPivotMasterRows(
         agreement_id: c.agreement_id,
         client_name: client?.name ?? 'Unknown',
         customer_name: c.customer_name,
-        mobile_number: c.mobile_number,
+        mobile_number: maskPhoneNumber(c.mobile_number) ?? '',
         ref1_name: c.ref1_name ?? '',
-        ref1_mobile: c.ref1_mobile ?? '',
+        ref1_mobile: maskPhoneNumber(c.ref1_mobile) ?? '',
         ref2_name: c.ref2_name ?? '',
-        ref2_mobile: c.ref2_mobile ?? '',
+        ref2_mobile: maskPhoneNumber(c.ref2_mobile) ?? '',
         city: c.city,
         bucket: c.bucket,
         assignment_status: c.current_owner_id ? 'ASSIGNED' : 'UNASSIGNED',

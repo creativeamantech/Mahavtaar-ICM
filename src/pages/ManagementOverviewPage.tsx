@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
+  ArrowRightLeft,
   BarChart3,
   Briefcase,
   CheckCircle2,
@@ -14,21 +15,17 @@ import {
   FileSpreadsheet,
   Filter,
   History,
-  IndianRupee,
-  Layers,
+  MapPin,
   RefreshCw,
   ShieldCheck,
-  Sparkles,
   Table2,
-  UploadCloud,
-  UserCheck,
-  Users,
   Wallet,
   X,
 } from 'lucide-react';
 import { Button } from '../components/ui/Button';
 import { Drawer } from '../components/ui/Drawer';
 import { KpiCard } from '../components/ui/KpiCard';
+import { PieChartCard } from '../components/ui/PieChartCard';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { useToast } from '../components/ui/Toast';
 import { BankingPerformanceSection } from '../components/banking/BankingPerformanceSection';
@@ -138,6 +135,7 @@ export function ManagementOverviewPage() {
 
   // Expandable supporting agreement panels inside Intelligence cards
   const [expandedInsightIds, setExpandedInsightIds] = useState<Record<string, boolean>>({});
+  const [expandedPipelineCities, setExpandedPipelineCities] = useState<Record<string, boolean>>({});
 
   // Accessible Chart / Table toggles for Section 20.5 charts
   const [chartViewMode, setChartViewMode] = useState<{
@@ -616,15 +614,14 @@ export function ManagementOverviewPage() {
         </div>
       </div>
 
-      {/* Section 16: 17 Clickable KPI Cards */}
-      <section aria-label="Portfolio and queue KPIs" className="flex flex-col gap-3">
-        {/* Portfolio Band: 12 KPIs with Paid + Unpaid + Unclassified = Total */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      {/* Portfolio Headline Bar (4 Key Metrics) + 4 Interactive SVG Donut Charts */}
+      <section aria-label="Portfolio summary and distribution visuals" className="flex flex-col gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <KpiCard
-            label="Total Cases"
+            label="Total Portfolio Cases"
             value={formatCount(kpis?.total_cases ?? 0)}
-            secondaryValue="Paid + Unpaid + Unclassified"
-            definitionTooltip="Unique canonical cases matching current dashboard filters."
+            secondaryValue={`${formatCount(kpis?.assigned_cases ?? 0)} Assigned · ${formatCount(kpis?.unassigned_cases ?? 0)} Unassigned`}
+            definitionTooltip="Unique canonical cases matching current dashboard filters (Paid + Unpaid + Unclassified)."
             icon={<Briefcase className="w-4 h-4" />}
             loading={loading}
             error={error}
@@ -632,10 +629,10 @@ export function ManagementOverviewPage() {
             onClick={() => navigate(buildCaseRegisterLink())}
           />
           <KpiCard
-            label="Total POS"
+            label="Total Portfolio POS"
             value={formatINRCompact(kpis?.total_pos ?? '0.00')}
             exactValueTooltip={formatINR(kpis?.total_pos ?? '0.00')}
-            secondaryValue={kpis ? formatINR(kpis.total_pos) : '₹0.00'}
+            secondaryValue={`Assigned ${formatINRCompact(kpis?.assigned_pos ?? '0.00')} · Pool ${formatINRCompact(kpis?.unassigned_pos ?? '0.00')}`}
             definitionTooltip="Principal Outstanding summed strictly over unique cases, never payment joins."
             icon={<Wallet className="w-4 h-4" />}
             loading={loading}
@@ -644,178 +641,296 @@ export function ManagementOverviewPage() {
             onClick={() => navigate(buildCaseRegisterLink())}
           />
           <KpiCard
-            label="Assigned Cases"
-            value={formatCount(kpis?.assigned_cases ?? 0)}
-            secondaryValue="With active owner interval"
-            icon={<Users className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate(buildCaseRegisterLink({ assignment_state: 'ASSIGNED' }))}
-          />
-          <KpiCard
-            label="Assigned POS"
-            value={formatINRCompact(kpis?.assigned_pos ?? '0.00')}
-            exactValueTooltip={formatINR(kpis?.assigned_pos ?? '0.00')}
-            secondaryValue={kpis ? formatINR(kpis.assigned_pos) : '₹0.00'}
-            icon={<ShieldCheck className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate(buildCaseRegisterLink({ assignment_state: 'ASSIGNED' }))}
-          />
-          <KpiCard
-            label="Unassigned Cases"
-            value={formatCount(kpis?.unassigned_cases ?? 0)}
-            secondaryValue="Unassigned + Ready to Assign"
-            icon={<Layers className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate(buildCaseRegisterLink({ assignment_state: 'UNASSIGNED' }))}
-          />
-          <KpiCard
-            label="Unassigned POS"
-            value={formatINRCompact(kpis?.unassigned_pos ?? '0.00')}
-            exactValueTooltip={formatINR(kpis?.unassigned_pos ?? '0.00')}
-            secondaryValue={kpis ? formatINR(kpis.unassigned_pos) : '₹0.00'}
-            icon={<Wallet className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate(buildCaseRegisterLink({ assignment_state: 'UNASSIGNED' }))}
-          />
-          <KpiCard
-            label="Paid Cases (Settled)"
-            value={formatCount(kpis?.paid_cases ?? 0)}
-            secondaryValue="Management-confirmed settled only"
-            definitionTooltip="Cases explicitly confirmed as settled (ALREADY_PAID / CONFIRMED_SETTLED). Partial payments never count as Paid."
+            label="Settled Cases & Collections"
+            value={`${formatCount(kpis?.paid_cases ?? 0)} Paid`}
+            exactValueTooltip={kpis ? `Paid POS ${formatINR(kpis.paid_pos)} · DAC ${formatINR(kpis.total_dac_collection)} · ECS ${formatINR(kpis.total_ecs_collection)} · SPECIAL ${formatINR(kpis.total_special_collection)}` : undefined}
+            secondaryValue={
+              kpis
+                ? `DAC ${formatINRCompact(kpis.total_dac_collection)} · ECS ${formatINRCompact(kpis.total_ecs_collection)} · SPL ${formatINRCompact(kpis.total_special_collection)}`
+                : 'DAC · ECS · SPECIAL tracked separately'
+            }
+            definitionTooltip="Management-confirmed settled cases and strictly separated verified Paid DAC, ECS, and SPECIAL collections."
             icon={<CheckCircle2 className="w-4 h-4" />}
             loading={loading}
             onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'PAID' }))}
           />
           <KpiCard
-            label="Paid POS"
-            value={formatINRCompact(kpis?.paid_pos ?? '0.00')}
-            exactValueTooltip={formatINR(kpis?.paid_pos ?? '0.00')}
-            secondaryValue={kpis ? formatINR(kpis.paid_pos) : '₹0.00'}
-            icon={<CheckCircle2 className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'PAID' }))}
-          />
-          <KpiCard
-            label="Unpaid Cases"
-            value={formatCount(kpis?.unpaid_cases ?? 0)}
-            secondaryValue={`${formatCount(kpis?.partial_payment_cases ?? 0)} with partial payment`}
-            definitionTooltip="Active unsettled cases excluding Confirmed Settled and Unclassified/Exception accounts."
-            icon={<AlertCircle className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'UNPAID' }))}
-          />
-          <KpiCard
-            label="Unpaid POS"
-            value={formatINRCompact(kpis?.unpaid_pos ?? '0.00')}
-            exactValueTooltip={formatINR(kpis?.unpaid_pos ?? '0.00')}
-            secondaryValue={kpis ? formatINR(kpis.unpaid_pos) : '₹0.00'}
-            icon={<AlertCircle className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'UNPAID' }))}
-          />
-          <KpiCard
-            label="Unclassified / Exceptions"
-            value={formatCount(kpis?.unclassified_cases ?? 0)}
-            secondaryValue={
-              kpis
-                ? `${formatINRCompact(kpis.unclassified_pos)} · Restricted / pending`
-                : '₹0.00'
-            }
-            definitionTooltip="Unsettled cases with pending payment decisions, attribution exceptions, or RESTRICTED hold so Paid + Unpaid + Unclassified = Total."
-            icon={<AlertCircle className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'UNCLASSIFIED' }))}
-          />
-          <KpiCard
-            label="Has Partial Payment"
-            value={formatCount(kpis?.partial_payment_cases ?? 0)}
-            secondaryValue={
-              kpis
-                ? `${formatINRCompact(kpis.partial_payment_pos)} · Still Unpaid`
-                : '₹0.00'
-            }
-            definitionTooltip="Unsettled cases with confirmed partial PAID receipts. Tracked separately and never counted in Paid Cases."
+            label="Pending Action Queues"
+            value={formatCount(
+              (kpis?.pending_settlement_review_cases ?? 0) +
+                (kpis?.release_requests_count ?? 0) +
+                (kpis?.ready_to_assign_cases ?? 0)
+            )}
+            secondaryValue={`${formatCount(kpis?.release_requests_count ?? 0)} Releases · ${formatCount(kpis?.ready_to_assign_cases ?? 0)} Ready · ${formatCount(kpis?.pending_settlement_review_cases ?? 0)} Settlements`}
+            definitionTooltip="Open operational queues across Release Requests, Ready-to-Assign Pool, and Settlement Review."
             icon={<Clock className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'PARTIAL' }))}
-          />
-        </div>
-
-        {/* Workflow Queues (4 KPIs) + Strictly Separated Collections (3 KPIs) */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-3">
-          <KpiCard
-            label="Pending Settlement Review"
-            value={formatCount(kpis?.pending_settlement_review_cases ?? 0)}
-            secondaryValue={`${formatCount(kpis?.pending_payment_decisions_count ?? 0)} payment reviews`}
-            definitionTooltip="Cases meeting approximate foreclosure awaiting explicit management settlement confirmation."
-            icon={<Clock className="w-4 h-4" />}
-            loading={loading}
-            onClick={() =>
-              navigate(buildCaseRegisterLink({ settlement_status: 'PENDING_CONFIRMATION' }))
-            }
-          />
-          <KpiCard
-            label="Ready to Assign"
-            value={formatCount(kpis?.ready_to_assign_cases ?? 0)}
-            secondaryValue={kpis ? formatINRCompact(kpis.ready_to_assign_pos) : '₹0'}
-            icon={<Layers className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate('/releases?tab=ready')}
-          />
-          <KpiCard
-            label="Release Requests"
-            value={formatCount(kpis?.release_requests_count ?? 0)}
-            secondaryValue={`${formatCount(kpis?.release_requested_cases ?? 0)} case(s) held`}
-            icon={<UploadCloud className="w-4 h-4" />}
             loading={loading}
             onClick={() => navigate('/releases')}
           />
-          <KpiCard
-            label="Reassigned Paid Cases"
-            value={formatCount(kpis?.reassigned_paid_cases ?? 0)}
-            secondaryValue={kpis ? formatINRCompact(kpis.reassigned_paid_pos) : '₹0'}
-            definitionTooltip="Previously Paid cases reassigned to an executive for additional collection without altering historical credit."
-            icon={<UserCheck className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate('/reassign-paid-cases')}
-          />
-          <KpiCard
-            label="Total DAC Collection"
-            value={formatINRCompact(kpis?.total_dac_collection ?? '0.00')}
-            exactValueTooltip={formatINR(kpis?.total_dac_collection ?? '0.00')}
-            secondaryValue={
-              kpis
-                ? `${formatCount(kpis.dac_paid_count)} Paid · post-reassign: ${formatINRCompact(kpis.post_reassign_dac_collection)} (${formatCount(kpis.post_reassign_dac_count)})`
-                : '0 Paid'
+        </div>
+
+        {/* 4 Interactive SVG Donut Charts */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <PieChartCard
+            title="Assignment Coverage Split"
+            subtitle="Active ownership vs Ready-to-Assign Pool vs Unassigned"
+            centerLabel="Total Cases"
+            centerValue={formatCount(kpis?.total_cases ?? 0)}
+            slices={[
+              {
+                key: 'ASSIGNED',
+                label: 'Assigned to Staff',
+                value: kpis?.assigned_cases ?? 0,
+                amountInr: kpis?.assigned_pos ?? '0.00',
+                color: 'var(--brand-primary)',
+                sublabel: 'Active ownership interval',
+              },
+              {
+                key: 'READY_POOL',
+                label: 'Ready-to-Assign Pool',
+                value: kpis?.ready_to_assign_cases ?? 0,
+                amountInr: kpis?.ready_to_assign_pos ?? '0.00',
+                color: '#079BD2',
+                sublabel: 'Released & ready for distribution',
+              },
+              {
+                key: 'UNASSIGNED_RAW',
+                label: 'Unassigned (Fresh / Hold)',
+                value: Math.max(0, (kpis?.unassigned_cases ?? 0) - (kpis?.ready_to_assign_cases ?? 0)),
+                color: '#F59E0B',
+                sublabel: 'Awaiting initial allocation',
+              },
+            ]}
+            onSliceClick={(slice) => {
+              if (slice.key === 'READY_POOL') navigate('/releases?tab=ready');
+              else if (slice.key === 'ASSIGNED') navigate(buildCaseRegisterLink({ assignment_state: 'ASSIGNED' }));
+              else navigate(buildCaseRegisterLink({ assignment_state: 'UNASSIGNED' }));
+            }}
+            footer={
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Staff active: {(dashboard?.team_performance ?? []).filter((e) => e.is_assigned).length} of{' '}
+                  {dashboard?.team_performance.length ?? 0}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => updateFilterParams({ tab: 'executives' })}
+                  className="text-[var(--brand-primary)] hover:underline cursor-pointer font-medium"
+                >
+                  View executive coverage →
+                </button>
+              </div>
             }
-            definitionTooltip="Verified Paid DAC collections. Never combined with ECS or SPECIAL."
-            accentColorVar="var(--pay-dac)"
-            icon={<IndianRupee className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate('/payments?tab=PAID&type=DAC')}
           />
-          <KpiCard
-            label="Total ECS"
-            value={formatINRCompact(kpis?.total_ecs_collection ?? '0.00')}
-            exactValueTooltip={formatINR(kpis?.total_ecs_collection ?? '0.00')}
-            secondaryValue={kpis ? `${formatCount(kpis.ecs_paid_count)} Paid` : '0 Paid'}
-            definitionTooltip="Verified Paid ECS collections tracked separately from DAC."
-            accentColorVar="var(--pay-ecs)"
-            icon={<IndianRupee className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate('/payments?tab=PAID&type=ECS')}
+
+          <PieChartCard
+            title="Portfolio Settlement Split"
+            subtitle="Paid (Confirmed Settled) vs Unpaid Active vs Exceptions"
+            centerLabel="Unpaid Active"
+            centerValue={formatCount(kpis?.unpaid_cases ?? 0)}
+            slices={[
+              {
+                key: 'PAID',
+                label: 'Paid (Confirmed Settled)',
+                value: kpis?.paid_cases ?? 0,
+                amountInr: kpis?.paid_pos ?? '0.00',
+                color: '#39A94A',
+                sublabel: 'Management-confirmed settled only',
+              },
+              {
+                key: 'UNPAID',
+                label: 'Unpaid Active',
+                value: kpis?.unpaid_cases ?? 0,
+                amountInr: kpis?.unpaid_pos ?? '0.00',
+                color: '#E52B35',
+                sublabel: `${formatCount(kpis?.partial_payment_cases ?? 0)} partial-paid included`,
+              },
+              {
+                key: 'UNCLASSIFIED',
+                label: 'Unclassified / Restricted',
+                value: kpis?.unclassified_cases ?? 0,
+                amountInr: kpis?.unclassified_pos ?? '0.00',
+                color: '#85258F',
+                sublabel: 'Pending review / attribution / hold',
+              },
+            ]}
+            onSliceClick={(slice) =>
+              navigate(buildCaseRegisterLink({ payment_state: slice.key }))
+            }
+            footer={
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Partial paid: {formatCount(kpis?.partial_payment_cases ?? 0)} (
+                  {formatINRCompact(kpis?.partial_payment_pos ?? '0.00')})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => navigate(buildCaseRegisterLink({ payment_state: 'PARTIAL' }))}
+                  className="text-[var(--brand-primary)] hover:underline cursor-pointer font-medium"
+                >
+                  Open partial-paid cases →
+                </button>
+              </div>
+            }
           />
-          <KpiCard
-            label="Total Special"
-            value={formatINRCompact(kpis?.total_special_collection ?? '0.00')}
-            exactValueTooltip={formatINR(kpis?.total_special_collection ?? '0.00')}
-            secondaryValue={kpis ? `${formatCount(kpis.special_paid_count)} Paid` : '0 Paid'}
-            definitionTooltip="Verified Paid SPECIAL collections tracked separately from DAC and ECS."
-            accentColorVar="var(--pay-special)"
-            icon={<Sparkles className="w-4 h-4" />}
-            loading={loading}
-            onClick={() => navigate('/payments?tab=PAID&type=SPECIAL')}
+
+          <PieChartCard
+            title="Verified Collection Channels (DAC / ECS / SPECIAL)"
+            subtitle="Strictly separated verified Paid receipts — never combined across rules"
+            valueFormat="inr"
+            centerLabel="Channel Mix"
+            slices={[
+              {
+                key: 'DAC',
+                label: 'DAC Verified Paid',
+                value: Number(kpis?.total_dac_collection ?? 0),
+                amountInr: kpis?.total_dac_collection ?? '0.00',
+                color: 'var(--pay-dac)',
+                sublabel: `${formatCount(kpis?.dac_paid_count ?? 0)} receipt(s) · post-reassign ${formatINRCompact(kpis?.post_reassign_dac_collection ?? '0.00')}`,
+              },
+              {
+                key: 'ECS',
+                label: 'ECS Verified Paid',
+                value: Number(kpis?.total_ecs_collection ?? 0),
+                amountInr: kpis?.total_ecs_collection ?? '0.00',
+                color: 'var(--pay-ecs)',
+                sublabel: `${formatCount(kpis?.ecs_paid_count ?? 0)} receipt(s)`,
+              },
+              {
+                key: 'SPECIAL',
+                label: 'SPECIAL Verified Paid',
+                value: Number(kpis?.total_special_collection ?? 0),
+                amountInr: kpis?.total_special_collection ?? '0.00',
+                color: 'var(--pay-special)',
+                sublabel: `${formatCount(kpis?.special_paid_count ?? 0)} receipt(s)`,
+              },
+            ]}
+            onSliceClick={(slice) => navigate(`/payments?tab=PAID&type=${slice.key}`)}
+            footer={
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Pending payment decisions: {formatCount(kpis?.pending_payment_decisions_count ?? 0)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => navigate('/payments')}
+                  className="text-[var(--brand-primary)] hover:underline cursor-pointer font-medium"
+                >
+                  Open Payments Hub →
+                </button>
+              </div>
+            }
           />
+
+          <PieChartCard
+            title="Calling & Reachability Mix"
+            subtitle="Live telecalling contact outcomes across current portfolio scope"
+            centerLabel="Called Cases"
+            centerValue={formatCount(dashboard?.feedback_analytics?.called_cases ?? 0)}
+            slices={(() => {
+              const fa = dashboard?.feedback_analytics;
+              if (!fa) return [];
+              const otherContacted = Math.max(
+                0,
+                fa.called_cases - fa.ptp_pipeline_cases - fa.unreachable_cases
+              );
+              return [
+                {
+                  key: 'PTP',
+                  label: 'PTP / Promise Pipeline',
+                  value: fa.ptp_pipeline_cases,
+                  amountInr: fa.ptp_pipeline_pos,
+                  color: '#3730A3',
+                  sublabel: 'Active follow-ups & promises',
+                },
+                {
+                  key: 'RNR',
+                  label: 'RNR / Non-Contactable',
+                  value: fa.unreachable_cases,
+                  amountInr: fa.unreachable_pos,
+                  color: '#F7941D',
+                  sublabel: `${formatCount(fa.ref_verified_on_unreachable)} ref-verified`,
+                },
+                {
+                  key: 'OTHER',
+                  label: 'Other Contacted (Paid/Refuse/Hold)',
+                  value: otherContacted,
+                  color: '#18B8D0',
+                  sublabel: `${formatCount(fa.paid_tagged_cases)} paid-tagged · ${formatCount(fa.hold_cases)} hold`,
+                },
+                {
+                  key: 'NEVER',
+                  label: 'Never Called',
+                  value: fa.never_called_cases,
+                  amountInr: fa.never_called_pos,
+                  color: '#94A3B8',
+                  sublabel: 'Zero calling activity logged',
+                },
+              ];
+            })()}
+            onSliceClick={(slice) => {
+              if (slice.key === 'NEVER') {
+                navigate(buildCaseRegisterLink({ feedback_filter: 'NEVER_CALLED' }));
+              } else {
+                updateFilterParams({ tab: 'feedback' });
+              }
+            }}
+            footer={
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  All-3 unreachable: {formatCount(dashboard?.feedback_analytics?.all_3_unreachable_cases ?? 0)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => updateFilterParams({ tab: 'feedback' })}
+                  className="text-[var(--brand-primary)] hover:underline cursor-pointer font-medium"
+                >
+                  Open Feedback Analytics →
+                </button>
+              </div>
+            }
+          />
+        </div>
+
+        {/* Compact Action Queues Ribbon */}
+        <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] px-4 py-2.5 flex flex-wrap items-center gap-x-5 gap-y-2 text-[12px]">
+          <span className="font-semibold text-[var(--text-primary)]">Quick Queues:</span>
+          <button
+            type="button"
+            onClick={() => navigate(buildCaseRegisterLink({ settlement_status: 'PENDING_CONFIRMATION' }))}
+            className="focus-ring text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer tabular-nums"
+          >
+            Settlement Review: <strong>{formatCount(kpis?.pending_settlement_review_cases ?? 0)}</strong>
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('/releases?tab=ready')}
+            className="focus-ring text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer tabular-nums"
+          >
+            Ready Pool: <strong>{formatCount(kpis?.ready_to_assign_cases ?? 0)}</strong> (
+            {formatINRCompact(kpis?.ready_to_assign_pos ?? '0.00')})
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('/releases')}
+            className="focus-ring text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer tabular-nums"
+          >
+            Release Requests: <strong>{formatCount(kpis?.release_requests_count ?? 0)}</strong>
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('/releases?tab=no_work')}
+            className="focus-ring text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer tabular-nums"
+          >
+            NO/NC Paid Audit →
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('/reassign-paid-cases')}
+            className="focus-ring text-[var(--text-secondary)] hover:text-[var(--brand-primary)] cursor-pointer tabular-nums"
+          >
+            Reassigned Paid: <strong>{formatCount(kpis?.reassigned_paid_cases ?? 0)}</strong>
+          </button>
         </div>
       </section>
 
@@ -1113,89 +1228,167 @@ export function ManagementOverviewPage() {
             onOpenReadyPool={() => navigate('/releases?tab=ready')}
           />
 
-          <section className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4">
-              <div className="text-[12px] font-semibold text-[var(--text-primary)] mb-2">
-                Assignment Coverage Split
+          {/* City × Executive × Unassigned Pipeline & Call-Switch Attribution */}
+          <section className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4 flex flex-col gap-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 className="text-[15px] font-semibold text-[var(--text-primary)] m-0 flex items-center gap-2">
+                  <MapPin className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />
+                  City × Executive × Unassigned Pipeline &amp; Call-Switch Attribution
+                </h2>
+                <p className="text-[12px] text-[var(--text-muted)] m-0 mt-0.5">
+                  Per-city breakdown of executive portfolios, unassigned/ready pool, first-call ownership, and switched calls (prior feedback always preserved).
+                </p>
               </div>
-              <div className="space-y-1.5 text-[13px]">
-                <div className="flex justify-between">
-                  <span className="text-[var(--text-muted)]">Assigned Cases</span>
-                  <span className="font-semibold tabular-nums">
-                    {formatCount(kpis?.assigned_cases ?? 0)} ({formatINRCompact(kpis?.assigned_pos ?? '0.00')})
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[var(--text-muted)]">Unassigned + Pool</span>
-                  <span className="font-semibold tabular-nums text-[var(--status-warn-fg)]">
-                    {formatCount(kpis?.unassigned_cases ?? 0)} ({formatINRCompact(kpis?.unassigned_pos ?? '0.00')})
-                  </span>
-                </div>
-                <div className="pt-1.5 border-t border-[var(--border-default)] flex justify-between text-[12px]">
-                  <span className="text-[var(--text-muted)]">Active Staff Coverage</span>
-                  <button
-                    type="button"
-                    onClick={() => updateFilterParams({ tab: 'executives' })}
-                    className="text-[var(--brand-primary)] hover:underline cursor-pointer tabular-nums"
-                  >
-                    {(dashboard?.team_performance ?? []).filter((e) => e.is_assigned).length} of{' '}
-                    {dashboard?.team_performance.length ?? 0} assigned
-                  </button>
-                </div>
-              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => navigate('/allocation')}
+              >
+                Allocate Unassigned
+              </Button>
             </div>
 
-            <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4">
-              <div className="text-[12px] font-semibold text-[var(--text-primary)] mb-2">
-                Portfolio Resolution Reconciliation
+            {loading ? (
+              <div className="space-y-2 animate-pulse">
+                {Array.from({ length: 3 }).map((_, i) => (
+                  <div key={i} className="h-14 rounded-[6px] bg-[var(--bg-subtle)]" />
+                ))}
               </div>
-              <div className="space-y-1.5 text-[13px]">
-                <div className="flex justify-between">
-                  <span className="text-[var(--text-muted)]">Paid (Confirmed Settled)</span>
-                  <span className="font-semibold tabular-nums text-[var(--status-ok-fg)]">
-                    {formatCount(kpis?.paid_cases ?? 0)} ({formatINRCompact(kpis?.paid_pos ?? '0.00')})
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[var(--text-muted)]">Unpaid Active</span>
-                  <span className="font-semibold tabular-nums text-[var(--status-danger-fg)]">
-                    {formatCount(kpis?.unpaid_cases ?? 0)} ({formatINRCompact(kpis?.unpaid_pos ?? '0.00')})
-                  </span>
-                </div>
-                <div className="flex justify-between text-[12px]">
-                  <span className="text-[var(--text-muted)]">Unclassified / Restricted</span>
-                  <span className="tabular-nums">
-                    {formatCount(kpis?.unclassified_cases ?? 0)} ({formatINRCompact(kpis?.unclassified_pos ?? '0.00')})
-                  </span>
-                </div>
+            ) : !dashboard?.city_pipeline || dashboard.city_pipeline.length === 0 ? (
+              <div className="py-6 text-center text-[13px] text-[var(--text-muted)]">
+                No city pipeline rows match the active filters.
               </div>
-            </div>
+            ) : (
+              <div className="flex flex-col gap-2.5">
+                {dashboard.city_pipeline.map((cp) => {
+                  const isExpanded = Boolean(expandedPipelineCities[cp.city]);
+                  return (
+                    <div
+                      key={cp.city}
+                      className="rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)] overflow-hidden"
+                    >
+                      <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedPipelineCities((prev) => ({
+                              ...prev,
+                              [cp.city]: !prev[cp.city],
+                            }))
+                          }
+                          className="focus-ring flex items-center gap-2 text-left cursor-pointer"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+                          )}
+                          <span className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                            {cp.city}
+                          </span>
+                          <span className="text-[12px] text-[var(--text-muted)] tabular-nums">
+                            {formatCount(cp.total_cases)} total · {formatINRCompact(cp.total_pos)}
+                          </span>
+                        </button>
 
-            <div className="bg-[var(--bg-surface)] border border-[var(--border-default)] rounded-[8px] p-4">
-              <div className="text-[12px] font-semibold text-[var(--text-primary)] mb-2">
-                Strictly Separated Collections
+                        <div className="flex flex-wrap items-center gap-3 text-[12px] tabular-nums">
+                          <span>
+                            Assigned: <strong className="text-[var(--text-primary)]">{formatCount(cp.assigned_cases)}</strong> ({formatINRCompact(cp.assigned_pos)})
+                          </span>
+                          <span className="text-[var(--status-warn-fg)]">
+                            Unassigned: <strong>{formatCount(cp.unassigned_cases)}</strong> ({formatINRCompact(cp.unassigned_pos)})
+                          </span>
+                          {cp.ready_pool_cases > 0 && (
+                            <span className="text-[var(--brand-primary)]">
+                              Ready Pool: <strong>{formatCount(cp.ready_pool_cases)}</strong>
+                            </span>
+                          )}
+                          {cp.switched_call_cases > 0 && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] bg-[var(--status-violet-bg)] text-[var(--status-violet-fg)] text-[11px] font-medium">
+                              <ArrowRightLeft className="w-3 h-3" aria-hidden="true" />
+                              {formatCount(cp.switched_call_cases)} switched
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              navigate(buildCaseRegisterLink({ city: cp.city, assignment_state: 'UNASSIGNED' }))
+                            }
+                            className="focus-ring text-[11.5px] font-medium text-[var(--brand-primary)] hover:underline cursor-pointer"
+                          >
+                            Pool Cases →
+                          </button>
+                        </div>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="border-t border-[var(--border-default)] bg-[var(--bg-surface)] overflow-x-auto">
+                          {cp.executives.length === 0 ? (
+                            <div className="px-4 py-3 text-[12px] text-[var(--text-muted)]">
+                              All cases in {cp.city} are currently unassigned.
+                            </div>
+                          ) : (
+                            <table className="w-full text-left border-collapse text-[12.5px]">
+                              <thead>
+                                <tr className="border-b border-[var(--border-default)] text-[11px] font-semibold text-[var(--text-muted)] bg-[var(--bg-subtle)]/50">
+                                  <th className="py-2 px-3.5">Owner</th>
+                                  <th className="py-2 px-3 text-right">Assigned Cases</th>
+                                  <th className="py-2 px-3 text-right">Assigned POS</th>
+                                  <th className="py-2 px-3 text-right">First-Call Ownership</th>
+                                  <th className="py-2 px-3.5 text-right">Switched Calls (Prior Kept)</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-[var(--border-default)]">
+                                {cp.executives.map((ex) => (
+                                  <tr
+                                    key={`${cp.city}-${ex.user_id}`}
+                                    onClick={() =>
+                                      navigate(
+                                        buildCaseRegisterLink({
+                                          city: cp.city,
+                                          assignment_state: 'ASSIGNED',
+                                          owner_id: String(ex.user_id),
+                                        })
+                                      )
+                                    }
+                                    className="hover:bg-[var(--bg-subtle)] cursor-pointer transition-colors"
+                                  >
+                                    <td className="py-2 px-3.5 font-medium text-[var(--text-primary)]">
+                                      {ex.full_name}{' '}
+                                      <span className="text-[11px] font-mono text-[var(--text-muted)]">
+                                        ({ex.employee_code})
+                                      </span>
+                                      {ex.role === 'MANAGEMENT' && (
+                                        <span className="ml-1.5 px-1.5 py-0.5 rounded bg-[var(--brand-tint)] text-[var(--brand-primary)] text-[10px] font-semibold">
+                                          [Mgmt]
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums font-medium">
+                                      {formatCount(ex.case_count)}
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums">
+                                      {formatINR(ex.pos)}
+                                    </td>
+                                    <td className="py-2 px-3 text-right tabular-nums text-[var(--status-ok-fg)]">
+                                      {formatCount(ex.first_call_cases)}
+                                    </td>
+                                    <td className="py-2 px-3.5 text-right tabular-nums text-[var(--status-violet-fg)]">
+                                      {formatCount(ex.switched_call_cases)}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-              <div className="space-y-1.5 text-[13px]">
-                <div className="flex justify-between">
-                  <span style={{ color: 'var(--pay-dac)' }} className="font-medium">DAC Paid</span>
-                  <span className="font-semibold tabular-nums">
-                    {formatINR(kpis?.total_dac_collection ?? '0.00')}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span style={{ color: 'var(--pay-ecs)' }} className="font-medium">ECS Paid</span>
-                  <span className="font-semibold tabular-nums">
-                    {formatINR(kpis?.total_ecs_collection ?? '0.00')}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span style={{ color: 'var(--pay-special)' }} className="font-medium">SPECIAL Paid</span>
-                  <span className="font-semibold tabular-nums">
-                    {formatINR(kpis?.total_special_collection ?? '0.00')}
-                  </span>
-                </div>
-              </div>
-            </div>
+            )}
           </section>
 
           {/* Intelligence & Analytics Feed */}

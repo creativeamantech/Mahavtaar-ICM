@@ -5,6 +5,7 @@ import { AppShell } from './components/layout/AppShell';
 import { LoadingState } from './components/ui/LoadingState';
 import { ToastProvider } from './components/ui/Toast';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { SummaryDockProvider } from './context/SummaryDockContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { LoginPage } from './pages/LoginPage';
 
@@ -226,9 +227,11 @@ export default function App() {
     <ThemeProvider>
       <ToastProvider>
         <AuthProvider>
-          <BrowserRouter>
-            <AppRoutes />
-          </BrowserRouter>
+          <SummaryDockProvider>
+            <BrowserRouter>
+              <AppRoutes />
+            </BrowserRouter>
+          </SummaryDockProvider>
         </AuthProvider>
       </ToastProvider>
     </ThemeProvider>

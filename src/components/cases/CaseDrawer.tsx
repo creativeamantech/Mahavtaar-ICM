@@ -3,12 +3,14 @@ import { useNavigate } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowRightLeft,
+  BellRing,
   Car,
   CheckCircle2,
   Clock,
   Copy,
   Eye,
   FileClock,
+  Flag,
   History,
   IndianRupee,
   Lock,
@@ -32,6 +34,7 @@ import {
 import { formatINR, formatISTDateTime, getInitials } from '../../lib/format';
 import type {
   CaseDetailResponse,
+  ManagementPingCategory,
   ReleaseReasonRecord,
   TransferRecipientRecord,
   UserRecord,
@@ -41,6 +44,7 @@ import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { Drawer } from '../ui/Drawer';
 import { StatusBadge } from '../ui/StatusBadge';
 import { useToast } from '../ui/Toast';
+import { QuickTransferModal } from '../transfers/QuickTransferModal';
 import { StructuredFeedbackForm } from './StructuredFeedbackForm';
 
 export interface CaseDrawerProps {
@@ -108,6 +112,7 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
   const [activeCallStartedAt, setActiveCallStartedAt] = useState<string | null>(null);
   const [callElapsedSec, setCallElapsedSec] = useState(0);
   const [journeyFilter, setJourneyFilter] = useState<string>('ALL');
+  const [quickTransferOpen, setQuickTransferOpen] = useState(false);
 
   // Notes form
   const [noteText, setNoteText] = useState('');
@@ -134,6 +139,12 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
   const [directExecId, setDirectExecId] = useState('');
   const [directReason, setDirectReason] = useState('');
   const [submittingDirect, setSubmittingDirect] = useState(false);
+
+  // Ping Management workflow state
+  const [pingCategory, setPingCategory] = useState<ManagementPingCategory>('NEED_GUIDANCE');
+  const [pingNote, setPingNote] = useState('');
+  const [submittingPing, setSubmittingPing] = useState(false);
+  const [resolvingPingId, setResolvingPingId] = useState<number | null>(null);
 
   // Phase 5 payment quick decision & explicit settlement state
   const [decidingTxId, setDecidingTxId] = useState<number | null>(null);
@@ -245,7 +256,7 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
       .catch(() => {});
 
     if (isManagement) {
-      apiRequest<UserRecord[]>('/users?role=EMPLOYEE&status=ACTIVE&per_page=200')
+      apiRequest<UserRecord[]>('/users?status=ACTIVE&per_page=200')
         .then((res) => setMgmtExecs(res.data))
         .catch(() => {});
     } else {
@@ -434,6 +445,52 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
     }
   };
 
+  const handleSendManagementPing = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!detail || !pingNote.trim()) return;
+    setSubmittingPing(true);
+    try {
+      const res = await apiRequest(`/cases/${detail.case.id}/ping-management`, {
+        method: 'POST',
+        body: { category: pingCategory, note: pingNote.trim() },
+      });
+      pushToast({
+        kind: 'success',
+        title: 'Ping sent to Management',
+        message: 'Case ownership stays with you while Management reviews this flag.',
+        requestId: res.requestId,
+      });
+      setPingNote('');
+      await loadDetail();
+      onUpdated?.();
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        pushToast({ kind: 'error', title: 'Could not send ping', message: err.message, requestId: err.requestId });
+      }
+    } finally {
+      setSubmittingPing(false);
+    }
+  };
+
+  const handleResolvePing = async (pingId: number, status: 'ACKNOWLEDGED' | 'RESOLVED') => {
+    setResolvingPingId(pingId);
+    try {
+      const res = await apiRequest(`/management-pings/${pingId}/resolve`, {
+        method: 'POST',
+        body: { status },
+      });
+      pushToast({ kind: 'success', title: `Ping ${status.toLowerCase()}`, requestId: res.requestId });
+      await loadDetail();
+      onUpdated?.();
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        pushToast({ kind: 'error', title: 'Could not update ping', message: err.message, requestId: err.requestId });
+      }
+    } finally {
+      setResolvingPingId(null);
+    }
+  };
+
   const handleQuickPaymentDecision = async (txId: number, decision: 'PAID' | 'UNPAID') => {
     setDecidingTxId(txId);
     try {
@@ -557,7 +614,7 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
       entries.push({
         id: `fb-${f.id}`,
         category: 'CALLS',
-        badge: 'Feedback',
+        badge: f.dialed_slot ? `${f.dialed_slot} FB` : 'Feedback',
         title: `${f.standard_feedback ?? f.contact_status}${f.feedback_type ? ` · ${f.feedback_type}` : ''}`,
         subtitle: `${f.user_name} (${f.employee_code}) · ${f.detailed_feedback ?? f.remarks}`,
         meta: [
@@ -569,6 +626,19 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
           .join(' · '),
         ts: new Date(f.created_at).getTime(),
         iso: f.created_at,
+      });
+    }
+
+    for (const p of detail.management_pings ?? []) {
+      entries.push({
+        id: `ping-${p.id}`,
+        category: 'RELEASES',
+        badge: `Mgmt Ping (${p.status})`,
+        title: `${p.category.replace(/_/g, ' ')} — ${p.from_user_name ?? 'Executive'}`,
+        subtitle: p.note,
+        meta: formatISTDateTime(p.created_at),
+        ts: new Date(p.created_at).getTime(),
+        iso: p.created_at,
       });
     }
 
@@ -755,6 +825,17 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge status={c.case_status} />
               {c.is_locked && c.case_status !== 'RESTRICTED' && <StatusBadge status="RESTRICTED" />}
+              {c.zero_credit_excluded && (
+                <span className="px-2 py-0.5 rounded bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)] text-[11px] font-semibold">
+                  NO/NC 0-Credit Audit
+                </span>
+              )}
+              {c.first_call_owner_name && (
+                <span className="px-2 py-0.5 rounded bg-[var(--bg-subtle)] border border-[var(--border-default)] text-[11px] text-[var(--text-secondary)]">
+                  First Caller: <strong>{c.first_call_owner_name}</strong>
+                  {(c.switched_call_count ?? 0) > 0 ? ` · ${c.switched_call_count} switched call(s)` : ''}
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-2 text-[13px]">
               {c.owner_name ? (
@@ -766,7 +847,10 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
                     {getInitials(c.owner_name)}
                   </span>
                   <div>
-                    <div className="font-medium text-[var(--text-primary)]">{c.owner_name}</div>
+                    <div className="font-medium text-[var(--text-primary)]">
+                      {c.owner_name}
+                      {c.owner_role === 'MANAGEMENT' ? ' (Mgmt)' : ''}
+                    </div>
                     <div className="text-[11px] text-[var(--text-muted)] font-mono">{c.owner_code}</div>
                   </div>
                 </>
@@ -1470,6 +1554,16 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
               >
                 Reassign / Release
               </Button>
+              {isEmployeeOwnerActive && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setQuickTransferOpen(true)}
+                  iconLeft={<ArrowRightLeft className="w-3.5 h-3.5" />}
+                >
+                  Transfer Case
+                </Button>
+              )}
               <Button
                 variant="secondary"
                 size="sm"
@@ -1884,11 +1978,18 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
               detail.feedback.map((f) => (
                 <div key={f.id} className="p-3 rounded-[8px] border border-[var(--border-default)] text-[13px] flex flex-col gap-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-[var(--text-primary)]">
-                      {f.standard_feedback ?? f.contact_status}
-                      {f.non_contactable_reason ? ` · ${f.non_contactable_reason}` : ''}
-                      {f.availability ? ` · Avail: ${f.availability}` : ''}
-                      {f.feedback_type ? ` · Type: ${f.feedback_type}` : ''}
+                    <span className="font-semibold text-[var(--text-primary)] flex flex-wrap items-center gap-1.5">
+                      {f.dialed_slot && (
+                        <span className="px-1.5 py-0.5 rounded bg-[var(--brand-tint)] text-[var(--brand-primary)] text-[10.5px] font-mono">
+                          {f.dialed_slot}
+                        </span>
+                      )}
+                      <span>
+                        {f.standard_feedback ?? f.contact_status}
+                        {f.non_contactable_reason ? ` · ${f.non_contactable_reason}` : ''}
+                        {f.availability ? ` · Avail: ${f.availability}` : ''}
+                        {f.feedback_type ? ` · Type: ${f.feedback_type}` : ''}
+                      </span>
                     </span>
                     <span className="text-[12px] text-[var(--text-muted)] tabular-nums">
                       {formatISTDateTime(f.created_at)}
@@ -1910,7 +2011,7 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
                       )}
                     </div>
                   ) : null}
-                  {(f.ref1_standard_feedback || f.ref2_standard_feedback) && (
+                  {!f.dialed_slot && (f.ref1_standard_feedback || f.ref2_standard_feedback) && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1.5 text-[12px] text-[var(--text-muted)] border-t border-[var(--border-default)]">
                       <div>
                         <strong className="text-[var(--text-secondary)]">REF 1:</strong>{' '}
@@ -2087,10 +2188,49 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
                   </>
                 )}
               </form>
+
+              <form
+                onSubmit={handleSendManagementPing}
+                className="p-4 rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-canvas)] flex flex-col gap-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[13px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                    <Flag className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />
+                    Ping Management (Attention Needed · Keeps Your Ownership)
+                  </div>
+                  <span className="text-[11px] text-[var(--text-muted)]">No ownership change</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <select
+                    aria-label="Ping category"
+                    value={pingCategory}
+                    onChange={(e) => setPingCategory(e.target.value as ManagementPingCategory)}
+                    className="focus-ring min-h-[38px] px-2.5 py-1.5 text-[12.5px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                  >
+                    <option value="NEED_GUIDANCE">Need Guidance</option>
+                    <option value="CUSTOMER_ESCALATION">Customer Escalation</option>
+                    <option value="DISPUTE_OR_SETTLEMENT">Dispute / Settlement Check</option>
+                    <option value="NUMBER_ISSUE">Number / Trace Issue</option>
+                    <option value="OTHER">Other</option>
+                  </select>
+                  <input
+                    required
+                    value={pingNote}
+                    onChange={(e) => setPingNote(e.target.value)}
+                    placeholder="Message for Management…"
+                    className="focus-ring sm:col-span-2 min-h-[38px] px-3 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+                  />
+                </div>
+                <div className="flex justify-end">
+                  <Button type="submit" variant="secondary" size="sm" loading={submittingPing}>
+                    Send Ping to Management
+                  </Button>
+                </div>
+              </form>
             </div>
           )}
 
-          {/* Management Direct Reassign Quick Form */}
+          {/* Management Direct Reassign Quick Form (Optional Management or Employee owner) */}
           {isManagement && !c.is_locked && c.settlement_status !== 'CONFIRMED_SETTLED' && c.case_status !== 'RELEASE_REQUESTED' && (
             <form
               onSubmit={handleDirectReassign}
@@ -2098,20 +2238,20 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
             >
               <div className="text-[13px] font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
                 <ArrowRightLeft className="w-4 h-4 text-[var(--brand-primary)]" aria-hidden="true" />
-                Management Direct Reassignment
+                Management Direct Reassignment (Employee or Management Optional Owner)
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <select
-                  aria-label="Target executive"
+                  aria-label="Target owner"
                   required
                   value={directExecId}
                   onChange={(e) => setDirectExecId(e.target.value)}
                   className="focus-ring min-h-[38px] px-2.5 py-1.5 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
                 >
-                  <option value="">Select executive…</option>
+                  <option value="">Select owner…</option>
                   {mgmtExecs.map((u) => (
                     <option key={u.id} value={u.id}>
-                      {u.full_name} ({u.employee_code})
+                      {u.full_name} ({u.employee_code}){u.role === 'MANAGEMENT' ? ' (Mgmt)' : ''}
                     </option>
                   ))}
                 </select>
@@ -2129,6 +2269,55 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
                 </Button>
               </div>
             </form>
+          )}
+
+          {/* Management Attention Pings Thread */}
+          {(detail.management_pings ?? []).length > 0 && (
+            <div className="flex flex-col gap-2">
+              <div className="text-[12px] font-semibold text-[var(--text-muted)] flex items-center gap-1.5">
+                <BellRing className="w-3.5 h-3.5 text-[var(--brand-primary)]" aria-hidden="true" />
+                Management Attention Pings ({detail.management_pings?.length})
+              </div>
+              {(detail.management_pings ?? []).map((p) => (
+                <div key={p.id} className="p-3 rounded-[8px] border border-[var(--border-default)] text-[12px] flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[var(--text-primary)]">
+                      {p.category.replace(/_/g, ' ')} · {p.from_user_name}
+                    </span>
+                    <StatusBadge status={p.status} />
+                  </div>
+                  <div className="text-[var(--text-secondary)]">{p.note}</div>
+                  {p.resolution_note && (
+                    <div className="text-[var(--brand-primary)]">Resolution: {p.resolution_note}</div>
+                  )}
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+                    <span>{formatISTDateTime(p.created_at)}</span>
+                    {isManagement && p.status !== 'RESOLVED' && (
+                      <div className="flex items-center gap-1.5">
+                        {p.status === 'OPEN' && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            loading={resolvingPingId === p.id}
+                            onClick={() => void handleResolvePing(p.id, 'ACKNOWLEDGED')}
+                          >
+                            Acknowledge
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          loading={resolvingPingId === p.id}
+                          onClick={() => void handleResolvePing(p.id, 'RESOLVED')}
+                        >
+                          Resolve
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
           )}
 
           {/* Release Request History */}
@@ -2324,6 +2513,19 @@ export function CaseDrawer({ caseId, onClose, onUpdated }: CaseDrawerProps) {
           />
         </div>
       </ConfirmDialog>
+
+      {c && (
+        <QuickTransferModal
+          open={quickTransferOpen}
+          onClose={() => setQuickTransferOpen(false)}
+          cases={[c]}
+          contextLabel={`${c.agreement_id} · ${c.customer_name}`}
+          onTransferred={async () => {
+            await loadDetail();
+            onUpdated?.();
+          }}
+        />
+      )}
     </Drawer>
   );
 }

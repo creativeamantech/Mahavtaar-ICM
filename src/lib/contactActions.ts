@@ -1,7 +1,14 @@
 import type { CaseRecord } from '../types/domain';
 import { formatINR } from './format';
 
+export function isPhoneMasked(raw: string | null | undefined): boolean {
+  const str = String(raw ?? '').trim();
+  if (!str) return true;
+  return /[xX*]/.test(str);
+}
+
 export function normalizeIndianMobile(raw: string | null | undefined): string {
+  if (isPhoneMasked(raw)) return '';
   const digits = String(raw ?? '').replace(/\D+/g, '');
   if (digits.length === 10) return digits;
   if (digits.length === 12 && digits.startsWith('91')) return digits.slice(2);
@@ -20,7 +27,7 @@ export function canSendWhatsAppReminder(caseRec: Pick<CaseRecord, 'mobile_number
   reason: string | null;
 } {
   if (!normalizeIndianMobile(caseRec.mobile_number)) {
-    return { allowed: false, reason: 'Valid 10-digit mobile number required.' };
+    return { allowed: false, reason: 'Reveal phone number first to dial or WhatsApp.' };
   }
   if (caseRec.case_status === 'ALREADY_PAID' || caseRec.settlement_status === 'CONFIRMED_SETTLED') {
     return { allowed: false, reason: 'Payment reminders are disabled on settled or paid accounts.' };

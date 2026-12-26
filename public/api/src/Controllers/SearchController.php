@@ -32,11 +32,15 @@ final class SearchController
                 "SELECT c.id, c.agreement_id, c.customer_name, c.mobile_number, c.city, c.bucket, c.principal_outstanding, c.case_status
                  FROM cases c
                  WHERE c.organization_id = :org_id $caseScope
-                   AND (c.agreement_id LIKE :q OR c.customer_name LIKE :q OR c.mobile_number LIKE :q)
+                   AND (c.agreement_id LIKE :q OR c.customer_name LIKE :q OR RIGHT(COALESCE(c.mobile_number, ''), 4) LIKE :q)
                  ORDER BY c.principal_outstanding DESC LIMIT 6"
             );
             $caStmt->execute([':org_id' => $ctx['organization_id'], ':q' => $like]);
             $cases = $caStmt->fetchAll();
+            foreach ($cases as &$caseRow) {
+                $caseRow['mobile_number'] = WorkActivityController::maskPhone($caseRow['mobile_number'] ?? null) ?? '';
+            }
+            unset($caseRow);
 
             $cStmt = $pdo->prepare(
                 "SELECT id, name, code, status FROM clients

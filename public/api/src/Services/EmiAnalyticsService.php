@@ -346,19 +346,23 @@ final class EmiAnalyticsService
         $isSettled = ((string)($case['settlement_status'] ?? '') === 'CONFIRMED_SETTLED');
         $isForeclosed = ($fcPaise > 0 && $totalPaidPaise >= $fcPaise);
 
+        $zeroCredit = !empty($case['zero_credit_excluded']);
+
         $qualifiesMainPaid =
-            $fullEmisPaid >= (int)$rule['main_min_emis'] ||
-            (!empty($rule['main_allows_pos_clear']) && $isPosCleared) ||
-            (!empty($rule['settlement_counts_for_main']) && $isSettled) ||
-            (!empty($rule['foreclosure_counts_for_main']) && $isForeclosed);
+            !$zeroCredit &&
+            ($fullEmisPaid >= (int)$rule['main_min_emis'] ||
+                (!empty($rule['main_allows_pos_clear']) && $isPosCleared) ||
+                (!empty($rule['settlement_counts_for_main']) && $isSettled) ||
+                (!empty($rule['foreclosure_counts_for_main']) && $isForeclosed));
 
         $qualifiesTeamPaid =
-            $fullEmisPaid >= (int)$rule['team_min_emis'] ||
-            (!empty($rule['team_allows_pos_clear']) && $isPosCleared) ||
-            (!empty($rule['settlement_counts_for_team']) && $isSettled) ||
-            (!empty($rule['foreclosure_counts_for_team']) && $isForeclosed);
+            !$zeroCredit &&
+            ($fullEmisPaid >= (int)$rule['team_min_emis'] ||
+                (!empty($rule['team_allows_pos_clear']) && $isPosCleared) ||
+                (!empty($rule['settlement_counts_for_team']) && $isSettled) ||
+                (!empty($rule['foreclosure_counts_for_team']) && $isForeclosed));
 
-        $rbAllowed = !(!empty($rule['rollback_excludes_settlement']) && $isSettled);
+        $rbAllowed = !$zeroCredit && !(!empty($rule['rollback_excludes_settlement']) && $isSettled);
         $qualifiesMainRb = $rbAllowed && (
             $fullEmisPaid >= (int)$rule['rollback_min_emis'] ||
             (!empty($rule['main_rollback_allows_pos_clear']) && $isPosCleared) ||
@@ -514,11 +518,13 @@ final class EmiAnalyticsService
             "SELECT c.id, c.client_id, c.agreement_id, c.customer_name, c.city, c.bucket,
                     c.emi_amount, c.principal_outstanding, c.bcc_pending, c.penal_pending,
                     c.approximate_foreclosure_amount, c.current_owner_id, c.case_status, c.settlement_status,
+                    c.zero_credit_excluded, c.first_call_owner_id, c.first_called_at,
                     c.last_feedback_at, c.last_availability, c.last_standard_feedback,
                     c.last_non_contactable_reason, c.last_feedback_type,
                     c.last_ref1_availability, c.last_ref1_standard_feedback,
                     c.last_ref2_availability, c.last_ref2_standard_feedback,
                     u.full_name AS owner_name, u.employee_code AS owner_code, u.city AS owner_city,
+                    ur.code AS owner_role,
                     CASE WHEN EXISTS (
                         SELECT 1 FROM payment_transactions pt_x
                         WHERE pt_x.case_id = c.id
@@ -527,6 +533,7 @@ final class EmiAnalyticsService
                     ) THEN 1 ELSE 0 END AS has_open_exception
              FROM cases c
              LEFT JOIN users u ON u.id = c.current_owner_id
+             LEFT JOIN roles ur ON ur.id = u.role_id
              WHERE {$whereSql}"
         );
         $cStmt->execute($params);
@@ -990,6 +997,120 @@ final class EmiAnalyticsService
             return $r;
         }, $shortfallRows), 0, 100);
 
+        $callersByCase = [];
+        $ohCountByCase = [];
+        if ($cases !== []) {
+            $cfCallerStmt = $pdo->prepare('SELECT DISTINCT case_id, user_id FROM case_feedback WHERE organization_id = :org_id');
+            $cfCallerStmt->execute([':org_id' => $orgId]);
+            foreach ($cfCallerStmt->fetchAll() as $fr) {
+                $callersByCase[(int)$fr['case_id']][(int)$fr['user_id']] = true;
+            }
+            $ohCntStmt = $pdo->prepare('SELECT case_id, COUNT(*) AS cnt FROM case_ownership_history WHERE organization_id = :org_id GROUP BY case_id');
+            $ohCntStmt->execute([':org_id' => $orgId]);
+            foreach ($ohCntStmt->fetchAll() as $ohr) {
+                $ohCountByCase[(int)$ohr['case_id']] = (int)$ohr['cnt'];
+            }
+        }
+
+        $cityPipeMap = [];
+        foreach ($cases as $c) {
+            $cid = (int)$c['id'];
+            $cityKey = (string)($c['city'] ?: 'Unknown');
+            if (!isset($cityPipeMap[$cityKey])) {
+                $cityPipeMap[$cityKey] = [
+                    'city' => $cityKey,
+                    'total_cases' => 0,
+                    'total_pos' => 0,
+                    'assigned_cases' => 0,
+                    'assigned_pos' => 0,
+                    'unassigned_cases' => 0,
+                    'unassigned_pos' => 0,
+                    'ready_pool_cases' => 0,
+                    'ready_pool_pos' => 0,
+                    'switched_call_cases' => 0,
+                    'execs' => [],
+                ];
+            }
+            $posP = AllocationEngine::toPaise((string)$c['principal_outstanding']);
+            $callersCnt = isset($callersByCase[$cid]) ? count($callersByCase[$cid]) : 0;
+            $ohCnt = $ohCountByCase[$cid] ?? 0;
+            $firstCallOwner = $c['first_call_owner_id'] !== null ? (int)$c['first_call_owner_id'] : null;
+            $currOwnerId = $c['current_owner_id'] !== null ? (int)$c['current_owner_id'] : null;
+            $isSwitched = ($callersCnt > 1)
+                || ($firstCallOwner !== null && $currOwnerId !== null && $firstCallOwner !== $currOwnerId)
+                || ($ohCnt >= 2 && $callersCnt >= 1);
+
+            $cityPipeMap[$cityKey]['total_cases']++;
+            $cityPipeMap[$cityKey]['total_pos'] += $posP;
+            if ($isSwitched) {
+                $cityPipeMap[$cityKey]['switched_call_cases']++;
+            }
+
+            if ($currOwnerId !== null) {
+                $cityPipeMap[$cityKey]['assigned_cases']++;
+                $cityPipeMap[$cityKey]['assigned_pos'] += $posP;
+                if (!isset($cityPipeMap[$cityKey]['execs'][$currOwnerId])) {
+                    $cityPipeMap[$cityKey]['execs'][$currOwnerId] = [
+                        'user_id' => $currOwnerId,
+                        'full_name' => (string)($c['owner_name'] ?? "User #{$currOwnerId}"),
+                        'employee_code' => (string)($c['owner_code'] ?? ''),
+                        'role' => (string)($c['owner_role'] ?? 'EMPLOYEE'),
+                        'case_count' => 0,
+                        'pos' => 0,
+                        'first_call_cases' => 0,
+                        'switched_call_cases' => 0,
+                    ];
+                }
+                $cityPipeMap[$cityKey]['execs'][$currOwnerId]['case_count']++;
+                $cityPipeMap[$cityKey]['execs'][$currOwnerId]['pos'] += $posP;
+                if ($firstCallOwner === $currOwnerId) {
+                    $cityPipeMap[$cityKey]['execs'][$currOwnerId]['first_call_cases']++;
+                } elseif ($firstCallOwner !== null && $firstCallOwner !== $currOwnerId) {
+                    $cityPipeMap[$cityKey]['execs'][$currOwnerId]['switched_call_cases']++;
+                }
+            } else {
+                $cityPipeMap[$cityKey]['unassigned_cases']++;
+                $cityPipeMap[$cityKey]['unassigned_pos'] += $posP;
+                if (($c['case_status'] ?? '') === 'READY_TO_ASSIGN') {
+                    $cityPipeMap[$cityKey]['ready_pool_cases']++;
+                    $cityPipeMap[$cityKey]['ready_pool_pos'] += $posP;
+                }
+            }
+        }
+
+        $cityPipeline = array_map(static function (array $acc): array {
+            $execs = array_values($acc['execs']);
+            usort($execs, static fn(array $a, array $b): int => $b['case_count'] <=> $a['case_count']);
+            $execsFormatted = array_map(static fn(array $ex): array => [
+                'user_id' => $ex['user_id'],
+                'full_name' => $ex['full_name'],
+                'employee_code' => $ex['employee_code'],
+                'role' => $ex['role'],
+                'case_count' => $ex['case_count'],
+                'pos' => AllocationEngine::paiseToDecimal($ex['pos']),
+                'first_call_cases' => $ex['first_call_cases'],
+                'switched_call_cases' => $ex['switched_call_cases'],
+            ], $execs);
+
+            return [
+                'city' => $acc['city'],
+                'total_cases' => $acc['total_cases'],
+                'total_pos' => AllocationEngine::paiseToDecimal($acc['total_pos']),
+                'assigned_cases' => $acc['assigned_cases'],
+                'assigned_pos' => AllocationEngine::paiseToDecimal($acc['assigned_pos']),
+                'unassigned_cases' => $acc['unassigned_cases'],
+                'unassigned_pos' => AllocationEngine::paiseToDecimal($acc['unassigned_pos']),
+                'ready_pool_cases' => $acc['ready_pool_cases'],
+                'ready_pool_pos' => AllocationEngine::paiseToDecimal($acc['ready_pool_pos']),
+                'switched_call_cases' => $acc['switched_call_cases'],
+                'executives' => $execsFormatted,
+            ];
+        }, array_values($cityPipeMap));
+        usort($cityPipeline, static function (array $a, array $b): int {
+            if ($b['total_cases'] !== $a['total_cases']) return $b['total_cases'] <=> $a['total_cases'];
+            return strcmp($a['city'], $b['city']);
+        });
+
         return [
             'banking_summary' => [
                 'total_cases' => count($cases),
@@ -1028,6 +1149,7 @@ final class EmiAnalyticsService
             ],
             'active_targets' => $activeTargets,
             'city_performance' => $cityPerf,
+            'city_pipeline' => $cityPipeline,
             'team_performance' => $teamPerf,
             'bucket_performance' => $bucketPerf,
             'shortfall_cases' => $shortfallRows,
@@ -1298,7 +1420,7 @@ final class EmiAnalyticsService
         }
         $idsSql = implode(',', array_map('intval', $authorizedClientIds));
         $cStmt = $pdo->prepare(
-            "SELECT id, client_id, bucket, emi_amount, principal_outstanding, approximate_foreclosure_amount, settlement_status
+            "SELECT id, client_id, bucket, emi_amount, principal_outstanding, approximate_foreclosure_amount, settlement_status, zero_credit_excluded
              FROM cases
              WHERE organization_id = :org_id AND client_id IN ({$idsSql})
                AND current_owner_id = :uid AND case_status IN ('ACTIVE','RELEASE_REQUESTED','ALREADY_PAID')"

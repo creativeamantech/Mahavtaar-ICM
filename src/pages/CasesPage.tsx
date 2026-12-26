@@ -14,6 +14,8 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Settings2,
+  ShieldCheck,
   Shuffle,
   SlidersHorizontal,
   Trash2,
@@ -23,8 +25,16 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { BulkQuickAssignModal, BulkReleaseConfirmModal } from '../components/cases/BulkCaseOperationsModal';
+import {
+  BulkDirectReassignModal,
+  BulkQuickAssignModal,
+  BulkReleaseConfirmModal,
+  BulkZeroCreditPaidModal,
+  type ExecutiveOption,
+} from '../components/cases/BulkCaseOperationsModal';
 import { CaseDrawer } from '../components/cases/CaseDrawer';
+import { CustomFeedbackOptionsModal } from '../components/cases/CustomFeedbackOptionsModal';
+import { FilterSummaryNote } from '../components/cases/FilterSummaryNote';
 import { SingleCaseModal } from '../components/cases/SingleCaseModal';
 import { Button } from '../components/ui/Button';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
@@ -38,13 +48,9 @@ import { MultiSelectDropdown } from '../components/ui/MultiSelectDropdown';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { useToast } from '../components/ui/Toast';
 import { useAuth } from '../context/AuthContext';
+import { useSummaryDock } from '../context/SummaryDockContext';
+import { useFeedbackOptions } from '../hooks/useFeedbackOptions';
 import { ApiRequestError, apiRequest, downloadAuthenticatedFile } from '../lib/api';
-import {
-  AVAILABILITY_OPTIONS,
-  FEEDBACK_TYPE_OPTIONS,
-  NON_CONTACTABLE_REASONS,
-  STANDARD_FEEDBACK_OPTIONS,
-} from '../lib/feedbackTaxonomy';
 import {
   formatCount,
   formatINR,
@@ -56,9 +62,11 @@ import {
 import type {
   CaseRecord,
   ClientRecord,
+  FilterSummaryMeta,
   ManagementDashboardKpis,
   ManagementDashboardResponse,
   ReachabilityCombo,
+  RoleCode,
   SavedViewRecord,
 } from '../types/domain';
 
@@ -66,7 +74,8 @@ interface CaseFacets {
   buckets: string[];
   cities: string[];
   states?: string[];
-  owners: Array<{ id: number; full_name: string; employee_code: string }>;
+  owners: Array<{ id: number; full_name: string; employee_code: string; city?: string | null; role?: RoleCode }>;
+  management_owners?: Array<{ id: number; full_name: string; employee_code: string; city?: string | null; role?: RoleCode }>;
 }
 
 const REACHABILITY_COMBO_META: Record<
@@ -128,9 +137,12 @@ const FILTER_KEYS = [
   'emi_min',
   'emi_max',
   'standard_feedback',
+  'standard_feedbacks',
   'non_contactable_reason',
+  'non_contactable_reasons',
   'availability',
   'feedback_type',
+  'feedback_today',
   'ref1_standard_feedback',
   'ref2_standard_feedback',
   'reachability_combo',
@@ -197,6 +209,8 @@ function sumDecimalStrings(values: string[]): string {
 export function CasesPage() {
   const { user, selectedClientId } = useAuth();
   const { pushToast } = useToast();
+  const { setSummaryDock, clearSummaryDock } = useSummaryDock();
+  const { options: feedbackOptions, setOptions: setFeedbackOptions } = useFeedbackOptions();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -238,10 +252,19 @@ export function CasesPage() {
   const emiMaxParam = searchParams.get('emi_max') ?? '';
   const sizeClassParam = searchParams.get('size_class') ?? '';
   const posRangeParam = searchParams.get('pos_range') ?? '';
-  const stdFbParam = searchParams.get('standard_feedback') ?? '';
-  const ncReasonParam = searchParams.get('non_contactable_reason') ?? '';
+  const selectedStdFeedbacks = useMemo(
+    () => parseCsvParam(searchParams, 'standard_feedbacks', 'standard_feedback'),
+    [searchParams]
+  );
+  const selectedNcReasons = useMemo(
+    () => parseCsvParam(searchParams, 'non_contactable_reasons', 'non_contactable_reason'),
+    [searchParams]
+  );
+  const stdFbParam = selectedStdFeedbacks.join(',');
+  const ncReasonParam = selectedNcReasons.join(',');
   const availParam = searchParams.get('availability') ?? '';
   const fbTypeParam = searchParams.get('feedback_type') ?? '';
+  const feedbackTodayParam = searchParams.get('feedback_today') === '1';
   const ref1FbParam = searchParams.get('ref1_standard_feedback') ?? '';
   const ref2FbParam = searchParams.get('ref2_standard_feedback') ?? '';
   const reachComboParam = searchParams.get('reachability_combo') ?? '';
@@ -275,10 +298,11 @@ export function CasesPage() {
       emiMaxParam ||
       sizeClassParam ||
       posRangeParam ||
-      stdFbParam ||
-      ncReasonParam ||
+      selectedStdFeedbacks.length > 0 ||
+      selectedNcReasons.length > 0 ||
       availParam ||
       fbTypeParam ||
+      feedbackTodayParam ||
       ref1FbParam ||
       ref2FbParam ||
       reachComboParam
@@ -292,6 +316,7 @@ export function CasesPage() {
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [savedViewsOpen, setSavedViewsOpen] = useState(false);
   const [addCaseOpen, setAddCaseOpen] = useState(false);
+  const [feedbackFormatOpen, setFeedbackFormatOpen] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const savedViewsRef = useRef<HTMLDivElement | null>(null);
 
@@ -299,6 +324,7 @@ export function CasesPage() {
   const [rows, setRows] = useState<CaseRecord[]>([]);
   const [total, setTotal] = useState(0);
   const [totalPos, setTotalPos] = useState('0.00');
+  const [filterSummary, setFilterSummary] = useState<FilterSummaryMeta | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [mgmtKpis, setMgmtKpis] = useState<ManagementDashboardKpis | null>(null);
@@ -313,6 +339,9 @@ export function CasesPage() {
   const [bulkLockAction, setBulkLockAction] = useState<'lock' | 'unlock' | null>(null);
   const [bulkReleaseOpen, setBulkReleaseOpen] = useState(false);
   const [bulkAssignOpen, setBulkAssignOpen] = useState(false);
+  const [bulkDirectReassignOpen, setBulkDirectReassignOpen] = useState(false);
+  const [bulkZeroCreditOpen, setBulkZeroCreditOpen] = useState(false);
+  const [bulkFilterMode, setBulkFilterMode] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportingPivot, setExportingPivot] = useState(false);
   const [exportingXlsx, setExportingXlsx] = useState(false);
@@ -400,6 +429,7 @@ export function CasesPage() {
     if (ncReasonParam) qs.set('non_contactable_reason', ncReasonParam);
     if (availParam) qs.set('availability', availParam);
     if (fbTypeParam) qs.set('feedback_type', fbTypeParam);
+    if (feedbackTodayParam) qs.set('feedback_today', '1');
     if (ref1FbParam) qs.set('ref1_standard_feedback', ref1FbParam);
     if (ref2FbParam) qs.set('ref2_standard_feedback', ref2FbParam);
     if (reachComboParam) qs.set('reachability_combo', reachComboParam);
@@ -430,6 +460,7 @@ export function CasesPage() {
     ncReasonParam,
     availParam,
     fbTypeParam,
+    feedbackTodayParam,
     ref1FbParam,
     ref2FbParam,
     reachComboParam,
@@ -483,6 +514,7 @@ export function CasesPage() {
       setRows(res.data);
       setTotal(res.meta?.total ?? res.data.length);
       setTotalPos(res.meta?.total_pos ?? '0.00');
+      setFilterSummary(res.meta?.filter_summary ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load cases.');
     } finally {
@@ -807,17 +839,28 @@ export function CasesPage() {
         clear: () => updateParams({ pos_range: null }),
       });
     }
-    if (stdFbParam) {
-      chips.push({ key: 'std_fb', label: `Feedback: ${stdFbParam}`, clear: () => updateParams({ standard_feedback: null }) });
+    if (selectedStdFeedbacks.length > 0) {
+      chips.push({
+        key: 'std_fb',
+        label: `Feedback: ${selectedStdFeedbacks.join(', ')}`,
+        clear: () => updateParams({ standard_feedback: null, standard_feedbacks: null }),
+      });
     }
-    if (ncReasonParam) {
-      chips.push({ key: 'nc_reason', label: `NC Reason: ${ncReasonParam}`, clear: () => updateParams({ non_contactable_reason: null }) });
+    if (selectedNcReasons.length > 0) {
+      chips.push({
+        key: 'nc_reason',
+        label: `NC Reason: ${selectedNcReasons.join(', ')}`,
+        clear: () => updateParams({ non_contactable_reason: null, non_contactable_reasons: null }),
+      });
     }
     if (availParam) {
       chips.push({ key: 'avail', label: `Availability: ${availParam}`, clear: () => updateParams({ availability: null }) });
     }
     if (fbTypeParam) {
       chips.push({ key: 'fb_type', label: `Type: ${fbTypeParam}`, clear: () => updateParams({ feedback_type: null }) });
+    }
+    if (feedbackTodayParam) {
+      chips.push({ key: 'fb_today', label: 'Worked Today (IST)', clear: () => updateParams({ feedback_today: null }) });
     }
     if (ref1FbParam) {
       chips.push({ key: 'ref1_fb', label: `REF 1: ${ref1FbParam}`, clear: () => updateParams({ ref1_standard_feedback: null }) });
@@ -856,6 +899,7 @@ export function CasesPage() {
     ncReasonParam,
     availParam,
     fbTypeParam,
+    feedbackTodayParam,
     ref1FbParam,
     ref2FbParam,
     reachComboParam,
@@ -876,7 +920,16 @@ export function CasesPage() {
     if (emiMinParam || emiMaxParam) count++;
     if (sizeClassParam) count++;
     if (posRangeParam) count++;
-    if (stdFbParam || ncReasonParam || availParam || fbTypeParam || ref1FbParam || ref2FbParam || reachComboParam) {
+    if (
+      stdFbParam ||
+      ncReasonParam ||
+      availParam ||
+      fbTypeParam ||
+      feedbackTodayParam ||
+      ref1FbParam ||
+      ref2FbParam ||
+      reachComboParam
+    ) {
       count++;
     }
     return count;
@@ -897,6 +950,7 @@ export function CasesPage() {
     ncReasonParam,
     availParam,
     fbTypeParam,
+    feedbackTodayParam,
     ref1FbParam,
     ref2FbParam,
     reachComboParam,
@@ -906,6 +960,111 @@ export function CasesPage() {
     const selectedRows = rows.filter((r) => selectedIds.includes(r.id));
     return sumDecimalStrings(selectedRows.map((r) => r.principal_outstanding));
   }, [rows, selectedIds]);
+
+  const assignableOwners = useMemo<ExecutiveOption[]>(() => {
+    const execs: ExecutiveOption[] = (facets.owners ?? []).map((o) => ({
+      ...o,
+      role: o.role ?? 'EMPLOYEE',
+    }));
+    const mgmt: ExecutiveOption[] = (facets.management_owners ?? [])
+      .filter((m) => !execs.some((e) => e.id === m.id))
+      .map((m) => ({
+        ...m,
+        role: m.role ?? 'MANAGEMENT',
+      }));
+    return [...execs, ...mgmt];
+  }, [facets.owners, facets.management_owners]);
+
+  const activeFilterScope = useMemo(() => {
+    const obj: Record<string, string> = {};
+    if (qParam) obj.q = qParam;
+    if (effectiveClientParam) obj.client_ids = effectiveClientParam;
+    if (assignParam) obj.assignment_state = assignParam;
+    if (ownershipDepthParam) obj.ownership_depth = ownershipDepthParam;
+    if (selectedStatuses.length > 0) obj.case_statuses = selectedStatuses.join(',');
+    if (settlementParam) obj.settlement_status = settlementParam;
+    if (paymentStateParam) obj.payment_state = paymentStateParam;
+    if (selectedBuckets.length > 0) obj.buckets = selectedBuckets.join(',');
+    if (selectedCities.length > 0) obj.cities = selectedCities.join(',');
+    if (selectedStates.length > 0) obj.states = selectedStates.join(',');
+    if (selectedOwners.length > 0) obj.executive_ids = selectedOwners.join(',');
+    if (posMinParam) obj.pos_min = posMinParam;
+    if (posMaxParam) obj.pos_max = posMaxParam;
+    if (emiMinParam) obj.emi_min = emiMinParam;
+    if (emiMaxParam) obj.emi_max = emiMaxParam;
+    if (sizeClassParam) obj.size_class = sizeClassParam;
+    if (posRangeParam) obj.pos_range = posRangeParam;
+    if (stdFbParam) obj.standard_feedback = stdFbParam;
+    if (ncReasonParam) obj.non_contactable_reason = ncReasonParam;
+    if (availParam) obj.availability = availParam;
+    if (fbTypeParam) obj.feedback_type = fbTypeParam;
+    if (feedbackTodayParam) obj.feedback_today = '1';
+    if (ref1FbParam) obj.ref1_standard_feedback = ref1FbParam;
+    if (ref2FbParam) obj.ref2_standard_feedback = ref2FbParam;
+    if (reachComboParam) obj.reachability_combo = reachComboParam;
+    return obj;
+  }, [
+    qParam,
+    effectiveClientParam,
+    assignParam,
+    ownershipDepthParam,
+    selectedStatuses,
+    settlementParam,
+    paymentStateParam,
+    selectedBuckets,
+    selectedCities,
+    selectedStates,
+    selectedOwners,
+    posMinParam,
+    posMaxParam,
+    emiMinParam,
+    emiMaxParam,
+    sizeClassParam,
+    posRangeParam,
+    stdFbParam,
+    ncReasonParam,
+    availParam,
+    fbTypeParam,
+    feedbackTodayParam,
+    ref1FbParam,
+    ref2FbParam,
+    reachComboParam,
+  ]);
+
+  useEffect(() => {
+    if (!isManagement || !filterSummary) return;
+    setSummaryDock({
+      title: 'Case Register Scope',
+      subtitle: activeChips.length > 0 ? `${activeChips.length} active filter(s)` : 'All cases in selected client scope',
+      summary: filterSummary,
+      activeFilterLabels: activeChips.map((c) => c.label),
+      quickActions:
+        total > 0
+          ? [
+              {
+                id: 'assign-filtered',
+                label: `Assign (${formatCount(total)})`,
+                variant: 'primary',
+                onClick: () => {
+                  setBulkFilterMode(true);
+                  setBulkAssignOpen(true);
+                },
+              },
+              {
+                id: 'reassign-filtered',
+                label: 'Reassign',
+                variant: 'secondary',
+                onClick: () => {
+                  setBulkFilterMode(true);
+                  setBulkDirectReassignOpen(true);
+                },
+              },
+            ]
+          : undefined,
+    });
+  }, [isManagement, filterSummary, activeChips, total, setSummaryDock]);
+
+  useEffect(() => () => clearSummaryDock(), [clearSummaryDock]);
 
   const assignedPctLabel = useMemo(() => {
     if (!mgmtKpis || mgmtKpis.total_cases === 0) return '0% allocated';
@@ -1238,6 +1397,14 @@ export function CasesPage() {
           <Button
             variant="secondary"
             size="sm"
+            onClick={() => setFeedbackFormatOpen(true)}
+            iconLeft={<Settings2 className="w-3.5 h-3.5" />}
+          >
+            Feedback Format
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={() => navigate('/imports')}
             iconLeft={<Upload className="w-3.5 h-3.5" />}
           >
@@ -1458,6 +1625,24 @@ export function CasesPage() {
                 }
               />
 
+              <select
+                aria-label="Sort cases by"
+                value={`${sortKey}:${sortOrder}`}
+                onChange={(e) => {
+                  const [nextSort, nextOrder] = e.target.value.split(':');
+                  updateParams({ sort: nextSort, order: nextOrder }, false);
+                }}
+                className="focus-ring min-h-[34px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+              >
+                <option value="principal_outstanding:desc">Sort: Highest POS</option>
+                <option value="principal_outstanding:asc">Sort: Lowest POS</option>
+                <option value="last_feedback_at:desc">Sort: Latest Feedback</option>
+                <option value="last_standard_feedback:asc">Sort: Feedback Category (A-Z)</option>
+                <option value="last_feedback_type:asc">Sort: Action Type</option>
+                <option value="paid_status:asc">Sort: Paid Status</option>
+                <option value="updated_at:desc">Sort: Recently Updated</option>
+              </select>
+
               <Button
                 variant={showAdvancedFilters || advancedActiveCount > 0 ? 'primary' : 'secondary'}
                 size="sm"
@@ -1662,34 +1847,38 @@ export function CasesPage() {
                   <option value="NEVER_CALLED">Never Called</option>
                 </select>
 
-                <select
-                  aria-label="Filter by Main Standard Feedback"
-                  value={stdFbParam}
-                  onChange={(e) => updateParams({ standard_feedback: e.target.value || null })}
-                  className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-                >
-                  <option value="">All Main Feedback</option>
-                  <option value="NEVER_CALLED">Never Called</option>
-                  {STANDARD_FEEDBACK_OPTIONS.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {opt}
-                    </option>
-                  ))}
-                </select>
+                <MultiSelectDropdown
+                  ariaLabel="Filter by Main Standard Feedback"
+                  allLabel="All Main Feedback"
+                  placeholder="feedback"
+                  compact
+                  options={[
+                    { value: 'NEVER_CALLED', label: 'Never Called' },
+                    ...feedbackOptions.standard_feedback_options.map((opt) => ({ value: opt, label: opt })),
+                  ]}
+                  selected={selectedStdFeedbacks}
+                  onChange={(next) =>
+                    updateParams({
+                      standard_feedback: null,
+                      standard_feedbacks: next.length > 0 ? next.join(',') : null,
+                    })
+                  }
+                />
 
-                <select
-                  aria-label="Filter by Non Contactable reason"
-                  value={ncReasonParam}
-                  onChange={(e) => updateParams({ non_contactable_reason: e.target.value || null })}
-                  className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
-                >
-                  <option value="">All NC Reasons</option>
-                  {NON_CONTACTABLE_REASONS.map((r) => (
-                    <option key={r} value={r}>
-                      {r}
-                    </option>
-                  ))}
-                </select>
+                <MultiSelectDropdown
+                  ariaLabel="Filter by Non Contactable reason"
+                  allLabel="All NC Reasons"
+                  placeholder="NC reasons"
+                  compact
+                  options={feedbackOptions.non_contactable_reasons.map((r) => ({ value: r, label: r }))}
+                  selected={selectedNcReasons}
+                  onChange={(next) =>
+                    updateParams({
+                      non_contactable_reason: null,
+                      non_contactable_reasons: next.length > 0 ? next.join(',') : null,
+                    })
+                  }
+                />
 
                 <select
                   aria-label="Filter by Availability"
@@ -1698,7 +1887,7 @@ export function CasesPage() {
                   className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
                 >
                   <option value="">All Availability</option>
-                  {AVAILABILITY_OPTIONS.map((a) => (
+                  {feedbackOptions.availability_options.map((a) => (
                     <option key={a} value={a}>
                       {a}
                     </option>
@@ -1712,12 +1901,21 @@ export function CasesPage() {
                   className="focus-ring min-h-[34px] px-2 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
                 >
                   <option value="">All Action Types</option>
-                  {FEEDBACK_TYPE_OPTIONS.map((t) => (
+                  {feedbackOptions.feedback_type_options.map((t) => (
                     <option key={t} value={t}>
                       Type: {t}
                     </option>
                   ))}
                 </select>
+
+                <label className="focus-within:ring-2 inline-flex items-center gap-2 min-h-[34px] px-2.5 py-1 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={feedbackTodayParam}
+                    onChange={(e) => updateParams({ feedback_today: e.target.checked ? '1' : null })}
+                  />
+                  <span>Worked Today (IST)</span>
+                </label>
 
                 <select
                   aria-label="Filter by REF 1 Feedback"
@@ -1727,7 +1925,7 @@ export function CasesPage() {
                 >
                   <option value="">All REF 1 Feedback</option>
                   <option value="NOT_LOGGED">REF 1 Not Logged</option>
-                  {STANDARD_FEEDBACK_OPTIONS.map((opt) => (
+                  {feedbackOptions.standard_feedback_options.map((opt) => (
                     <option key={opt} value={opt}>
                       R1: {opt}
                     </option>
@@ -1742,7 +1940,7 @@ export function CasesPage() {
                 >
                   <option value="">All REF 2 Feedback</option>
                   <option value="NOT_LOGGED">REF 2 Not Logged</option>
-                  {STANDARD_FEEDBACK_OPTIONS.map((opt) => (
+                  {feedbackOptions.standard_feedback_options.map((opt) => (
                     <option key={opt} value={opt}>
                       R2: {opt}
                     </option>
@@ -1812,27 +2010,85 @@ export function CasesPage() {
           )}
 
           {activeChips.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-1">
-              {activeChips.map((ch) => (
-                <span
-                  key={ch.key}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[6px] bg-[var(--brand-tint)] text-[var(--brand-primary)] text-[12px] font-medium"
-                >
-                  {ch.label}
-                  <button
-                    type="button"
-                    onClick={ch.clear}
-                    aria-label={`Remove ${ch.label}`}
-                    className="hover:opacity-75 cursor-pointer"
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {activeChips.map((ch) => (
+                  <span
+                    key={ch.key}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[6px] bg-[var(--brand-tint)] text-[var(--brand-primary)] text-[12px] font-medium"
                   >
-                    <X className="w-3 h-3" />
-                  </button>
-                </span>
-              ))}
+                    {ch.label}
+                    <button
+                      type="button"
+                      onClick={ch.clear}
+                      aria-label={`Remove ${ch.label}`}
+                      className="hover:opacity-75 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+              {total > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setBulkFilterMode(true);
+                      setBulkAssignOpen(true);
+                    }}
+                    iconLeft={<UserPlus className="w-3.5 h-3.5" />}
+                  >
+                    Assign Filtered ({formatCount(total)})
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setBulkFilterMode(true);
+                      setBulkDirectReassignOpen(true);
+                    }}
+                    iconLeft={<Shuffle className="w-3.5 h-3.5" />}
+                  >
+                    Reassign Filtered ({formatCount(total)})
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setBulkFilterMode(true);
+                      setBulkReleaseOpen(true);
+                    }}
+                    iconLeft={<RotateCcw className="w-3.5 h-3.5" />}
+                  >
+                    Release Filtered
+                  </Button>
+                </div>
+              )}
             </div>
           )}
         </div>
       </section>
+
+      {filterSummary && (activeChips.length > 0 || filterSummary.by_bucket.length > 0) && (
+        <FilterSummaryNote
+          summary={filterSummary}
+          activeFilterLabels={activeChips.map((c) => c.label)}
+          onSelectBucket={(b) => {
+            const next = selectedBuckets.includes(b)
+              ? selectedBuckets.filter((x) => x !== b)
+              : [b];
+            updateParams({ bucket: null, buckets: next.length > 0 ? next.join(',') : null });
+          }}
+          onSelectCity={(c) => {
+            const next = selectedCities.includes(c)
+              ? selectedCities.filter((x) => x !== c)
+              : [c];
+            updateParams({ city: null, cities: next.length > 0 ? next.join(',') : null });
+          }}
+        />
+      )}
 
       {/* Case Register Grid & Mobile Cards */}
       <DataTable
@@ -1886,7 +2142,10 @@ export function CasesPage() {
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => setBulkAssignOpen(true)}
+              onClick={() => {
+                setBulkFilterMode(false);
+                setBulkAssignOpen(true);
+              }}
               iconLeft={<UserPlus className="w-3.5 h-3.5" />}
             >
               Quick Assign
@@ -1894,10 +2153,35 @@ export function CasesPage() {
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => setBulkReleaseOpen(true)}
+              onClick={() => {
+                setBulkFilterMode(false);
+                setBulkDirectReassignOpen(true);
+              }}
+              iconLeft={<Shuffle className="w-3.5 h-3.5" />}
+            >
+              Bulk Reassign
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setBulkFilterMode(false);
+                setBulkReleaseOpen(true);
+              }}
               iconLeft={<RotateCcw className="w-3.5 h-3.5" />}
             >
               Bulk Release
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              onClick={() => {
+                setBulkFilterMode(false);
+                setBulkZeroCreditOpen(true);
+              }}
+              iconLeft={<ShieldCheck className="w-3.5 h-3.5" />}
+            >
+              Mark Paid (0 Credit)
             </Button>
             <Button
               variant="secondary"
@@ -2014,9 +2298,19 @@ export function CasesPage() {
 
       <BulkReleaseConfirmModal
         open={bulkReleaseOpen}
-        onClose={() => setBulkReleaseOpen(false)}
-        titleLabel={`${formatCount(selectedIds.length)} Selected Cases`}
-        caseIds={selectedIds.map((id) => Number(id)).filter((n) => Number.isInteger(n) && n > 0)}
+        onClose={() => {
+          setBulkReleaseOpen(false);
+          setBulkFilterMode(false);
+        }}
+        titleLabel={
+          bulkFilterMode ? `Filtered Scope (${formatCount(total)})` : `${formatCount(selectedIds.length)} Selected Cases`
+        }
+        caseIds={
+          bulkFilterMode
+            ? undefined
+            : selectedIds.map((id) => Number(id)).filter((n) => Number.isInteger(n) && n > 0)
+        }
+        filters={bulkFilterMode ? activeFilterScope : undefined}
         onSuccess={() => {
           setSelectedIds([]);
           loadCases();
@@ -2026,15 +2320,76 @@ export function CasesPage() {
 
       <BulkQuickAssignModal
         open={bulkAssignOpen}
-        onClose={() => setBulkAssignOpen(false)}
-        titleLabel={`${formatCount(selectedIds.length)} Selected Cases`}
-        executives={facets.owners}
-        caseIds={selectedIds.map((id) => Number(id)).filter((n) => Number.isInteger(n) && n > 0)}
+        onClose={() => {
+          setBulkAssignOpen(false);
+          setBulkFilterMode(false);
+        }}
+        titleLabel={
+          bulkFilterMode ? `Filtered Scope (${formatCount(total)})` : `${formatCount(selectedIds.length)} Selected Cases`
+        }
+        executives={assignableOwners}
+        caseIds={
+          bulkFilterMode
+            ? undefined
+            : selectedIds.map((id) => Number(id)).filter((n) => Number.isInteger(n) && n > 0)
+        }
+        filters={bulkFilterMode ? activeFilterScope : undefined}
         onSuccess={() => {
           setSelectedIds([]);
           loadCases();
           loadPortfolioKpis();
         }}
+      />
+
+      <BulkDirectReassignModal
+        open={bulkDirectReassignOpen}
+        onClose={() => {
+          setBulkDirectReassignOpen(false);
+          setBulkFilterMode(false);
+        }}
+        titleLabel={
+          bulkFilterMode ? `Filtered Scope (${formatCount(total)})` : `${formatCount(selectedIds.length)} Selected Cases`
+        }
+        executives={assignableOwners}
+        caseIds={
+          bulkFilterMode
+            ? undefined
+            : selectedIds.map((id) => Number(id)).filter((n) => Number.isInteger(n) && n > 0)
+        }
+        filters={bulkFilterMode ? activeFilterScope : undefined}
+        onSuccess={() => {
+          setSelectedIds([]);
+          loadCases();
+          loadPortfolioKpis();
+        }}
+      />
+
+      <BulkZeroCreditPaidModal
+        open={bulkZeroCreditOpen}
+        onClose={() => {
+          setBulkZeroCreditOpen(false);
+          setBulkFilterMode(false);
+        }}
+        titleLabel={
+          bulkFilterMode ? `Filtered Scope (${formatCount(total)})` : `${formatCount(selectedIds.length)} Selected Cases`
+        }
+        caseIds={
+          bulkFilterMode
+            ? undefined
+            : selectedIds.map((id) => Number(id)).filter((n) => Number.isInteger(n) && n > 0)
+        }
+        filters={bulkFilterMode ? activeFilterScope : undefined}
+        onSuccess={() => {
+          setSelectedIds([]);
+          loadCases();
+          loadPortfolioKpis();
+        }}
+      />
+
+      <CustomFeedbackOptionsModal
+        open={feedbackFormatOpen}
+        onClose={() => setFeedbackFormatOpen(false)}
+        onUpdated={(payload) => setFeedbackOptions(payload)}
       />
     </div>
   );

@@ -6,30 +6,26 @@ import {
   Briefcase,
   Building2,
   CalendarClock,
-  IndianRupee,
+  Eye,
   MapPin,
-  Phone,
   PhoneCall,
   RefreshCw,
-  Send,
   Shield,
   Target,
-  UploadCloud,
   UserCheck,
   Wallet,
 } from 'lucide-react';
+import { RevealAndDialModal } from '../components/cases/RevealAndDialModal';
+import { QuickTransferModal } from '../components/transfers/QuickTransferModal';
 import { Button } from '../components/ui/Button';
 import { KpiCard } from '../components/ui/KpiCard';
+import { PieChartCard } from '../components/ui/PieChartCard';
 import { StatusBadge } from '../components/ui/StatusBadge';
+import { useToast } from '../components/ui/Toast';
 import { useAuth } from '../context/AuthContext';
 import { ApiRequestError, apiRequest } from '../lib/api';
-import {
-  buildTelHref,
-  buildWhatsAppReminderMessage,
-  normalizeIndianMobile,
-} from '../lib/contactActions';
 import { formatCount, formatINR, formatINRCompact, formatISTDateTime } from '../lib/format';
-import type { EmployeeDashboardResponse, WorkModeResponse } from '../types/domain';
+import type { CaseDetailResponse, CaseRecord, EmployeeDashboardResponse, WorkModeResponse } from '../types/domain';
 
 function formatSecsCompact(sec: number | null | undefined): string {
   if (sec === null || sec === undefined || !Number.isFinite(sec)) return '—';
@@ -50,12 +46,18 @@ function toPaise(val: string): bigint {
 
 export function EmployeeHomePage() {
   const navigate = useNavigate();
+  const { pushToast } = useToast();
   const { user, authorizedClients, organization } = useAuth();
   const [dashboard, setDashboard] = useState<EmployeeDashboardResponse | null>(null);
   const [workMode, setWorkMode] = useState<WorkModeResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+  const [dialCase, setDialCase] = useState<CaseRecord | null>(null);
+  const [loadingDialCaseId, setLoadingDialCaseId] = useState<number | null>(null);
+  const [transferCases, setTransferCases] = useState<CaseRecord[]>([]);
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [loadingTransferCases, setLoadingTransferCases] = useState(false);
 
   const loadDashboard = useCallback(async () => {
     setLoading(true);
@@ -74,6 +76,42 @@ export function EmployeeHomePage() {
       setLoading(false);
     }
   }, []);
+
+  const openRevealModalForCase = useCallback(
+    async (caseId: number) => {
+      setLoadingDialCaseId(caseId);
+      try {
+        const res = await apiRequest<CaseDetailResponse>(`/cases/${caseId}`);
+        setDialCase(res.data.case);
+      } catch (err) {
+        pushToast({
+          kind: 'error',
+          title: 'Could not open case dialer',
+          message: err instanceof ApiRequestError ? err.message : 'Unable to load case details.',
+        });
+      } finally {
+        setLoadingDialCaseId(null);
+      }
+    },
+    [pushToast]
+  );
+
+  const openTransferActive = useCallback(async () => {
+    setLoadingTransferCases(true);
+    try {
+      const res = await apiRequest<CaseRecord[]>('/cases?case_status=ACTIVE&per_page=100');
+      setTransferCases(res.data);
+      setTransferOpen(true);
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Could not load active cases',
+        message: err instanceof ApiRequestError ? err.message : 'Unable to fetch active cases.',
+      });
+    } finally {
+      setLoadingTransferCases(false);
+    }
+  }, [pushToast]);
 
   useEffect(() => {
     loadDashboard();
@@ -106,7 +144,16 @@ export function EmployeeHomePage() {
             {lastUpdated ? ` · Updated ${formatISTDateTime(lastUpdated)} IST` : ''}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void openTransferActive()}
+            loading={loadingTransferCases}
+            iconLeft={<ArrowRightLeft className="w-3.5 h-3.5" />}
+          >
+            Transfer Cases
+          </Button>
           <Button
             variant="secondary"
             size="sm"
@@ -120,12 +167,12 @@ export function EmployeeHomePage() {
         </div>
       </div>
 
-      {/* Primary KPIs: Cases, POS, Pending Releases, Incoming Transfers */}
+      {/* Primary 4-KPI Row */}
       <section aria-label="My portfolio summary" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <KpiCard
           label="My Active Cases"
           value={formatCount(activeCases)}
-          secondaryValue={`Capacity limit: ${formatCount(user.max_active_cases)}`}
+          secondaryValue={`Capacity limit: ${formatCount(user.max_active_cases)} · ${formatCount(dashboard?.zero_feedback_cases ?? 0)} zero-feedback`}
           definitionTooltip="Active cases currently assigned to your ownership interval."
           icon={<Briefcase className="w-4 h-4" />}
           loading={loading}
@@ -146,127 +193,124 @@ export function EmployeeHomePage() {
           onClick={() => navigate('/my-cases')}
         />
         <KpiCard
-          label="Pending Release Requests"
-          value={formatCount(dashboard?.pending_release_requests ?? 0)}
-          secondaryValue="Awaiting management review or clarification"
-          icon={<UploadCloud className="w-4 h-4" />}
-          loading={loading}
-          onClick={() => navigate('/releases')}
-        />
-        <KpiCard
-          label="Incoming Transfer Requests"
-          value={formatCount(dashboard?.incoming_transfer_requests ?? 0)}
-          secondaryValue={`${formatCount(dashboard?.reassigned_paid_cases ?? 0)} reassigned Paid case(s)`}
+          label="Transfers & Releases"
+          value={formatCount(
+            (dashboard?.incoming_transfer_requests ?? 0) + (dashboard?.pending_release_requests ?? 0)
+          )}
+          secondaryValue={`${formatCount(dashboard?.incoming_transfer_requests ?? 0)} incoming · ${formatCount(dashboard?.pending_release_requests ?? 0)} releases`}
           icon={<ArrowRightLeft className="w-4 h-4" />}
           loading={loading}
           onClick={() => navigate('/transfers?tab=incoming')}
         />
-      </section>
-
-      {/* Strictly Separated Collections Cards: DAC, ECS, SPECIAL + Companion Total */}
-      <section aria-label="My collections by channel" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
         <KpiCard
-          label="My DAC Collection"
-          value={dashboard ? formatINRCompact(dashboard.dac_collection) : '₹0'}
-          exactValueTooltip={dashboard ? formatINR(dashboard.dac_collection) : undefined}
-          secondaryValue={
-            dashboard
-              ? `${formatCount(dashboard.dac_count)} Paid DAC`
-              : '0 Paid DAC'
-          }
-          definitionTooltip="Verified Paid DAC collections attributed strictly by actual payment timestamp to your ownership intervals."
-          accentColorVar="var(--pay-dac)"
-          icon={<IndianRupee className="w-4 h-4" />}
-          loading={loading}
-          onClick={() => navigate('/payments')}
-        />
-        <KpiCard
-          label="My ECS Collection"
-          value={dashboard ? formatINRCompact(dashboard.ecs_collection) : '₹0'}
-          exactValueTooltip={dashboard ? formatINR(dashboard.ecs_collection) : undefined}
-          secondaryValue={
-            dashboard
-              ? `${formatCount(dashboard.ecs_count)} Paid ECS`
-              : '0 Paid ECS'
-          }
-          definitionTooltip="Verified Paid ECS mandate collections tracked separately. Never combined into DAC."
-          accentColorVar="var(--pay-ecs)"
-          icon={<IndianRupee className="w-4 h-4" />}
-          loading={loading}
-          onClick={() => navigate('/payments')}
-        />
-        <KpiCard
-          label="My Special Collection"
-          value={dashboard ? formatINRCompact(dashboard.special_collection) : '₹0'}
-          exactValueTooltip={dashboard ? formatINR(dashboard.special_collection) : undefined}
-          secondaryValue={
-            dashboard
-              ? `${formatCount(dashboard.special_count)} Paid Special`
-              : '0 Paid Special'
-          }
-          definitionTooltip="Verified Paid SPECIAL settlements/schemes tracked separately. Never combined into DAC."
-          accentColorVar="var(--pay-special)"
-          icon={<IndianRupee className="w-4 h-4" />}
-          loading={loading}
-          onClick={() => navigate('/payments')}
-        />
-        <KpiCard
-          label="My Total Collection"
-          value={dashboard ? formatINRCompact(dashboard.total_collection) : '₹0'}
-          exactValueTooltip={dashboard ? formatINR(dashboard.total_collection) : undefined}
-          secondaryValue="DAC + ECS + SPECIAL combined"
-          definitionTooltip="Sum of verified Paid DAC, ECS, and SPECIAL attributed to your ownership intervals (used for Total EMI = Total / EMI)."
-          icon={<IndianRupee className="w-4 h-4" />}
-          loading={loading}
-          onClick={() => navigate('/payments')}
-        />
-      </section>
-
-      {/* Team EMI Resolution & Rollback Performance (Strictly Full-EMI Team Formula) */}
-      <section aria-label="My Team EMI resolution KPIs" className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <KpiCard
-          label="Team Paid POS"
+          label="Team Paid % & Full EMIs"
           value={dashboard ? `${dashboard.team_paid_pct}%` : '0.00%'}
-          exactValueTooltip={dashboard ? formatINR(dashboard.team_paid_pos) : undefined}
-          secondaryValue={
-            dashboard
-              ? `${formatINRCompact(dashboard.team_paid_pos)} · ${formatCount(dashboard.team_paid_cases)} loan(s)`
-              : '0 loan(s)'
-          }
-          definitionTooltip="Principal exposure on cases meeting full EMI threshold, Settlement, or Foreclosure (excludes POS-clear below 1 EMI)."
+          exactValueTooltip={dashboard ? `Team Paid POS ${formatINR(dashboard.team_paid_pos)} · Total Paid ${formatINR(dashboard.total_collection)}` : undefined}
+          secondaryValue={`${formatCount(dashboard?.full_emis_total ?? 0)} full EMI(s) · Rollback ${dashboard?.team_rollback_pct ?? '0.00'}%`}
+          definitionTooltip="Principal exposure on cases meeting full EMI threshold, Settlement, or Foreclosure."
+          icon={<Target className="w-4 h-4" />}
           loading={loading}
           onClick={() => navigate('/my-cases')}
         />
-        <KpiCard
-          label="Team Rollback POS"
-          value={dashboard ? `${dashboard.team_rollback_pct}%` : '0.00%'}
-          exactValueTooltip={dashboard ? formatINR(dashboard.team_rollback_pos) : undefined}
-          secondaryValue={
-            dashboard
-              ? `${formatINRCompact(dashboard.team_rollback_pos)} · ${formatCount(dashboard.team_rollback_cases)} loan(s)`
-              : '0 loan(s)'
-          }
-          definitionTooltip="2+ Full EMIs or Foreclosure resolution performance metric (excludes Settlements and POS-clear below 2 EMIs)."
-          loading={loading}
-          onClick={() => navigate('/my-cases')}
-        />
-        <KpiCard
-          label="Total / Full EMIs"
-          value={dashboard?.total_emis_sum ?? '0.00'}
-          secondaryValue={`${formatCount(dashboard?.full_emis_total ?? 0)} POS-capped full EMI(s)`}
-          definitionTooltip="Total EMI = Total Paid / EMI summed across assigned cases, alongside POS-capped full EMIs."
-          loading={loading}
-          onClick={() => navigate('/payments')}
-        />
-        <KpiCard
-          label="Next EMI Shortfall"
-          value={dashboard ? formatINRCompact(dashboard.shortfall_total) : '₹0'}
-          exactValueTooltip={dashboard ? formatINR(dashboard.shortfall_total) : undefined}
-          secondaryValue="Gap to complete next EMI on partial Paid loans"
-          definitionTooltip="Amount needed across your partial-paid accounts to reach the next full EMI milestone."
-          loading={loading}
-          onClick={() => navigate('/my-cases')}
-        />
+      </section>
+
+      {/* 2 Interactive SVG Donut Visuals + Compact EMI Summary Ribbon */}
+      <section aria-label="My collections and EMI resolution charts" className="flex flex-col gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <PieChartCard
+            title="My Collections by Channel (DAC / ECS / SPECIAL)"
+            subtitle="Strictly separated verified Paid receipts attributed by payment timestamp"
+            valueFormat="inr"
+            centerLabel="Total Paid"
+            centerValue={dashboard ? formatINRCompact(dashboard.total_collection) : '₹0'}
+            slices={[
+              {
+                key: 'DAC',
+                label: 'DAC Collection',
+                value: Number(dashboard?.dac_collection ?? 0),
+                amountInr: dashboard?.dac_collection ?? '0.00',
+                color: 'var(--pay-dac)',
+                sublabel: `${formatCount(dashboard?.dac_count ?? 0)} Paid DAC`,
+              },
+              {
+                key: 'ECS',
+                label: 'ECS Collection',
+                value: Number(dashboard?.ecs_collection ?? 0),
+                amountInr: dashboard?.ecs_collection ?? '0.00',
+                color: 'var(--pay-ecs)',
+                sublabel: `${formatCount(dashboard?.ecs_count ?? 0)} Paid ECS`,
+              },
+              {
+                key: 'SPECIAL',
+                label: 'SPECIAL Collection',
+                value: Number(dashboard?.special_collection ?? 0),
+                amountInr: dashboard?.special_collection ?? '0.00',
+                color: 'var(--pay-special)',
+                sublabel: `${formatCount(dashboard?.special_count ?? 0)} Paid Special`,
+              },
+            ]}
+            onSliceClick={() => navigate('/payments')}
+            footer={
+              <div className="flex flex-wrap items-center justify-between gap-2 tabular-nums">
+                <span>Total Collected: <strong>{dashboard ? formatINR(dashboard.total_collection) : '₹0.00'}</strong></span>
+                <button
+                  type="button"
+                  onClick={() => navigate('/payments')}
+                  className="text-[var(--brand-primary)] hover:underline cursor-pointer font-medium"
+                >
+                  Open Payments →
+                </button>
+              </div>
+            }
+          />
+
+          <PieChartCard
+            title="My Portfolio EMI Resolution Split"
+            subtitle="Rollback (2+ EMI / FC) vs 1-EMI Team Paid vs Remaining Active"
+            centerLabel="Active Cases"
+            centerValue={formatCount(activeCases)}
+            slices={(() => {
+              const rb = dashboard?.team_rollback_cases ?? 0;
+              const singleEmiOrSettle = Math.max(0, (dashboard?.team_paid_cases ?? 0) - rb);
+              const remaining = Math.max(0, activeCases - (dashboard?.team_paid_cases ?? 0));
+              return [
+                {
+                  key: 'ROLLBACK',
+                  label: 'Rollback (2+ EMIs / FC)',
+                  value: rb,
+                  amountInr: dashboard?.team_rollback_pos ?? '0.00',
+                  color: 'var(--brand-primary)',
+                  sublabel: `${dashboard?.team_rollback_pct ?? '0.00'}% of active POS`,
+                },
+                {
+                  key: 'TEAM_PAID',
+                  label: '1-EMI / Settlement Paid',
+                  value: singleEmiOrSettle,
+                  color: '#39A94A',
+                  sublabel: `Total Team Paid: ${dashboard?.team_paid_pct ?? '0.00'}%`,
+                },
+                {
+                  key: 'ACTIVE',
+                  label: 'Remaining Active Unresolved',
+                  value: remaining,
+                  color: '#F59E0B',
+                  sublabel: `Next shortfall: ${dashboard ? formatINRCompact(dashboard.shortfall_total) : '₹0'}`,
+                },
+              ];
+            })()}
+            onSliceClick={() => navigate('/my-cases')}
+            footer={
+              <div className="flex flex-wrap items-center justify-between gap-2 tabular-nums">
+                <span>
+                  Total EMIs: <strong>{dashboard?.total_emis_sum ?? '0.00'}</strong> ({formatCount(dashboard?.full_emis_total ?? 0)} full)
+                </span>
+                <span>
+                  Next EMI Shortfall: <strong className="text-[var(--status-warn-fg)]">{dashboard ? formatINRCompact(dashboard.shortfall_total) : '₹0'}</strong>
+                </span>
+              </div>
+            }
+          />
+        </div>
       </section>
 
       {/* Today's Working / Break / Idle & Call Activity Stats */}
@@ -497,18 +541,6 @@ export function EmployeeHomePage() {
           ) : (
             <div className="flex flex-col gap-2 max-h-[300px] overflow-y-auto">
               {dashboard.ptp_followups.items.map((fu) => {
-                const telHref = buildTelHref(fu.mobile_number);
-                const cleanMob = normalizeIndianMobile(fu.mobile_number);
-                const waText = buildWhatsAppReminderMessage({
-                  customer_name: fu.customer_name,
-                  agreement_id: fu.agreement_id,
-                  emi_amount: fu.emi_amount,
-                  principal_outstanding: fu.principal_outstanding,
-                  client_name: fu.client_name,
-                });
-                const waHref = cleanMob
-                  ? `https://wa.me/91${cleanMob}?text=${encodeURIComponent(waText)}`
-                  : null;
                 const badgeStyle =
                   fu.schedule_bucket === 'OVERDUE'
                     ? 'bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]'
@@ -535,7 +567,7 @@ export function EmployeeHomePage() {
                         )}
                       </div>
                       <div className="font-medium text-[var(--text-primary)] truncate mt-0.5">
-                        {fu.customer_name} · {fu.city} · POS {formatINRCompact(fu.principal_outstanding)}
+                        {fu.customer_name} · <span className="font-mono text-[11px] text-[var(--text-muted)]">+91 {fu.mobile_number}</span> · {fu.city} · POS {formatINRCompact(fu.principal_outstanding)}
                       </div>
                       <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
                         Due: {formatISTDateTime(fu.next_follow_up_at)}
@@ -543,30 +575,21 @@ export function EmployeeHomePage() {
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {telHref && (
-                        <a
-                          href={telHref}
-                          className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
-                        >
-                          <Phone className="w-3 h-3" aria-hidden="true" /> Call
-                        </a>
-                      )}
-                      {waHref && (
-                        <a
-                          href={waHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] no-underline"
-                        >
-                          <Send className="w-3 h-3" aria-hidden="true" /> WA
-                        </a>
-                      )}
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        loading={loadingDialCaseId === fu.case_id}
+                        onClick={() => void openRevealModalForCase(fu.case_id)}
+                        iconLeft={<Eye className="w-3.5 h-3.5" />}
+                      >
+                        Reveal &amp; Dial
+                      </Button>
                       <Button
                         variant="ghost"
                         size="sm"
                         onClick={() => navigate(`/telecalling?q=${encodeURIComponent(fu.agreement_id)}`)}
                       >
-                        Log
+                        Queue
                       </Button>
                     </div>
                   </div>
@@ -860,6 +883,21 @@ export function EmployeeHomePage() {
           </div>
         </section>
       </div>
+
+      <RevealAndDialModal
+        caseRecord={dialCase}
+        onClose={() => setDialCase(null)}
+        onContactsUpdated={(updated) => setDialCase(updated)}
+        onSaved={loadDashboard}
+      />
+
+      <QuickTransferModal
+        open={transferOpen}
+        onClose={() => setTransferOpen(false)}
+        cases={transferCases}
+        contextLabel="Your currently ACTIVE assigned cases"
+        onTransferred={loadDashboard}
+      />
     </div>
   );
 }

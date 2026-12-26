@@ -1,10 +1,15 @@
 import { useMemo, useState } from 'react';
-import { Download, ExternalLink, FileSpreadsheet, PhoneCall, RotateCcw, UserPlus } from 'lucide-react';
+import { Download, ExternalLink, FileSpreadsheet, PhoneCall, RotateCcw, Shuffle, UserPlus } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { formatCount, formatINR, formatINRCompact } from '../../lib/format';
 import type { FeedbackAnalyticsBundle, FeedbackCategoryRow } from '../../types/domain';
 import { Button } from '../ui/Button';
-import { BulkQuickAssignModal, BulkReleaseConfirmModal } from './BulkCaseOperationsModal';
+import {
+  BulkDirectReassignModal,
+  BulkQuickAssignModal,
+  BulkReleaseConfirmModal,
+  type ExecutiveOption,
+} from './BulkCaseOperationsModal';
 
 type FeedbackDimension =
   | 'main_standard'
@@ -21,7 +26,7 @@ export interface FeedbackAnalyticsSectionProps {
   buildCaseRegisterLink: (overrides?: Record<string, string | null>) => string;
   telecallingQueryString?: string;
   isManagement?: boolean;
-  executives?: Array<{ id: number; full_name: string; employee_code: string; city?: string | null }>;
+  executives?: ExecutiveOption[];
   baseFilterParams?: Record<string, string>;
   onBulkCompleted?: () => void;
   onExportPivotCsv?: () => void;
@@ -73,9 +78,13 @@ export function FeedbackAnalyticsSection({
   const [bulkAssignTarget, setBulkAssignTarget] = useState<{ label: string; filters: Record<string, string> } | null>(
     null
   );
+  const [bulkReassignTarget, setBulkReassignTarget] = useState<{ label: string; filters: Record<string, string> } | null>(
+    null
+  );
 
   const stableReleaseFilters = useMemo(() => bulkReleaseTarget?.filters, [bulkReleaseTarget]);
   const stableAssignFilters = useMemo(() => bulkAssignTarget?.filters, [bulkAssignTarget]);
+  const stableReassignFilters = useMemo(() => bulkReassignTarget?.filters, [bulkReassignTarget]);
 
   if (loading && !analytics) {
     return (
@@ -203,18 +212,32 @@ export function FeedbackAnalyticsSection({
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             {isManagement && (analytics.all_3_unreachable_cases ?? 0) > 0 && (
-              <button
-                type="button"
-                onClick={() =>
-                  setBulkReleaseTarget({
-                    label: `All 3 Unreachable (${formatCount(analytics.all_3_unreachable_cases ?? 0)})`,
-                    filters: toBulkFilterRecord(baseFilterParams, 'reachability_combo=ALL_3_UNREACHABLE'),
-                  })
-                }
-                className="focus-ring inline-flex items-center gap-1 px-2.5 py-1 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--status-danger-fg)] hover:border-[var(--status-danger-fg)] cursor-pointer"
-              >
-                <RotateCcw className="w-3 h-3" /> Bulk Release
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setBulkReassignTarget({
+                      label: `All 3 Unreachable (${formatCount(analytics.all_3_unreachable_cases ?? 0)})`,
+                      filters: toBulkFilterRecord(baseFilterParams, 'reachability_combo=ALL_3_UNREACHABLE'),
+                    })
+                  }
+                  className="focus-ring inline-flex items-center gap-1 px-2.5 py-1 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--brand-primary)] cursor-pointer"
+                >
+                  <Shuffle className="w-3 h-3" /> Bulk Reassign
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setBulkReleaseTarget({
+                      label: `All 3 Unreachable (${formatCount(analytics.all_3_unreachable_cases ?? 0)})`,
+                      filters: toBulkFilterRecord(baseFilterParams, 'reachability_combo=ALL_3_UNREACHABLE'),
+                    })
+                  }
+                  className="focus-ring inline-flex items-center gap-1 px-2.5 py-1 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--status-danger-fg)] hover:border-[var(--status-danger-fg)] cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" /> Bulk Release
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -245,6 +268,20 @@ export function FeedbackAnalyticsSection({
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
+            {isManagement && (analytics.main_nc_ref_reachable_cases ?? 0) > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setBulkReassignTarget({
+                    label: `Main NC · REF OK (${formatCount(analytics.main_nc_ref_reachable_cases ?? 0)})`,
+                    filters: toBulkFilterRecord(baseFilterParams, 'reachability_combo=MAIN_NC_REF_REACHABLE'),
+                  })
+                }
+                className="focus-ring inline-flex items-center gap-1 px-2.5 py-1 rounded-[6px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--brand-primary)] cursor-pointer"
+              >
+                <Shuffle className="w-3 h-3" /> Bulk Reassign
+              </button>
+            )}
             <button
               type="button"
               onClick={() => navigate('/telecalling?feedback_filter=MAIN_NC_REF_REACHABLE')}
@@ -399,10 +436,23 @@ export function FeedbackAnalyticsSection({
                                     filters: toBulkFilterRecord(baseFilterParams, row.drill_params),
                                   })
                                 }
-                                title="Quick-assign unassigned/ready cases in this category to one executive"
+                                title="Quick-assign unassigned/ready cases in this category to one executive or Management"
                                 className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--text-primary)] hover:border-[var(--brand-primary)] hover:text-[var(--brand-primary)] cursor-pointer"
                               >
                                 <UserPlus className="w-3 h-3" /> Quick Assign
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setBulkReassignTarget({
+                                    label: `${row.label} (${formatCount(row.case_count)})`,
+                                    filters: toBulkFilterRecord(baseFilterParams, row.drill_params),
+                                  })
+                                }
+                                title="Bulk reassign active or pool cases matching City / Bucket / Feedback to another executive or Management"
+                                className="focus-ring inline-flex items-center gap-1 px-2 py-1 rounded-[5px] border border-[var(--border-default)] bg-[var(--bg-canvas)] text-[11px] font-medium text-[var(--brand-primary)] hover:border-[var(--brand-primary)] cursor-pointer"
+                              >
+                                <Shuffle className="w-3 h-3" /> Bulk Reassign
                               </button>
                               <button
                                 type="button"
@@ -452,6 +502,14 @@ export function FeedbackAnalyticsSection({
             titleLabel={bulkAssignTarget?.label ?? 'Category'}
             executives={executives}
             filters={stableAssignFilters}
+            onSuccess={() => onBulkCompleted?.()}
+          />
+          <BulkDirectReassignModal
+            open={Boolean(bulkReassignTarget)}
+            onClose={() => setBulkReassignTarget(null)}
+            titleLabel={bulkReassignTarget?.label ?? 'Category'}
+            executives={executives}
+            filters={stableReassignFilters}
             onSuccess={() => onBulkCompleted?.()}
           />
         </>

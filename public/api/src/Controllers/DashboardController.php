@@ -415,6 +415,7 @@ final class DashboardController
             'banking_summary' => $bankingBundle['banking_summary'],
             'active_targets' => $bankingBundle['active_targets'],
             'city_performance' => $bankingBundle['city_performance'],
+            'city_pipeline' => $bankingBundle['city_pipeline'],
             'team_performance' => $bankingBundle['team_performance'],
             'bucket_performance' => $bankingBundle['bucket_performance'],
             'shortfall_cases' => $bankingBundle['shortfall_cases'],
@@ -744,6 +745,7 @@ final class DashboardController
             $stmt->execute($params);
             $rows = $stmt->fetchAll();
             foreach ($rows as &$r) {
+                $r['mobile_number'] = WorkActivityController::maskPhone($r['mobile_number'] ?? null) ?? '';
                 $r['has_partial_payment'] = (bool)$r['has_partial_payment'];
                 $r['is_unclassified'] = (bool)$r['is_unclassified'];
                 $totColP = AllocationEngine::toPaise((string)$r['dac_collection'])
@@ -1132,6 +1134,7 @@ final class DashboardController
                 ->setTimezone(new \DateTimeZone('Asia/Kolkata'))
                 ->format('Y-m-d');
             $fr['case_id'] = (int)$fr['case_id'];
+            $fr['mobile_number'] = WorkActivityController::maskPhone($fr['mobile_number'] ?? null) ?? '';
             $fr['schedule_bucket'] = $fDate < $istToday ? 'OVERDUE' : ($fDate === $istToday ? 'TODAY' : 'UPCOMING');
             $fuItems[] = $fr;
         }

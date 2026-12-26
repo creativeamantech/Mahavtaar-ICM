@@ -139,12 +139,16 @@ export interface CaseRecord {
   case_status: CaseStatus;
   settlement_status: SettlementStatus;
   is_locked: boolean;
+  zero_credit_excluded?: boolean;
+  zero_credit_reason?: string | null;
+  first_call_owner_id?: number | null;
+  first_called_at?: string | null;
   last_feedback_text: string | null;
   last_feedback_at: string | null;
   last_availability: string | null;
   last_standard_feedback: string | null;
   last_non_contactable_reason: string | null;
-  last_feedback_type: 'Paid' | 'Hold' | 'Release' | null;
+  last_feedback_type: string | null;
   last_ref1_availability: string | null;
   last_ref1_standard_feedback: string | null;
   last_ref1_non_contactable_reason: string | null;
@@ -208,7 +212,7 @@ export interface CaseFeedbackRecord {
   ref2_standard_feedback: string | null;
   ref2_non_contactable_reason: string | null;
   ref2_detailed_feedback: string | null;
-  feedback_type: 'Paid' | 'Hold' | 'Release' | null;
+  feedback_type: string | null;
   auto_release_request_id: number | null;
   call_session_id?: number | null;
   call_duration_seconds?: number | null;
@@ -831,6 +835,38 @@ export interface UserWorkSessionRecord {
   last_heartbeat_at: string;
 }
 
+export interface ManagementPingRecord {
+  id: number;
+  organization_id: number;
+  client_id: number;
+  case_id: number;
+  agreement_id: string;
+  from_user_id: number;
+  category: 'ATTENTION_NEEDED' | 'PAID_VERIFICATION' | 'ESCALATION' | 'DISPUTE' | 'OTHER';
+  note: string;
+  status: 'OPEN' | 'ACKNOWLEDGED' | 'RESOLVED';
+  resolved_by: number | null;
+  resolution_note: string | null;
+  resolved_at: string | null;
+  created_at: string;
+}
+
+export type CustomFeedbackOptionCategory =
+  | 'STANDARD_FEEDBACK'
+  | 'NON_CONTACTABLE_REASON'
+  | 'FEEDBACK_TYPE';
+
+export interface CustomFeedbackOptionRecord {
+  id: number;
+  organization_id: number;
+  category: CustomFeedbackOptionCategory;
+  label: string;
+  is_active: boolean;
+  created_by: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export function maskPhoneNumber(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const digits = String(raw).trim();
@@ -1017,6 +1053,8 @@ export const store = {
   nextSessionId: 1,
   nextCallSessionId: 1,
   nextWorkSessionId: 1,
+  nextManagementPingId: 1,
+  nextCustomFeedbackOptionId: 1,
   nextAuditId: 1,
 
   organizations: [
@@ -1252,6 +1290,9 @@ export const store = {
   monthlyTargets: [] as MonthlyTargetRecord[],
   callSessions: [] as CaseCallSessionRecord[],
   workSessions: [] as UserWorkSessionRecord[],
+  managementPings: [] as ManagementPingRecord[],
+  customFeedbackOptions: [] as CustomFeedbackOptionRecord[],
+  activeUserCaseMap: new Map<number, { case_id: number; opened_at: string }>(),
   sessions: new Map<string, SessionRecord>(),
   auditLogs: [] as AuditRecord[],
   idempotencyStore: new Map<string, IdempotencyRecord>(),

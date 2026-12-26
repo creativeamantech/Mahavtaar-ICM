@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   ArrowRight,
@@ -130,6 +130,7 @@ function TransferWorkflowStepper({ tr }: { tr: TransferRequestRecord }) {
 export function TransfersPage() {
   const { user } = useAuth();
   const { pushToast } = useToast();
+  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const isManagement = user?.role === 'MANAGEMENT';
@@ -181,6 +182,11 @@ export function TransfersPage() {
   // Direct Reassignment Drawer (Management)
   const [directDrawerOpen, setDirectDrawerOpen] = useState(false);
   const [directCaseSearch, setDirectCaseSearch] = useState('');
+  const [directCityFilter, setDirectCityFilter] = useState('');
+  const [directBucketFilter, setDirectBucketFilter] = useState('');
+  const [directFeedbackFilter, setDirectFeedbackFilter] = useState('');
+  const [directCities, setDirectCities] = useState<string[]>([]);
+  const [directBuckets, setDirectBuckets] = useState<string[]>([]);
   const [directCases, setDirectCases] = useState<CaseRecord[]>([]);
   const [directCasesLoading, setDirectCasesLoading] = useState(false);
   const [directSelectedCaseIds, setDirectSelectedCaseIds] = useState<number[]>([]);
@@ -241,27 +247,34 @@ export function TransfersPage() {
     if (!isManagement || !directDrawerOpen) return;
     setDirectCasesLoading(true);
     try {
-      const qs = new URLSearchParams({ per_page: '50' });
+      const qs = new URLSearchParams({ per_page: '80' });
       if (directCaseSearch.trim()) qs.set('q', directCaseSearch.trim());
-      const [cRes, uRes] = await Promise.all([
+      if (directCityFilter) qs.set('city', directCityFilter);
+      if (directBucketFilter) qs.set('bucket', directBucketFilter);
+      if (directFeedbackFilter) qs.set('standard_feedback', directFeedbackFilter);
+      const [cRes, uRes, fRes] = await Promise.all([
         apiRequest<CaseRecord[]>(`/cases?${qs.toString()}`),
-        apiRequest<UserRecord[]>('/users?role=EMPLOYEE&status=ACTIVE&per_page=200'),
+        apiRequest<UserRecord[]>('/users?status=ACTIVE&per_page=200'),
+        apiRequest<{ cities: string[]; buckets: string[] }>('/cases/facets'),
       ]);
       setDirectCases(
         cRes.data.filter(
           (c) =>
             !c.is_locked &&
             c.settlement_status !== 'CONFIRMED_SETTLED' &&
-            c.case_status !== 'RELEASE_REQUESTED'
+            c.case_status !== 'RELEASE_REQUESTED' &&
+            c.case_status !== 'ALREADY_PAID'
         )
       );
-      setDirectExecs(uRes.data);
+      setDirectExecs(uRes.data.filter((u) => u.role === 'EMPLOYEE' || u.role === 'MANAGEMENT'));
+      setDirectCities(fRes.data.cities ?? []);
+      setDirectBuckets(fRes.data.buckets ?? []);
     } catch {
       // Non-fatal
     } finally {
       setDirectCasesLoading(false);
     }
-  }, [isManagement, directDrawerOpen, directCaseSearch]);
+  }, [isManagement, directDrawerOpen, directCaseSearch, directCityFilter, directBucketFilter, directFeedbackFilter]);
 
   useEffect(() => {
     loadDirectResources();
@@ -1093,7 +1106,7 @@ export function TransfersPage() {
         <div className="flex flex-col gap-4">
           <div className="flex flex-col gap-1.5">
             <label htmlFor="direct-exec-select" className="text-[13px] font-medium text-[var(--text-secondary)]">
-              Target Active Executive *
+              Target Active Owner (Executive or Management) *
             </label>
             <select
               id="direct-exec-select"
@@ -1101,10 +1114,10 @@ export function TransfersPage() {
               onChange={(e) => setDirectTargetUserId(e.target.value)}
               className="focus-ring min-h-[40px] px-3 py-2 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
             >
-              <option value="">Select receiving executive…</option>
+              <option value="">Select receiving owner…</option>
               {directExecs.map((u) => (
                 <option key={u.id} value={u.id}>
-                  {u.full_name} ({u.employee_code}) · {u.city ?? 'Any city'} · {u.active_cases_count} cases
+                  {u.full_name} ({u.employee_code}){u.role === 'MANAGEMENT' ? ' [Mgmt]' : ''} · {u.city ?? 'Any city'} · {u.active_cases_count} cases
                 </option>
               ))}
             </select>
@@ -1119,25 +1132,94 @@ export function TransfersPage() {
               rows={2}
               value={directReason}
               onChange={(e) => setDirectReason(e.target.value)}
-              placeholder="e.g., Executive on medical leave; urgent field coverage required"
+              placeholder="e.g., City × Feedback bulk coverage or urgent review call"
               className="focus-ring px-3 py-2 text-[13px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
             />
           </div>
 
           <div className="flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[13px] font-medium text-[var(--text-secondary)]">
                 Select Eligible Cases ({directSelectedCaseIds.length} selected)
               </span>
-              {directSelectedCaseIds.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setDirectSelectedCaseIds([])}
-                  className="text-[12px] text-[var(--brand-primary)] hover:underline cursor-pointer"
-                >
-                  Clear selection
-                </button>
-              )}
+              <div className="flex items-center gap-3">
+                {directCases.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setDirectSelectedCaseIds(directCases.map((c) => c.id))}
+                    className="text-[12px] text-[var(--brand-primary)] hover:underline cursor-pointer"
+                  >
+                    Select visible ({directCases.length})
+                  </button>
+                )}
+                {directSelectedCaseIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setDirectSelectedCaseIds([])}
+                    className="text-[12px] text-[var(--text-muted)] hover:underline cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <select
+                aria-label="Filter direct reassign by city"
+                value={directCityFilter}
+                onChange={(e) => setDirectCityFilter(e.target.value)}
+                className="focus-ring min-h-[34px] px-2 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+              >
+                <option value="">All Cities</option>
+                {directCities.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter direct reassign by bucket"
+                value={directBucketFilter}
+                onChange={(e) => setDirectBucketFilter(e.target.value)}
+                className="focus-ring min-h-[34px] px-2 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+              >
+                <option value="">All Buckets</option>
+                {directBuckets.map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter direct reassign by main feedback"
+                value={directFeedbackFilter}
+                onChange={(e) => setDirectFeedbackFilter(e.target.value)}
+                className="focus-ring min-h-[34px] px-2 text-[12px] rounded-[6px] bg-[var(--bg-surface)] border border-[var(--border-strong)]"
+              >
+                <option value="">All Main Feedback</option>
+                <option value="NEVER_CALLED">Never Called</option>
+                <option value="RNR">RNR</option>
+                <option value="Non Contactable">Non Contactable</option>
+                <option value="PTP">PTP</option>
+                <option value="Multiple PTP">Multiple PTP</option>
+                <option value="Refuse to Pay">Refuse to Pay</option>
+                <option value="Paid">Paid</option>
+              </select>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+              <span>Need multi-feedback City × Bucket bulk reassign across 100+ cases?</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setDirectDrawerOpen(false);
+                  navigate('/cases');
+                }}
+                className="text-[var(--brand-primary)] font-medium hover:underline cursor-pointer"
+              >
+                Open Case Register Bulk Reassign →
+              </button>
             </div>
 
             <div className="relative">

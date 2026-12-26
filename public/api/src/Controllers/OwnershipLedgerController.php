@@ -239,8 +239,9 @@ final class OwnershipLedgerController
                 if (!$hitDate) continue;
             }
             if ($qLower !== '') {
+                $maskedQMob = WorkActivityController::maskPhone($c['mobile_number'] ?? null) ?? '';
                 $haystack = strtolower(
-                    $c['agreement_id'] . ' ' . $c['customer_name'] . ' ' . $c['mobile_number'] . ' ' .
+                    $c['agreement_id'] . ' ' . $c['customer_name'] . ' ' . $maskedQMob . ' ' .
                     ($c['current_owner_name'] ?? '') . ' ' . $chain
                 );
                 if (!str_contains($haystack, $qLower)) {
@@ -252,7 +253,7 @@ final class OwnershipLedgerController
                 'case_id' => $cid,
                 'agreement_id' => (string)$c['agreement_id'],
                 'customer_name' => (string)$c['customer_name'],
-                'mobile_number' => (string)$c['mobile_number'],
+                'mobile_number' => WorkActivityController::maskPhone((string)$c['mobile_number']) ?? '',
                 'city' => (string)$c['city'],
                 'bucket' => (string)$c['bucket'],
                 'client_id' => (int)$c['client_id'],
@@ -595,11 +596,11 @@ final class OwnershipLedgerController
                 'agreement_id' => (string)$c['agreement_id'],
                 'client_name' => (string)$c['client_name'],
                 'customer_name' => (string)$c['customer_name'],
-                'mobile_number' => (string)$c['mobile_number'],
+                'mobile_number' => WorkActivityController::maskPhone((string)$c['mobile_number']) ?? '',
                 'ref1_name' => (string)($c['ref1_name'] ?? ''),
-                'ref1_mobile' => (string)($c['ref1_mobile'] ?? ''),
+                'ref1_mobile' => WorkActivityController::maskPhone($c['ref1_mobile'] ?? null) ?? '',
                 'ref2_name' => (string)($c['ref2_name'] ?? ''),
-                'ref2_mobile' => (string)($c['ref2_mobile'] ?? ''),
+                'ref2_mobile' => WorkActivityController::maskPhone($c['ref2_mobile'] ?? null) ?? '',
                 'city' => (string)$c['city'],
                 'bucket' => (string)$c['bucket'],
                 'assignment_status' => $c['current_owner_id'] !== null ? 'ASSIGNED' : 'UNASSIGNED',

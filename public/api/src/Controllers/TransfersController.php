@@ -662,8 +662,8 @@ final class TransfersController
         );
         $uStmt->execute([':id' => $targetUserId, ':org_id' => $ctx['organization_id']]);
         $target = $uStmt->fetch();
-        if (!$target || $target['status'] !== 'ACTIVE' || $target['role_code'] !== 'EMPLOYEE') {
-            Http::error(422, 'INVALID_TARGET_EXECUTIVE', 'Target executive must be an active EMPLOYEE.');
+        if (!$target || $target['status'] !== 'ACTIVE' || !in_array($target['role_code'], ['EMPLOYEE', 'MANAGEMENT'], true)) {
+            Http::error(422, 'INVALID_TARGET_EXECUTIVE', 'Target owner must be an active EMPLOYEE or MANAGEMENT user.');
         }
 
         $permStmt = $pdo->prepare('SELECT client_id FROM user_client_permissions WHERE organization_id = :org_id AND user_id = :uid AND can_view = 1');

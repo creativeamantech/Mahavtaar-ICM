@@ -36,6 +36,30 @@ export type NonContactableReason = (typeof NON_CONTACTABLE_REASONS)[number];
 export const FEEDBACK_TYPE_OPTIONS = ['Paid', 'Hold', 'Release'] as const;
 export type FeedbackActionType = (typeof FEEDBACK_TYPE_OPTIONS)[number];
 
+export const DEFAULT_FEEDBACK_OPTIONS_BUNDLE = {
+  availability_options: [...AVAILABILITY_OPTIONS] as string[],
+  standard_feedback_options: [...STANDARD_FEEDBACK_OPTIONS] as string[],
+  non_contactable_reasons: [...NON_CONTACTABLE_REASONS] as string[],
+  feedback_type_options: [...FEEDBACK_TYPE_OPTIONS] as string[],
+  defaults: {
+    availability_options: [...AVAILABILITY_OPTIONS] as string[],
+    standard_feedback_options: [...STANDARD_FEEDBACK_OPTIONS] as string[],
+    non_contactable_reasons: [...NON_CONTACTABLE_REASONS] as string[],
+    feedback_type_options: [...FEEDBACK_TYPE_OPTIONS] as string[],
+  },
+  custom_options: [] as Array<{
+    id: number;
+    organization_id: number;
+    category: 'STANDARD_FEEDBACK' | 'NON_CONTACTABLE_REASON' | 'FEEDBACK_TYPE';
+    label: string;
+    is_active: boolean;
+    created_by: number;
+    created_at: string;
+    updated_at: string;
+  }>,
+  can_manage: false,
+};
+
 export function requiresRefFeedback(standardFeedback: string): boolean {
   return standardFeedback === 'RNR' || standardFeedback === 'Non Contactable';
 }

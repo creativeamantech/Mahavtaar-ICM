@@ -24,7 +24,30 @@ final class CasesController
         'bucket' => 'c.bucket',
         'updated_at' => 'c.updated_at',
         'created_at' => 'c.created_at',
+        'last_feedback_at' => 'c.last_feedback_at',
+        'last_standard_feedback' => 'c.last_standard_feedback',
+        'last_feedback_type' => 'c.last_feedback_type',
+        'last_availability' => 'c.last_availability',
+        'paid_status' => 'paid_status',
     ];
+
+    private static function resolveOrderBySql(string $sortKey, string $sortOrder): string
+    {
+        $dir = strtoupper($sortOrder) === 'ASC' ? 'ASC' : 'DESC';
+        if ($sortKey === 'last_feedback_at') {
+            return "CASE WHEN c.last_feedback_at IS NULL THEN 1 ELSE 0 END ASC, c.last_feedback_at {$dir}, c.principal_outstanding DESC, c.agreement_id ASC";
+        }
+        if (in_array($sortKey, ['last_standard_feedback', 'last_feedback_type', 'last_availability'], true)) {
+            $col = self::ALLOWED_SORTS[$sortKey];
+            return "CASE WHEN COALESCE({$col}, '') = '' THEN 1 ELSE 0 END ASC, {$col} {$dir}, c.principal_outstanding DESC, c.agreement_id ASC";
+        }
+        if ($sortKey === 'paid_status') {
+            $paidExpr = "(CASE WHEN c.case_status = 'ALREADY_PAID' OR c.settlement_status = 'CONFIRMED_SETTLED' OR EXISTS (SELECT 1 FROM payment_transactions pt_s WHERE pt_s.case_id = c.id AND pt_s.decision_status = 'PAID') THEN 1 ELSE 0 END)";
+            return "{$paidExpr} {$dir}, c.principal_outstanding DESC, c.agreement_id ASC";
+        }
+        $sortCol = self::ALLOWED_SORTS[$sortKey] ?? 'c.principal_outstanding';
+        return "{$sortCol} {$dir}, c.agreement_id ASC";
+    }
 
     private static function parseMultiParam(array $src, string ...$keys): array
     {
@@ -216,37 +239,107 @@ final class CasesController
 
         $q = trim((string)($src['q'] ?? ''));
         if ($q !== '') {
-            $where[] = '(c.agreement_id LIKE :q OR c.customer_name LIKE :q OR c.mobile_number LIKE :q OR c.ref1_name LIKE :q OR c.ref1_mobile LIKE :q OR c.ref2_name LIKE :q OR c.ref2_mobile LIKE :q OR u.full_name LIKE :q)';
+            $where[] = "(c.agreement_id LIKE :q OR c.customer_name LIKE :q OR RIGHT(COALESCE(c.mobile_number, ''), 4) LIKE :q OR c.ref1_name LIKE :q OR c.ref2_name LIKE :q OR u.full_name LIKE :q)";
             $params[':q'] = '%' . $q . '%';
         }
 
-        $stdFb = trim((string)($src['standard_feedback'] ?? ''));
-        if ($stdFb !== '') {
-            $stdUpper = strtoupper($stdFb);
-            if ($stdUpper === 'NO_FEEDBACK' || $stdUpper === 'NEVER_CALLED') {
-                $where[] = '(c.last_standard_feedback IS NULL OR c.last_standard_feedback = "") AND c.last_feedback_at IS NULL';
-            } else {
-                $where[] = 'c.last_standard_feedback = :std_fb';
-                $params[':std_fb'] = $stdFb;
+        $stdFeedbacks = self::parseMultiParam($src, 'standard_feedbacks', 'standard_feedback');
+        if ($stdFeedbacks !== []) {
+            $wantNever = false;
+            $sfVals = [];
+            foreach ($stdFeedbacks as $sf) {
+                $upper = strtoupper($sf);
+                if ($upper === 'NO_FEEDBACK' || $upper === 'NEVER_CALLED') {
+                    $wantNever = true;
+                } else {
+                    $sfVals[] = $sf;
+                }
+            }
+            $clauses = [];
+            if ($wantNever) {
+                $clauses[] = "((c.last_standard_feedback IS NULL OR c.last_standard_feedback = '') AND c.last_feedback_at IS NULL)";
+            }
+            if ($sfVals !== []) {
+                $ph = [];
+                foreach ($sfVals as $idx => $sf) {
+                    $key = ":sfb_{$idx}";
+                    $ph[] = $key;
+                    $params[$key] = $sf;
+                }
+                $clauses[] = 'c.last_standard_feedback IN (' . implode(',', $ph) . ')';
+            }
+            if ($clauses !== []) {
+                $where[] = '(' . implode(' OR ', $clauses) . ')';
             }
         }
 
-        $ncReason = trim((string)($src['non_contactable_reason'] ?? ''));
-        if ($ncReason !== '') {
-            $where[] = 'c.last_non_contactable_reason = :nc_reason';
-            $params[':nc_reason'] = $ncReason;
+        $ncReasons = self::parseMultiParam($src, 'non_contactable_reasons', 'non_contactable_reason');
+        if ($ncReasons !== []) {
+            $ph = [];
+            foreach ($ncReasons as $idx => $ncr) {
+                $key = ":ncr_{$idx}";
+                $ph[] = $key;
+                $params[$key] = $ncr;
+            }
+            $where[] = 'c.last_non_contactable_reason IN (' . implode(',', $ph) . ')';
         }
 
-        $avail = trim((string)($src['availability'] ?? ''));
-        if ($avail !== '') {
-            $where[] = 'c.last_availability = :avail';
-            $params[':avail'] = $avail;
+        $avails = self::parseMultiParam($src, 'availabilities', 'availability');
+        if ($avails !== []) {
+            $wantNotCalled = false;
+            $avVals = [];
+            foreach ($avails as $av) {
+                if (strtoupper($av) === 'NOT_CALLED') {
+                    $wantNotCalled = true;
+                } else {
+                    $avVals[] = $av;
+                }
+            }
+            $avClauses = [];
+            if ($wantNotCalled) {
+                $avClauses[] = "((c.last_availability IS NULL OR c.last_availability = '') AND c.last_feedback_at IS NULL)";
+            }
+            if ($avVals !== []) {
+                $ph = [];
+                foreach ($avVals as $idx => $av) {
+                    $key = ":av_{$idx}";
+                    $ph[] = $key;
+                    $params[$key] = $av;
+                }
+                $avClauses[] = 'c.last_availability IN (' . implode(',', $ph) . ')';
+            }
+            if ($avClauses !== []) {
+                $where[] = '(' . implode(' OR ', $avClauses) . ')';
+            }
         }
 
-        $fbType = trim((string)($src['feedback_type'] ?? ''));
-        if ($fbType !== '') {
-            $where[] = 'c.last_feedback_type = :fb_type';
-            $params[':fb_type'] = $fbType;
+        $fbTypes = self::parseMultiParam($src, 'feedback_types', 'feedback_type');
+        if ($fbTypes !== []) {
+            $wantUntagged = false;
+            $ftVals = [];
+            foreach ($fbTypes as $ft) {
+                if (strtoupper($ft) === 'UNTAGGED') {
+                    $wantUntagged = true;
+                } else {
+                    $ftVals[] = $ft;
+                }
+            }
+            $ftClauses = [];
+            if ($wantUntagged) {
+                $ftClauses[] = "(c.last_feedback_type IS NULL OR c.last_feedback_type = '')";
+            }
+            if ($ftVals !== []) {
+                $ph = [];
+                foreach ($ftVals as $idx => $ft) {
+                    $key = ":ft_{$idx}";
+                    $ph[] = $key;
+                    $params[$key] = $ft;
+                }
+                $ftClauses[] = 'c.last_feedback_type IN (' . implode(',', $ph) . ')';
+            }
+            if ($ftClauses !== []) {
+                $where[] = '(' . implode(' OR ', $ftClauses) . ')';
+            }
         }
 
         $ref1Fb = trim((string)($src['ref1_standard_feedback'] ?? ''));
@@ -314,6 +407,17 @@ final class CasesController
             $where[] = '(SELECT COUNT(*) FROM case_ownership_history cohd WHERE cohd.case_id = c.id) >= 2';
         }
 
+        $fbToday = in_array(strtolower(trim((string)($src['feedback_today'] ?? ''))), ['1', 'true'], true);
+        $fbByMeToday = in_array(strtolower(trim((string)($src['feedback_by_me_today'] ?? ''))), ['1', 'true'], true);
+        if ($fbToday || $fbByMeToday) {
+            if ($fbByMeToday) {
+                $where[] = "EXISTS (SELECT 1 FROM case_feedback cf_td WHERE cf_td.case_id = c.id AND cf_td.organization_id = c.organization_id AND cf_td.user_id = :fb_me_uid AND DATE(CONVERT_TZ(cf_td.created_at, '+00:00', '+05:30')) = DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30')))";
+                $params[':fb_me_uid'] = (int)$ctx['user_id'];
+            } else {
+                $where[] = "(EXISTS (SELECT 1 FROM case_feedback cf_td WHERE cf_td.case_id = c.id AND cf_td.organization_id = c.organization_id AND DATE(CONVERT_TZ(cf_td.created_at, '+00:00', '+05:30')) = DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'))) OR (c.last_feedback_at IS NOT NULL AND DATE(CONVERT_TZ(c.last_feedback_at, '+00:00', '+05:30')) = DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', '+05:30'))))";
+            }
+        }
+
         return [implode(' AND ', $where), $params];
     }
 
@@ -342,8 +446,8 @@ final class CasesController
         }
 
         $sortKey = (string)($_GET['sort'] ?? 'principal_outstanding');
-        $sortCol = self::ALLOWED_SORTS[$sortKey] ?? 'c.principal_outstanding';
         $sortOrder = strtolower((string)($_GET['order'] ?? 'desc')) === 'asc' ? 'ASC' : 'DESC';
+        $orderBySql = self::resolveOrderBySql($sortKey, $sortOrder);
 
         // Totals strictly from unique canonical cases rows (never joined to payments)
         $aggStmt = $pdo->prepare(
@@ -358,6 +462,18 @@ final class CasesController
         $total = (int)$agg['total'];
         $totalPos = (string)$agg['total_pos'];
 
+        // Live filter summary across all filtered cases (respects current query, bucket-wise + nested cities)
+        $sumStmt = $pdo->prepare(
+            "SELECT c.id, c.bucket, c.city, c.principal_outstanding, c.current_owner_id,
+                    c.case_status, c.settlement_status, c.last_standard_feedback, c.last_feedback_at
+             FROM cases c
+             LEFT JOIN client_settings cs ON cs.client_id = c.client_id
+             LEFT JOIN users u ON u.id = c.current_owner_id
+             WHERE $whereSql"
+        );
+        $sumStmt->execute($params);
+        $filterSummary = WorkActivityController::computeFilterSummary($pdo, (int)$ctx['organization_id'], $sumStmt->fetchAll());
+
         $sql = "SELECT
                   c.id, c.client_id, cl.name AS client_name, cl.code AS client_code,
                   COALESCE(cs.small_case_pos_limit, 25000.00) AS small_pos_limit,
@@ -368,6 +484,7 @@ final class CasesController
                   c.emi_amount, c.principal_outstanding, c.bcc_pending, c.penal_pending, c.approximate_foreclosure_amount,
                   c.current_owner_id, u.full_name AS owner_name, u.employee_code AS owner_code,
                   c.case_status, c.settlement_status, c.is_locked,
+                  c.zero_credit_excluded, c.zero_credit_reason, c.first_call_owner_id, c.first_called_at,
                   c.last_feedback_text, c.last_feedback_at,
                   c.last_availability, c.last_standard_feedback, c.last_non_contactable_reason, c.last_feedback_type,
                   c.last_ref1_availability, c.last_ref1_standard_feedback, c.last_ref1_non_contactable_reason, c.last_ref1_feedback,
@@ -386,7 +503,7 @@ final class CasesController
                 LEFT JOIN client_settings cs ON cs.client_id = c.client_id
                 LEFT JOIN users u ON u.id = c.current_owner_id
                 WHERE $whereSql
-                ORDER BY $sortCol $sortOrder, c.agreement_id ASC
+                ORDER BY $orderBySql
                 LIMIT :limit OFFSET :offset";
 
         $stmt = $pdo->prepare($sql);
@@ -398,9 +515,19 @@ final class CasesController
         $stmt->execute();
 
         $rows = $stmt->fetchAll();
+        $rowIds = array_map(static fn(array $r): int => (int)$r['id'], $rows);
+        [$openSlotsMap, $openSessionMap] = WorkActivityController::fetchOpenCallSessionsByCaseIds(
+            $pdo,
+            (int)$ctx['organization_id'],
+            (int)$ctx['user_id'],
+            $rowIds
+        );
+
         foreach ($rows as &$row) {
+            $cid = (int)$row['id'];
             $row['state'] = EmiAnalyticsService::inferStateFromCity($row['city'] ?? null, $row['state'] ?? null);
             $row['reachability_combo'] = EmiAnalyticsService::classifyCaseReachability($row);
+            $row['zero_credit_excluded'] = !empty($row['zero_credit_excluded']);
             $posVal = (float)($row['principal_outstanding'] ?? 0);
             $emiVal = (float)($row['emi_amount'] ?? 0);
             $posLim = (float)($row['small_pos_limit'] ?? 25000);
@@ -410,6 +537,11 @@ final class CasesController
                 ? ($posVal <= $posLim || $emiVal <= $emiLim)
                 : ($posVal <= $posLim && $emiVal <= $emiLim);
             unset($row['small_pos_limit'], $row['small_emi_limit'], $row['small_rule_mode']);
+            WorkActivityController::applyStrictPhoneMasking(
+                $row,
+                $openSlotsMap[$cid] ?? [],
+                $openSessionMap[$cid] ?? null
+            );
         }
         unset($row);
 
@@ -420,6 +552,7 @@ final class CasesController
             'total_pos' => $totalPos,
             'skipped_paid_count' => $skippedPaidCount,
             'skipped_paid_pos' => $skippedPaidPos,
+            'filter_summary' => $filterSummary,
         ]);
     }
 
@@ -460,6 +593,7 @@ final class CasesController
         sort($states, SORT_STRING);
 
         $owners = [];
+        $managementOwners = [];
         if ($ctx['role_code'] === 'MANAGEMENT') {
             $oStmt = $pdo->prepare(
                 "SELECT u.id, u.full_name, u.employee_code
@@ -470,6 +604,16 @@ final class CasesController
             );
             $oStmt->execute([':org_id' => $ctx['organization_id']]);
             $owners = $oStmt->fetchAll();
+
+            $mStmt = $pdo->prepare(
+                "SELECT u.id, u.full_name, u.employee_code
+                 FROM users u
+                 INNER JOIN roles r ON r.id = u.role_id
+                 WHERE u.organization_id = :org_id AND r.code = 'MANAGEMENT' AND u.status = 'ACTIVE'
+                 ORDER BY u.full_name ASC"
+            );
+            $mStmt->execute([':org_id' => $ctx['organization_id']]);
+            $managementOwners = $mStmt->fetchAll();
         }
 
         Http::success([
@@ -477,6 +621,7 @@ final class CasesController
             'cities' => $cities,
             'states' => $states,
             'owners' => $owners,
+            'management_owners' => $managementOwners,
         ]);
     }
 
@@ -641,35 +786,33 @@ final class CasesController
             : (($posLim <= 0 || $cPos <= $posLim) && ($emiLim <= 0 || $cEmi <= $emiLim));
         $case['small_case_rule_summary'] = 'POS ≤ ₹' . number_format($posLim, 0) . ' ' . $ruleMode . ' EMI ≤ ₹' . number_format($emiLim, 0);
 
-        $todayIst = gmdate('Y-m-d', time() + 19800);
+        // Strict privacy rule: ALL roles see masked numbers until an explicit OPEN Reveal-to-Dial session exists.
         $revealedSlots = [];
+        $openSession = null;
         foreach ($callSessions as $csRow) {
-            if ((int)$csRow['user_id'] === (int)$ctx['user_id']) {
-                $dIst = gmdate('Y-m-d', strtotime((string)$csRow['started_at']) + 19800);
-                if ($csRow['status'] === 'OPEN' || $dIst === $todayIst) {
-                    $revealedSlots[] = $csRow['phone_slot'];
+            if ((int)$csRow['user_id'] === (int)$ctx['user_id'] && ($csRow['status'] ?? '') === 'OPEN') {
+                $revealedSlots[] = $csRow['phone_slot'];
+                if ($openSession === null) {
+                    $openSession = $csRow;
                 }
             }
         }
-        $revealedSlots = array_values(array_unique($revealedSlots));
-        $maskedMain = WorkActivityController::maskPhone($case['mobile_number'] ?? null) ?? '';
-        $maskedR1 = WorkActivityController::maskPhone($case['ref1_mobile'] ?? null);
-        $maskedR2 = WorkActivityController::maskPhone($case['ref2_mobile'] ?? null);
-        $maskedAlt = WorkActivityController::maskPhone($case['alternate_mobile'] ?? null);
-        $case['masked_mobile_number'] = $maskedMain;
-        $case['masked_ref1_mobile'] = $maskedR1;
-        $case['masked_ref2_mobile'] = $maskedR2;
-        $case['masked_alternate_mobile'] = $maskedAlt;
-        $case['revealed_slots'] = $ctx['role_code'] === 'MANAGEMENT' ? ['MAIN', 'REF1', 'REF2', 'ALT'] : $revealedSlots;
-        $case['phone_revealed'] = $ctx['role_code'] === 'MANAGEMENT' || $revealedSlots !== [];
-        if ($ctx['role_code'] !== 'MANAGEMENT') {
-            if (!in_array('MAIN', $revealedSlots, true)) $case['mobile_number'] = $maskedMain;
-            if (!in_array('REF1', $revealedSlots, true)) $case['ref1_mobile'] = $maskedR1;
-            if (!in_array('REF2', $revealedSlots, true)) $case['ref2_mobile'] = $maskedR2;
-            if (!in_array('ALT', $revealedSlots, true)) $case['alternate_mobile'] = $maskedAlt;
-        }
+        WorkActivityController::applyStrictPhoneMasking($case, $revealedSlots, $openSession);
 
+        $case['zero_credit_excluded'] = !empty($case['zero_credit_excluded']);
         $emiAnalytics = EmiAnalyticsService::evaluateCaseById($pdo, (int)$ctx['organization_id'], $case);
+
+        $mpStmt = $pdo->prepare(
+            'SELECT mp.*, fu.full_name AS from_user_name, fu.employee_code AS from_employee_code,
+                    ru.full_name AS resolved_by_name
+             FROM management_pings mp
+             INNER JOIN users fu ON fu.id = mp.from_user_id
+             LEFT JOIN users ru ON ru.id = mp.resolved_by
+             WHERE mp.case_id = :cid AND mp.organization_id = :org_id
+             ORDER BY mp.created_at DESC, mp.id DESC'
+        );
+        $mpStmt->execute([':cid' => $caseId, ':org_id' => $ctx['organization_id']]);
+        $managementPings = $mpStmt->fetchAll();
 
         Http::success([
             'case' => $case,
@@ -684,6 +827,7 @@ final class CasesController
             'payments' => $payments,
             'settlement' => $settlement,
             'reassignment_history' => $reassignmentHistory,
+            'management_pings' => $managementPings,
         ]);
     }
 
@@ -872,15 +1016,23 @@ final class CasesController
         $ctx = AuthMiddleware::requireAuth($pdo, true);
         $body = Http::jsonBody();
 
-        $isStructured = isset($body['standard_feedback']) || isset($body['availability']) || isset($body['feedback_type']);
+        $rawDialedSlot = strtoupper(trim((string)($body['dialed_slot'] ?? '')));
+        $explicitSlot = in_array($rawDialedSlot, ['MAIN', 'REF1', 'REF2'], true) ? $rawDialedSlot : null;
+
+        $isStructured = $explicitSlot !== null
+            || isset($body['standard_feedback'])
+            || isset($body['availability'])
+            || isset($body['feedback_type'])
+            || isset($body['ref1_standard_feedback'])
+            || isset($body['ref2_standard_feedback']);
         $fields = [];
 
-        $availability = null;
-        $standardFeedback = null;
+        $availability = 'No';
+        $standardFeedback = 'Other';
         $nonContactableReason = null;
         $detailedFeedback = '';
-        $feedbackType = null;
-        $contactStatus = '';
+        $feedbackType = 'Hold';
+        $contactStatus = 'CONTACTED';
 
         $ref1Availability = null;
         $ref1StandardFeedback = null;
@@ -892,62 +1044,154 @@ final class CasesController
         $ref2NcReason = null;
         $ref2DetailedFeedback = null;
 
-        if ($isStructured) {
-            $availability = FeedbackTaxonomy::matchOption($body['availability'] ?? null, FeedbackTaxonomy::AVAILABILITY_OPTIONS);
-            $standardFeedback = FeedbackTaxonomy::matchOption($body['standard_feedback'] ?? null, FeedbackTaxonomy::STANDARD_FEEDBACK_OPTIONS);
-            $feedbackType = FeedbackTaxonomy::matchOption($body['feedback_type'] ?? null, FeedbackTaxonomy::FEEDBACK_TYPE_OPTIONS);
-            $detailedFeedback = trim((string)($body['detailed_feedback'] ?? $body['remarks'] ?? ''));
+        $hasMainUpdate = false;
+        $hasRef1Update = false;
+        $hasRef2Update = false;
+        $explicitTypeSent = false;
 
-            if ($availability === null) $fields['availability'] = 'Select Main Availability (Yes, No, or Third Party).';
-            if ($standardFeedback === null) $fields['standard_feedback'] = 'Select a valid Standard Feedback.';
-            if ($detailedFeedback === '') $fields['detailed_feedback'] = 'Detailed Feedback is required.';
-            if ($feedbackType === null) $fields['feedback_type'] = 'Select Type (Paid, Hold, or Release).';
+        $mergedOptions = FeedbackTaxonomy::getMergedOptions($pdo, (int)$ctx['organization_id']);
+        $allowedAvailability = $mergedOptions['availability_options'];
+        $allowedStandardFeedback = $mergedOptions['standard_feedback_options'];
+        $allowedNcReasons = $mergedOptions['non_contactable_reasons'];
+        $allowedFeedbackTypes = $mergedOptions['feedback_type_options'];
 
-            if ($standardFeedback === 'Non Contactable') {
-                $nonContactableReason = FeedbackTaxonomy::matchOption($body['non_contactable_reason'] ?? null, FeedbackTaxonomy::NON_CONTACTABLE_REASONS);
+        if ($isStructured && $explicitSlot === 'REF1') {
+            $r1Avail = FeedbackTaxonomy::matchOption($body['ref1_availability'] ?? ($body['availability'] ?? null), $allowedAvailability);
+            $r1Std = FeedbackTaxonomy::matchOption($body['ref1_standard_feedback'] ?? ($body['standard_feedback'] ?? null), $allowedStandardFeedback);
+            $r1Detail = trim((string)($body['ref1_detailed_feedback'] ?? $body['ref1_feedback'] ?? $body['detailed_feedback'] ?? $body['remarks'] ?? ''));
+            $typeMatched = array_key_exists('feedback_type', $body) && $body['feedback_type'] !== null && trim((string)$body['feedback_type']) !== ''
+                ? FeedbackTaxonomy::matchOption($body['feedback_type'], $allowedFeedbackTypes)
+                : null;
+            if (array_key_exists('feedback_type', $body) && $body['feedback_type'] !== null && trim((string)$body['feedback_type']) !== '' && $typeMatched === null) {
+                $fields['feedback_type'] = 'Select a valid Type.';
+            }
+            if ($r1Avail === null) $fields['ref1_availability'] = 'REF 1 Availability is required.';
+            if ($r1Std === null) $fields['ref1_standard_feedback'] = 'REF 1 Standard Feedback is required.';
+            if ($r1Detail === '') $fields['ref1_detailed_feedback'] = 'REF 1 Detailed Feedback is required.';
+            if ($r1Std === 'Non Contactable') {
+                $r1Nc = FeedbackTaxonomy::matchOption($body['ref1_non_contactable_reason'] ?? ($body['non_contactable_reason'] ?? null), $allowedNcReasons);
+                if ($r1Nc === null) $fields['ref1_non_contactable_reason'] = 'Select REF 1 Non Contactable reason.';
+                else $ref1NcReason = $r1Nc;
+            }
+            if (array_key_exists('ref1_mobile', $body) && trim((string)$body['ref1_mobile']) !== '') {
+                $m1 = preg_replace('/\D+/', '', (string)$body['ref1_mobile']) ?? '';
+                if (strlen($m1) !== 10) $fields['ref1_mobile'] = 'REF 1 mobile must be 10 digits.';
+            }
+            if ($fields !== []) {
+                Http::error(422, 'VALIDATION_ERROR', 'Please complete REF 1 call feedback fields.', $fields);
+            }
+
+            $hasRef1Update = true;
+            $ref1Availability = $r1Avail;
+            $ref1StandardFeedback = $r1Std;
+            $ref1DetailedFeedback = $r1Detail;
+            $availability = (string)$r1Avail;
+            $standardFeedback = (string)$r1Std;
+            $nonContactableReason = $ref1NcReason;
+            $detailedFeedback = $r1Detail;
+            if ($typeMatched !== null) {
+                $feedbackType = $typeMatched;
+                $explicitTypeSent = true;
+            }
+            $contactStatus = FeedbackTaxonomy::mapStandardFeedbackToLegacyStatus($standardFeedback);
+        } elseif ($isStructured && $explicitSlot === 'REF2') {
+            $r2Avail = FeedbackTaxonomy::matchOption($body['ref2_availability'] ?? ($body['availability'] ?? null), $allowedAvailability);
+            $r2Std = FeedbackTaxonomy::matchOption($body['ref2_standard_feedback'] ?? ($body['standard_feedback'] ?? null), $allowedStandardFeedback);
+            $r2Detail = trim((string)($body['ref2_detailed_feedback'] ?? $body['ref2_feedback'] ?? $body['detailed_feedback'] ?? $body['remarks'] ?? ''));
+            $typeMatched = array_key_exists('feedback_type', $body) && $body['feedback_type'] !== null && trim((string)$body['feedback_type']) !== ''
+                ? FeedbackTaxonomy::matchOption($body['feedback_type'], $allowedFeedbackTypes)
+                : null;
+            if (array_key_exists('feedback_type', $body) && $body['feedback_type'] !== null && trim((string)$body['feedback_type']) !== '' && $typeMatched === null) {
+                $fields['feedback_type'] = 'Select a valid Type.';
+            }
+            if ($r2Avail === null) $fields['ref2_availability'] = 'REF 2 Availability is required.';
+            if ($r2Std === null) $fields['ref2_standard_feedback'] = 'REF 2 Standard Feedback is required.';
+            if ($r2Detail === '') $fields['ref2_detailed_feedback'] = 'REF 2 Detailed Feedback is required.';
+            if ($r2Std === 'Non Contactable') {
+                $r2Nc = FeedbackTaxonomy::matchOption($body['ref2_non_contactable_reason'] ?? ($body['non_contactable_reason'] ?? null), $allowedNcReasons);
+                if ($r2Nc === null) $fields['ref2_non_contactable_reason'] = 'Select REF 2 Non Contactable reason.';
+                else $ref2NcReason = $r2Nc;
+            }
+            if (array_key_exists('ref2_mobile', $body) && trim((string)$body['ref2_mobile']) !== '') {
+                $m2 = preg_replace('/\D+/', '', (string)$body['ref2_mobile']) ?? '';
+                if (strlen($m2) !== 10) $fields['ref2_mobile'] = 'REF 2 mobile must be 10 digits.';
+            }
+            if ($fields !== []) {
+                Http::error(422, 'VALIDATION_ERROR', 'Please complete REF 2 call feedback fields.', $fields);
+            }
+
+            $hasRef2Update = true;
+            $ref2Availability = $r2Avail;
+            $ref2StandardFeedback = $r2Std;
+            $ref2DetailedFeedback = $r2Detail;
+            $availability = (string)$r2Avail;
+            $standardFeedback = (string)$r2Std;
+            $nonContactableReason = $ref2NcReason;
+            $detailedFeedback = $r2Detail;
+            if ($typeMatched !== null) {
+                $feedbackType = $typeMatched;
+                $explicitTypeSent = true;
+            }
+            $contactStatus = FeedbackTaxonomy::mapStandardFeedbackToLegacyStatus($standardFeedback);
+        } elseif ($isStructured) {
+            $availMatched = FeedbackTaxonomy::matchOption($body['availability'] ?? null, $allowedAvailability);
+            $stdMatched = FeedbackTaxonomy::matchOption($body['standard_feedback'] ?? null, $allowedStandardFeedback);
+            $typeMatched = FeedbackTaxonomy::matchOption($body['feedback_type'] ?? null, $allowedFeedbackTypes);
+            $detailStr = trim((string)($body['detailed_feedback'] ?? $body['remarks'] ?? ''));
+
+            if ($availMatched === null) $fields['availability'] = 'Select Main Availability (Yes, No, or Third Party).';
+            if ($stdMatched === null) $fields['standard_feedback'] = 'Select a valid Standard Feedback.';
+            if ($detailStr === '') $fields['detailed_feedback'] = 'Detailed Feedback is required.';
+            if ($typeMatched === null) $fields['feedback_type'] = 'Select a valid Type.';
+
+            if ($stdMatched === 'Non Contactable') {
+                $nonContactableReason = FeedbackTaxonomy::matchOption($body['non_contactable_reason'] ?? null, $allowedNcReasons);
                 if ($nonContactableReason === null) {
                     $fields['non_contactable_reason'] = 'Select a Non Contactable reason.';
                 }
             }
 
-            $needsBothRefs = ($standardFeedback === 'RNR' || $standardFeedback === 'Non Contactable');
+            // Legacy multi-contact enforcement ONLY when dialed_slot is NOT specified
+            $needsBothRefs = ($explicitSlot === null) && ($stdMatched === 'RNR' || $stdMatched === 'Non Contactable');
 
-            $r1Avail = FeedbackTaxonomy::matchOption($body['ref1_availability'] ?? null, FeedbackTaxonomy::AVAILABILITY_OPTIONS);
-            $r1Std = FeedbackTaxonomy::matchOption($body['ref1_standard_feedback'] ?? null, FeedbackTaxonomy::STANDARD_FEEDBACK_OPTIONS);
+            $r1Avail = FeedbackTaxonomy::matchOption($body['ref1_availability'] ?? null, $allowedAvailability);
+            $r1Std = FeedbackTaxonomy::matchOption($body['ref1_standard_feedback'] ?? null, $allowedStandardFeedback);
             $r1Detail = trim((string)($body['ref1_detailed_feedback'] ?? $body['ref1_feedback'] ?? ''));
-            $r1Any = !empty($body['ref1_availability']) || !empty($body['ref1_standard_feedback']) || $r1Detail !== '';
+            $r1Any = ($explicitSlot === null) && (!empty($body['ref1_availability']) || !empty($body['ref1_standard_feedback']) || $r1Detail !== '');
 
             if ($needsBothRefs || $r1Any) {
                 if ($r1Avail === null) $fields['ref1_availability'] = 'REF 1 Availability is required.';
                 if ($r1Std === null) $fields['ref1_standard_feedback'] = 'REF 1 Standard Feedback is required.';
                 if ($r1Detail === '') $fields['ref1_detailed_feedback'] = 'REF 1 Detailed Feedback is required.';
                 if ($r1Std === 'Non Contactable') {
-                    $r1Nc = FeedbackTaxonomy::matchOption($body['ref1_non_contactable_reason'] ?? null, FeedbackTaxonomy::NON_CONTACTABLE_REASONS);
+                    $r1Nc = FeedbackTaxonomy::matchOption($body['ref1_non_contactable_reason'] ?? null, $allowedNcReasons);
                     if ($r1Nc === null) $fields['ref1_non_contactable_reason'] = 'Select REF 1 Non Contactable reason.';
                     else $ref1NcReason = $r1Nc;
                 }
                 $ref1Availability = $r1Avail;
                 $ref1StandardFeedback = $r1Std;
                 $ref1DetailedFeedback = $r1Detail !== '' ? $r1Detail : null;
+                $hasRef1Update = ($r1Std !== null);
             }
 
-            $r2Avail = FeedbackTaxonomy::matchOption($body['ref2_availability'] ?? null, FeedbackTaxonomy::AVAILABILITY_OPTIONS);
-            $r2Std = FeedbackTaxonomy::matchOption($body['ref2_standard_feedback'] ?? null, FeedbackTaxonomy::STANDARD_FEEDBACK_OPTIONS);
+            $r2Avail = FeedbackTaxonomy::matchOption($body['ref2_availability'] ?? null, $allowedAvailability);
+            $r2Std = FeedbackTaxonomy::matchOption($body['ref2_standard_feedback'] ?? null, $allowedStandardFeedback);
             $r2Detail = trim((string)($body['ref2_detailed_feedback'] ?? $body['ref2_feedback'] ?? ''));
-            $r2Any = !empty($body['ref2_availability']) || !empty($body['ref2_standard_feedback']) || $r2Detail !== '';
+            $r2Any = ($explicitSlot === null) && (!empty($body['ref2_availability']) || !empty($body['ref2_standard_feedback']) || $r2Detail !== '');
 
             if ($needsBothRefs || $r2Any) {
                 if ($r2Avail === null) $fields['ref2_availability'] = 'REF 2 Availability is required.';
                 if ($r2Std === null) $fields['ref2_standard_feedback'] = 'REF 2 Standard Feedback is required.';
                 if ($r2Detail === '') $fields['ref2_detailed_feedback'] = 'REF 2 Detailed Feedback is required.';
                 if ($r2Std === 'Non Contactable') {
-                    $r2Nc = FeedbackTaxonomy::matchOption($body['ref2_non_contactable_reason'] ?? null, FeedbackTaxonomy::NON_CONTACTABLE_REASONS);
+                    $r2Nc = FeedbackTaxonomy::matchOption($body['ref2_non_contactable_reason'] ?? null, $allowedNcReasons);
                     if ($r2Nc === null) $fields['ref2_non_contactable_reason'] = 'Select REF 2 Non Contactable reason.';
                     else $ref2NcReason = $r2Nc;
                 }
                 $ref2Availability = $r2Avail;
                 $ref2StandardFeedback = $r2Std;
                 $ref2DetailedFeedback = $r2Detail !== '' ? $r2Detail : null;
+                $hasRef2Update = ($r2Std !== null);
             }
 
             if (array_key_exists('ref1_mobile', $body) && trim((string)$body['ref1_mobile']) !== '') {
@@ -962,7 +1206,13 @@ final class CasesController
             if ($fields !== []) {
                 Http::error(422, 'VALIDATION_ERROR', 'Please complete all required structured feedback fields.', $fields);
             }
-            $contactStatus = FeedbackTaxonomy::mapStandardFeedbackToLegacyStatus((string)$standardFeedback);
+            $hasMainUpdate = true;
+            $availability = (string)$availMatched;
+            $standardFeedback = (string)$stdMatched;
+            $detailedFeedback = $detailStr;
+            $feedbackType = (string)$typeMatched;
+            $explicitTypeSent = true;
+            $contactStatus = FeedbackTaxonomy::mapStandardFeedbackToLegacyStatus($standardFeedback);
         } else {
             $contactStatus = strtoupper(trim((string)($body['contact_status'] ?? '')));
             $remarks = trim((string)($body['remarks'] ?? ''));
@@ -977,11 +1227,13 @@ final class CasesController
                 Http::error(422, 'VALIDATION_ERROR', 'Please provide valid feedback details.', $fields);
             }
             $mapped = FeedbackTaxonomy::mapLegacyStatusToStructuredDefaults($contactStatus);
+            $hasMainUpdate = true;
             $availability = $mapped['availability'];
             $standardFeedback = $mapped['standard_feedback'];
             $nonContactableReason = $mapped['non_contactable_reason'];
             $detailedFeedback = $remarks;
             $feedbackType = $mapped['feedback_type'];
+            $explicitTypeSent = true;
         }
 
         $feedbackCode = trim((string)($body['feedback_code'] ?? 'TELECALL_DISPOSITION'));
@@ -1035,12 +1287,12 @@ final class CasesController
                 }
             }
 
-            // Auto-open Release Request when Type = Release on eligible ACTIVE case
+            // Auto-open Release Request when explicit Type = Release on eligible ACTIVE case
             $autoReleaseRequestId = null;
             $autoReleaseStatus = null;
             $autoReleaseNote = null;
 
-            if ($feedbackType === 'Release') {
+            if ($explicitTypeSent && $feedbackType === 'Release') {
                 $openRelStmt = $pdo->prepare(
                     "SELECT id FROM release_requests WHERE organization_id = :org_id AND case_id = :cid AND status IN ('PENDING','NEEDS_CLARIFICATION') LIMIT 1"
                 );
@@ -1184,16 +1436,30 @@ final class CasesController
                 }
             }
 
-            // Compute Reveal-to-Dial call duration & Break/Idle-adjusted inter-feedback gap
-            $csStmt = $pdo->prepare(
-                "SELECT * FROM case_call_sessions
-                 WHERE organization_id = :org_id AND case_id = :cid AND user_id = :uid AND status = 'OPEN'
-                 ORDER BY started_at DESC, id DESC LIMIT 1 FOR UPDATE"
-            );
-            $csStmt->execute([':org_id' => $ctx['organization_id'], ':cid' => $caseId, ':uid' => $ctx['user_id']]);
+            // Compute Reveal-to-Dial call duration matching explicit slot when available
+            if ($explicitSlot !== null) {
+                $csStmt = $pdo->prepare(
+                    "SELECT * FROM case_call_sessions
+                     WHERE organization_id = :org_id AND case_id = :cid AND user_id = :uid AND status = 'OPEN'
+                     ORDER BY (phone_slot = :pref_slot) DESC, started_at DESC, id DESC LIMIT 1 FOR UPDATE"
+                );
+                $csStmt->execute([
+                    ':org_id' => $ctx['organization_id'],
+                    ':cid' => $caseId,
+                    ':uid' => $ctx['user_id'],
+                    ':pref_slot' => $explicitSlot,
+                ]);
+            } else {
+                $csStmt = $pdo->prepare(
+                    "SELECT * FROM case_call_sessions
+                     WHERE organization_id = :org_id AND case_id = :cid AND user_id = :uid AND status = 'OPEN'
+                     ORDER BY started_at DESC, id DESC LIMIT 1 FOR UPDATE"
+                );
+                $csStmt->execute([':org_id' => $ctx['organization_id'], ':cid' => $caseId, ':uid' => $ctx['user_id']]);
+            }
             $openCs = $csStmt->fetch() ?: null;
             $callSessionId = $openCs ? (int)$openCs['id'] : null;
-            $dialedSlot = $openCs ? (string)$openCs['phone_slot'] : null;
+            $dialedSlot = $explicitSlot ?? ($openCs ? (string)$openCs['phone_slot'] : null);
             $callDurationSec = $openCs ? max(1, time() - (int)strtotime((string)$openCs['started_at'])) : null;
 
             $prevFbStmt = $pdo->prepare(
@@ -1258,7 +1524,7 @@ final class CasesController
                 ':r2_std' => $ref2StandardFeedback,
                 ':r2_nc' => $ref2NcReason,
                 ':r2_det' => $ref2DetailedFeedback,
-                ':ftype' => $feedbackType,
+                ':ftype' => $explicitTypeSent ? $feedbackType : null,
                 ':auto_rr' => $autoReleaseRequestId,
                 ':csid' => $callSessionId,
                 ':cdur' => $callDurationSec,
@@ -1274,40 +1540,67 @@ final class CasesController
                 )->execute([':dur' => $callDurationSec, ':fid' => $fid, ':id' => $callSessionId]);
             }
 
-            $ncText = $nonContactableReason ? " ({$nonContactableReason})" : '';
-            $summary = mb_substr("{$standardFeedback}{$ncText}: {$detailedFeedback}", 0, 255);
-            $pdo->prepare(
-                'UPDATE cases SET
-                   ref1_name = :r1n, ref1_mobile = :r1m, ref2_name = :r2n, ref2_mobile = :r2m,
-                   last_feedback_text = :summary, last_feedback_at = UTC_TIMESTAMP(6),
-                   last_availability = :avail, last_standard_feedback = :std_fb,
-                   last_non_contactable_reason = :nc_res, last_feedback_type = :ftype,
-                   last_ref1_availability = :r1_avail, last_ref1_standard_feedback = :r1_std,
-                   last_ref1_non_contactable_reason = :r1_nc, last_ref1_feedback = :r1_det,
-                   last_ref2_availability = :r2_avail, last_ref2_standard_feedback = :r2_std,
-                   last_ref2_non_contactable_reason = :r2_nc, last_ref2_feedback = :r2_det,
-                   updated_at = UTC_TIMESTAMP(6)' . ($refChanged ? ', row_version = row_version + 1' : '') . '
-                 WHERE id = :id'
-            )->execute([
+            // Conditionally update ONLY the slot(s) submitted so REF1/REF2 never overwrite MAIN or each other
+            $setClauses = [
+                'ref1_name = :r1n',
+                'ref1_mobile = :r1m',
+                'ref2_name = :r2n',
+                'ref2_mobile = :r2m',
+                'first_call_owner_id = COALESCE(first_call_owner_id, :fc_uid)',
+                'first_called_at = COALESCE(first_called_at, UTC_TIMESTAMP(6))',
+                'last_feedback_at = UTC_TIMESTAMP(6)',
+                'updated_at = UTC_TIMESTAMP(6)',
+            ];
+            $updParams = [
                 ':r1n' => $refCols['ref1_name'],
                 ':r1m' => $refCols['ref1_mobile'],
                 ':r2n' => $refCols['ref2_name'],
                 ':r2m' => $refCols['ref2_mobile'],
-                ':summary' => $summary,
-                ':avail' => $availability,
-                ':std_fb' => $standardFeedback,
-                ':nc_res' => $nonContactableReason,
-                ':ftype' => $feedbackType,
-                ':r1_avail' => $ref1Availability,
-                ':r1_std' => $ref1StandardFeedback,
-                ':r1_nc' => $ref1NcReason,
-                ':r1_det' => $ref1DetailedFeedback !== null ? mb_substr($ref1DetailedFeedback, 0, 255) : null,
-                ':r2_avail' => $ref2Availability,
-                ':r2_std' => $ref2StandardFeedback,
-                ':r2_nc' => $ref2NcReason,
-                ':r2_det' => $ref2DetailedFeedback !== null ? mb_substr($ref2DetailedFeedback, 0, 255) : null,
+                ':fc_uid' => $ctx['user_id'],
                 ':id' => $caseId,
-            ]);
+            ];
+            if ($refChanged) {
+                $setClauses[] = 'row_version = row_version + 1';
+            }
+            if ($hasMainUpdate) {
+                $ncText = $nonContactableReason ? " ({$nonContactableReason})" : '';
+                $summary = mb_substr("{$standardFeedback}{$ncText}: {$detailedFeedback}", 0, 255);
+                $setClauses[] = 'last_feedback_text = :summary';
+                $setClauses[] = 'last_availability = :avail';
+                $setClauses[] = 'last_standard_feedback = :std_fb';
+                $setClauses[] = 'last_non_contactable_reason = :nc_res';
+                $setClauses[] = 'last_feedback_type = :ftype';
+                $updParams[':summary'] = $summary;
+                $updParams[':avail'] = $availability;
+                $updParams[':std_fb'] = $standardFeedback;
+                $updParams[':nc_res'] = $nonContactableReason;
+                $updParams[':ftype'] = $feedbackType;
+            } elseif ($explicitTypeSent) {
+                $setClauses[] = 'last_feedback_type = :ftype';
+                $updParams[':ftype'] = $feedbackType;
+            }
+            if ($hasRef1Update) {
+                $setClauses[] = 'last_ref1_availability = :r1_avail';
+                $setClauses[] = 'last_ref1_standard_feedback = :r1_std';
+                $setClauses[] = 'last_ref1_non_contactable_reason = :r1_nc';
+                $setClauses[] = 'last_ref1_feedback = :r1_det';
+                $updParams[':r1_avail'] = $ref1Availability;
+                $updParams[':r1_std'] = $ref1StandardFeedback;
+                $updParams[':r1_nc'] = $ref1NcReason;
+                $updParams[':r1_det'] = $ref1DetailedFeedback !== null ? mb_substr($ref1DetailedFeedback, 0, 255) : null;
+            }
+            if ($hasRef2Update) {
+                $setClauses[] = 'last_ref2_availability = :r2_avail';
+                $setClauses[] = 'last_ref2_standard_feedback = :r2_std';
+                $setClauses[] = 'last_ref2_non_contactable_reason = :r2_nc';
+                $setClauses[] = 'last_ref2_feedback = :r2_det';
+                $updParams[':r2_avail'] = $ref2Availability;
+                $updParams[':r2_std'] = $ref2StandardFeedback;
+                $updParams[':r2_nc'] = $ref2NcReason;
+                $updParams[':r2_det'] = $ref2DetailedFeedback !== null ? mb_substr($ref2DetailedFeedback, 0, 255) : null;
+            }
+
+            $pdo->prepare('UPDATE cases SET ' . implode(', ', $setClauses) . ' WHERE id = :id')->execute($updParams);
 
             AuditService::log(
                 $pdo,
@@ -1321,10 +1614,11 @@ final class CasesController
                 null,
                 [
                     'feedback_id' => $fid,
+                    'dialed_slot' => $dialedSlot,
                     'availability' => $availability,
                     'standard_feedback' => $standardFeedback,
                     'non_contactable_reason' => $nonContactableReason,
-                    'feedback_type' => $feedbackType,
+                    'feedback_type' => $explicitTypeSent ? $feedbackType : null,
                     'auto_release_request_id' => $autoReleaseRequestId,
                 ]
             );
@@ -1333,6 +1627,10 @@ final class CasesController
             Http::success([
                 'id' => $fid,
                 'case_id' => $caseId,
+                'dialed_slot' => $dialedSlot,
+                'call_session_id' => $callSessionId,
+                'call_duration_seconds' => $callDurationSec,
+                'feedback_gap_seconds' => $feedbackGapSec,
                 'contact_status' => $contactStatus,
                 'availability' => $availability,
                 'standard_feedback' => $standardFeedback,
@@ -1346,7 +1644,7 @@ final class CasesController
                 'ref2_standard_feedback' => $ref2StandardFeedback,
                 'ref2_non_contactable_reason' => $ref2NcReason,
                 'ref2_detailed_feedback' => $ref2DetailedFeedback,
-                'feedback_type' => $feedbackType,
+                'feedback_type' => $explicitTypeSent ? $feedbackType : null,
                 'auto_release_request_id' => $autoReleaseRequestId,
                 'auto_release_status' => $autoReleaseStatus,
                 'auto_release_note' => $autoReleaseNote,
@@ -1497,6 +1795,7 @@ final class CasesController
                c.last_feedback_text
              FROM cases c
              INNER JOIN clients cl ON cl.id = c.client_id
+             LEFT JOIN client_settings cs ON cs.client_id = c.client_id
              LEFT JOIN users u ON u.id = c.current_owner_id
              WHERE $whereSql
              ORDER BY c.principal_outstanding DESC, c.agreement_id ASC"
@@ -1547,6 +1846,9 @@ final class CasesController
         ]);
         foreach ($rows as $r) {
             $r['state'] = EmiAnalyticsService::inferStateFromCity($r['city'] ?? null, $r['state'] ?? null) ?? '';
+            $r['mobile_number'] = WorkActivityController::maskPhone($r['mobile_number'] ?? null) ?? '';
+            $r['ref1_mobile'] = WorkActivityController::maskPhone($r['ref1_mobile'] ?? null) ?? '';
+            $r['ref2_mobile'] = WorkActivityController::maskPhone($r['ref2_mobile'] ?? null) ?? '';
             fputcsv($out, array_values($r));
         }
         fclose($out);
@@ -1574,6 +1876,7 @@ final class CasesController
         $stmt = $pdo->prepare(
             "SELECT c.*
              FROM cases c
+             LEFT JOIN client_settings cs ON cs.client_id = c.client_id
              LEFT JOIN users u ON u.id = c.current_owner_id
              WHERE {$whereSql}{$lockClause}"
         );
@@ -1839,20 +2142,20 @@ final class CasesController
 
         $orgId = (int)$ctx['organization_id'];
         $eStmt = $pdo->prepare(
-            "SELECT u.id, u.full_name, u.employee_code,
+            "SELECT u.id, u.full_name, u.employee_code, r.code AS role_code,
                     COALESCE(ecs.max_active_cases, 250) AS max_active_cases,
                     COALESCE(ecs.max_active_pos, '10000000.00') AS max_active_pos
              FROM users u
              INNER JOIN roles r ON r.id = u.role_id
              LEFT JOIN executive_capacity_settings ecs ON ecs.user_id = u.id AND ecs.organization_id = u.organization_id
-             WHERE u.id = :eid AND u.organization_id = :org_id AND r.code = 'EMPLOYEE' AND u.status = 'ACTIVE'
+             WHERE u.id = :eid AND u.organization_id = :org_id AND r.code IN ('EMPLOYEE', 'MANAGEMENT') AND u.status = 'ACTIVE'
              LIMIT 1"
         );
         $eStmt->execute([':eid' => $targetExecId, ':org_id' => $orgId]);
         $targetExec = $eStmt->fetch();
         if (!$targetExec) {
-            Http::error(422, 'INVALID_EXECUTIVE', 'Select a valid active employee to assign cases.', [
-                'target_executive_id' => 'Select an active employee.',
+            Http::error(422, 'INVALID_EXECUTIVE', 'Select a valid active employee or management owner to assign cases.', [
+                'target_executive_id' => 'Select an active owner.',
             ]);
         }
 
@@ -1862,8 +2165,8 @@ final class CasesController
             ]);
         }
 
-        $caStmt = $pdo->prepare('SELECT client_id FROM user_client_access WHERE user_id = :uid');
-        $caStmt->execute([':uid' => $targetExecId]);
+        $caStmt = $pdo->prepare('SELECT client_id FROM user_client_permissions WHERE organization_id = :org_id AND user_id = :uid AND can_view = 1');
+        $caStmt->execute([':org_id' => $orgId, ':uid' => $targetExecId]);
         $execClientSet = array_flip(array_map('intval', array_column($caStmt->fetchAll(), 'client_id')));
 
         $pdo->beginTransaction();
@@ -1956,6 +2259,7 @@ final class CasesController
                     'id' => $targetExecId,
                     'full_name' => (string)$targetExec['full_name'],
                     'employee_code' => (string)$targetExec['employee_code'],
+                    'role' => (string)$targetExec['role_code'],
                     'current_active_cases' => $currentActiveCases,
                     'current_active_pos' => $currentActivePos,
                     'max_active_cases' => $maxCases,
@@ -2321,5 +2625,592 @@ final class CasesController
             if ($pdo->inTransaction()) $pdo->rollBack();
             throw $e;
         }
+    }
+
+    public static function bulkDirectReassign(PDO $pdo): never
+    {
+        $ctx = AuthMiddleware::requireAuth($pdo, true);
+        AuthMiddleware::requireManagement($ctx);
+        $body = Http::jsonBody();
+
+        $dryRun = !empty($body['dry_run']);
+        $targetUserId = (int)($body['target_executive_id'] ?? ($body['target_user_id'] ?? 0));
+        $reason = trim((string)($body['reason'] ?? ''));
+        $orgId = (int)$ctx['organization_id'];
+
+        $uStmt = $pdo->prepare(
+            "SELECT u.id, u.full_name, u.employee_code, r.code AS role_code
+             FROM users u
+             INNER JOIN roles r ON r.id = u.role_id
+             WHERE u.id = :uid AND u.organization_id = :org_id AND r.code IN ('EMPLOYEE', 'MANAGEMENT') AND u.status = 'ACTIVE'
+             LIMIT 1"
+        );
+        $uStmt->execute([':uid' => $targetUserId, ':org_id' => $orgId]);
+        $targetUser = $uStmt->fetch();
+        if (!$targetUser) {
+            Http::error(422, 'INVALID_EXECUTIVE', 'Select a valid active executive or management owner.', [
+                'target_executive_id' => 'Select an active owner.',
+            ]);
+        }
+        if (!$dryRun && $reason === '') {
+            Http::error(422, 'VALIDATION_ERROR', 'Audit reason is required to bulk-reassign cases.', [
+                'reason' => 'Provide a clear reason for reassigning these accounts.',
+            ]);
+        }
+
+        $caStmt = $pdo->prepare('SELECT client_id FROM user_client_permissions WHERE organization_id = :org_id AND user_id = :uid AND can_view = 1');
+        $caStmt->execute([':org_id' => $orgId, ':uid' => $targetUserId]);
+        $execClientSet = array_flip(array_map('intval', array_column($caStmt->fetchAll(), 'client_id')));
+
+        $pdo->beginTransaction();
+        try {
+            $candidates = self::resolveBulkCandidateCases($pdo, $ctx, $body, !$dryRun);
+
+            $inTransferMap = [];
+            if ($candidates !== []) {
+                $candIdsSql = implode(',', array_map(fn($c) => (int)$c['id'], $candidates));
+                $trStmt = $pdo->query(
+                    "SELECT DISTINCT tri.case_id
+                     FROM transfer_request_items tri
+                     INNER JOIN transfer_requests tr ON tr.id = tri.transfer_request_id
+                     WHERE tri.case_id IN ({$candIdsSql})
+                       AND tr.status IN ('PENDING_RECIPIENT','PENDING_MANAGEMENT')"
+                );
+                foreach ($trStmt->fetchAll() as $trRow) {
+                    $inTransferMap[(int)$trRow['case_id']] = true;
+                }
+            }
+
+            $eligible = [];
+            $skippedReasons = [];
+            $bumpSkip = static function (string $key) use (&$skippedReasons): void {
+                $skippedReasons[$key] = ($skippedReasons[$key] ?? 0) + 1;
+            };
+
+            foreach ($candidates as $c) {
+                $cid = (int)$c['id'];
+                if (!empty($c['is_locked']) || $c['settlement_status'] === 'CONFIRMED_SETTLED' || $c['case_status'] === 'ALREADY_PAID') {
+                    $bumpSkip('LOCKED_OR_PAID');
+                    continue;
+                }
+                if ($c['case_status'] === 'RELEASE_REQUESTED') {
+                    $bumpSkip('PENDING_RELEASE_REQUEST');
+                    continue;
+                }
+                if ($c['current_owner_id'] !== null && (int)$c['current_owner_id'] === $targetUserId) {
+                    $bumpSkip('ALREADY_WITH_TARGET_OWNER');
+                    continue;
+                }
+                if (!isset($execClientSet[(int)$c['client_id']])) {
+                    $bumpSkip('UNAUTHORIZED_CLIENT');
+                    continue;
+                }
+                if (!empty($inTransferMap[$cid])) {
+                    $bumpSkip('PENDING_TRANSFER');
+                    continue;
+                }
+                $eligible[] = $c;
+            }
+
+            $eligiblePosPaise = 0;
+            $eligibleIds = [];
+            $priorOwnersMap = [];
+            foreach ($eligible as $c) {
+                $eligiblePosPaise += AllocationEngine::toPaise((string)$c['principal_outstanding']);
+                $eligibleIds[] = (int)$c['id'];
+                if ($c['current_owner_id'] !== null) {
+                    $oid = (int)$c['current_owner_id'];
+                    $priorOwnersMap[$oid] = ($priorOwnersMap[$oid] ?? 0) + 1;
+                }
+            }
+            $eligiblePos = AllocationEngine::paiseToDecimal($eligiblePosPaise);
+
+            $previewPayload = [
+                'dry_run' => $dryRun,
+                'target_executive' => [
+                    'id' => $targetUserId,
+                    'full_name' => (string)$targetUser['full_name'],
+                    'employee_code' => (string)$targetUser['employee_code'],
+                    'role' => (string)$targetUser['role_code'],
+                ],
+                'eligible_count' => count($eligible),
+                'eligible_pos' => $eligiblePos,
+                'eligible_case_ids' => $eligibleIds,
+                'skipped_count' => count($candidates) - count($eligible),
+                'skipped_reasons' => $skippedReasons,
+                'affected_prior_owners_count' => count($priorOwnersMap),
+            ];
+
+            if ($dryRun) {
+                $pdo->commit();
+                Http::success($previewPayload);
+            }
+            if ($eligible === []) {
+                $pdo->rollBack();
+                Http::error(422, 'NO_ELIGIBLE_CASES', 'No eligible cases matched your City/Bucket/Feedback criteria for reassignment.');
+            }
+
+            $pdo->prepare(
+                "INSERT INTO transfer_requests
+                 (organization_id, requesting_user_id, receiving_user_id, request_kind, reason, status,
+                  requires_management_approval, management_decision_by, management_decision_reason, management_decided_at, final_ownership_at)
+                 VALUES (:org_id, :req_by, :recv_id, 'MANAGEMENT_DIRECT_REASSIGN', :reason, 'APPROVED', 0, :mgr_id, :mgr_reason, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))"
+            )->execute([
+                ':org_id' => $orgId,
+                ':req_by' => $ctx['user_id'],
+                ':recv_id' => $targetUserId,
+                ':reason' => $reason,
+                ':mgr_id' => $ctx['user_id'],
+                ':mgr_reason' => $reason,
+            ]);
+            $trId = (int)$pdo->lastInsertId();
+
+            $closeOh = $pdo->prepare('UPDATE case_ownership_history SET released_at = UTC_TIMESTAMP(6) WHERE case_id = :cid AND released_at IS NULL');
+            $openOh = $pdo->prepare(
+                "INSERT INTO case_ownership_history
+                 (organization_id, client_id, case_id, owner_id, assigned_at, released_at, assignment_type, assigned_by, transfer_reference)
+                 VALUES (:org_id, :cid, :case_id, :oid, UTC_TIMESTAMP(6), NULL, 'MANAGEMENT_REASSIGN', :aby, :tr_id)"
+            );
+            $insTri = $pdo->prepare(
+                "INSERT INTO transfer_request_items
+                 (transfer_request_id, organization_id, client_id, case_id, agreement_id, case_row_version, item_status)
+                 VALUES (:tr_id, :org_id, :cid, :case_id, :aid, :ver, 'TRANSFERRED')"
+            );
+            $updCase = $pdo->prepare(
+                "UPDATE cases SET current_owner_id = :oid, case_status = 'ACTIVE', row_version = row_version + 1, updated_at = UTC_TIMESTAMP(6) WHERE id = :id"
+            );
+            $insCsh = $pdo->prepare(
+                "INSERT INTO case_status_history (organization_id, client_id, case_id, from_status, to_status, trigger_event, changed_by, request_id)
+                 VALUES (:org_id, :cid, :case_id, :from_st, 'ACTIVE', 'BULK_DIRECT_REASSIGN', :uid, :req_id)"
+            );
+            $reqId = Http::requestId();
+
+            foreach ($eligible as $c) {
+                $cid = (int)$c['id'];
+                $prevOwner = $c['current_owner_id'] !== null ? (int)$c['current_owner_id'] : null;
+                $prevStatus = (string)$c['case_status'];
+
+                $closeOh->execute([':cid' => $cid]);
+                $openOh->execute([
+                    ':org_id' => $orgId,
+                    ':cid' => (int)$c['client_id'],
+                    ':case_id' => $cid,
+                    ':oid' => $targetUserId,
+                    ':aby' => $ctx['user_id'],
+                    ':tr_id' => $trId,
+                ]);
+                $insTri->execute([
+                    ':tr_id' => $trId,
+                    ':org_id' => $orgId,
+                    ':cid' => (int)$c['client_id'],
+                    ':case_id' => $cid,
+                    ':aid' => (string)$c['agreement_id'],
+                    ':ver' => (int)$c['row_version'],
+                ]);
+                $updCase->execute([':oid' => $targetUserId, ':id' => $cid]);
+                $insCsh->execute([
+                    ':org_id' => $orgId,
+                    ':cid' => (int)$c['client_id'],
+                    ':case_id' => $cid,
+                    ':from_st' => $prevStatus,
+                    ':uid' => $ctx['user_id'],
+                    ':req_id' => $reqId,
+                ]);
+
+                AuditService::log(
+                    $pdo,
+                    $orgId,
+                    (int)$c['client_id'],
+                    (int)$ctx['user_id'],
+                    (string)$ctx['role_code'],
+                    'BULK_DIRECT_REASSIGN_CASE',
+                    'case',
+                    $cid,
+                    ['owner_id' => $prevOwner, 'case_status' => $prevStatus],
+                    ['owner_id' => $targetUserId, 'case_status' => 'ACTIVE', 'reason' => $reason, 'transfer_request_id' => $trId]
+                );
+            }
+
+            self::insertNotificationSafe(
+                $pdo,
+                $orgId,
+                $targetUserId,
+                'TRANSFER_DIRECT_REASSIGN',
+                count($eligible) . ' Case(s) Bulk Assigned to You',
+                "{$ctx['full_name']} reassigned " . count($eligible) . " case(s) (POS ₹{$eligiblePos}) to you: {$reason}",
+                '/my-cases'
+            );
+
+            foreach ($priorOwnersMap as $prevId => $cnt) {
+                self::insertNotificationSafe(
+                    $pdo,
+                    $orgId,
+                    (int)$prevId,
+                    'BULK_REASSIGNED_OUT',
+                    "{$cnt} case(s) reassigned by Management",
+                    "{$cnt} case(s) were moved to {$targetUser['full_name']}: {$reason}",
+                    '/my-cases'
+                );
+            }
+
+            $pdo->commit();
+            Http::success(array_merge($previewPayload, [
+                'reassigned_count' => count($eligible),
+                'transfer_request_id' => $trId,
+            ]));
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+        }
+    }
+
+    public static function bulkMarkAlreadyPaidZeroCredit(PDO $pdo): never
+    {
+        $ctx = AuthMiddleware::requireAuth($pdo, true);
+        AuthMiddleware::requireManagement($ctx);
+        $body = Http::jsonBody();
+
+        $dryRun = !empty($body['dry_run']);
+        $reason = trim((string)($body['reason'] ?? ''));
+        if (!$dryRun && $reason === '') {
+            Http::error(422, 'VALIDATION_ERROR', 'Audit reason is mandatory to mark NO / Non Contactable cases as Paid (0 Credit).', [
+                'reason' => 'Provide a clear audit reason.',
+            ]);
+        }
+
+        $orgId = (int)$ctx['organization_id'];
+        $pdo->beginTransaction();
+        try {
+            $candidates = self::resolveBulkCandidateCases($pdo, $ctx, $body, !$dryRun);
+
+            $paidCaseIds = [];
+            if ($candidates !== []) {
+                $candIdsSql = implode(',', array_map(fn($c) => (int)$c['id'], $candidates));
+                $ptStmt = $pdo->prepare(
+                    "SELECT DISTINCT case_id FROM payment_transactions
+                     WHERE organization_id = :org_id AND case_id IN ({$candIdsSql}) AND decision_status = 'PAID'"
+                );
+                $ptStmt->execute([':org_id' => $orgId]);
+                foreach ($ptStmt->fetchAll() as $ptRow) {
+                    $paidCaseIds[(int)$ptRow['case_id']] = true;
+                }
+            }
+
+            $eligible = [];
+            $skippedReasons = [];
+            $bumpSkip = static function (string $key) use (&$skippedReasons): void {
+                $skippedReasons[$key] = ($skippedReasons[$key] ?? 0) + 1;
+            };
+
+            foreach ($candidates as $c) {
+                $cid = (int)$c['id'];
+                if ($c['case_status'] === 'ALREADY_PAID' || $c['settlement_status'] === 'CONFIRMED_SETTLED') {
+                    $bumpSkip('ALREADY_PAID_OR_SETTLED');
+                    continue;
+                }
+                if (!empty($c['is_locked'])) {
+                    $bumpSkip('LOCKED');
+                    continue;
+                }
+                if (!empty($paidCaseIds[$cid])) {
+                    $bumpSkip('HAS_VERIFIED_PAID_TRANSACTION');
+                    continue;
+                }
+                $eligible[] = $c;
+            }
+
+            $eligiblePosPaise = 0;
+            $eligibleIds = [];
+            $ownerCounts = [];
+            foreach ($eligible as $c) {
+                $eligiblePosPaise += AllocationEngine::toPaise((string)$c['principal_outstanding']);
+                $eligibleIds[] = (int)$c['id'];
+                if ($c['current_owner_id'] !== null) {
+                    $oid = (int)$c['current_owner_id'];
+                    $ownerCounts[$oid] = ($ownerCounts[$oid] ?? 0) + 1;
+                }
+            }
+            $eligiblePos = AllocationEngine::paiseToDecimal($eligiblePosPaise);
+
+            $preview = [
+                'dry_run' => $dryRun,
+                'eligible_count' => count($eligible),
+                'eligible_pos' => $eligiblePos,
+                'eligible_case_ids' => $eligibleIds,
+                'skipped_count' => count($candidates) - count($eligible),
+                'skipped_reasons' => $skippedReasons,
+                'affected_owners_count' => count($ownerCounts),
+                'zero_credit_guarantee' => true,
+            ];
+
+            if ($dryRun) {
+                $pdo->commit();
+                Http::success($preview);
+            }
+            if ($eligible === []) {
+                $pdo->rollBack();
+                Http::error(422, 'NO_ELIGIBLE_CASES', 'No eligible non-paid unlocked cases found for zero-credit exclusion.');
+            }
+
+            $closeOh = $pdo->prepare('UPDATE case_ownership_history SET released_at = UTC_TIMESTAMP(6) WHERE case_id = :cid AND released_at IS NULL');
+            $findOpenRr = $pdo->prepare(
+                "SELECT id FROM release_requests WHERE organization_id = :org_id AND case_id = :cid AND status IN ('PENDING','NEEDS_CLARIFICATION')"
+            );
+            $approveRr = $pdo->prepare(
+                "UPDATE release_requests SET status = 'APPROVED', decision_by = :uid, decision_reason = :reason, decided_at = UTC_TIMESTAMP(6) WHERE id = :id"
+            );
+            $updCase = $pdo->prepare(
+                "UPDATE cases
+                 SET current_owner_id = NULL, case_status = 'ALREADY_PAID', is_locked = 1,
+                     zero_credit_excluded = 1, zero_credit_reason = :reason,
+                     row_version = row_version + 1, updated_at = UTC_TIMESTAMP(6)
+                 WHERE id = :id"
+            );
+            $insCsh = $pdo->prepare(
+                "INSERT INTO case_status_history (organization_id, client_id, case_id, from_status, to_status, trigger_event, changed_by, request_id)
+                 VALUES (:org_id, :cid, :case_id, :from_st, 'ALREADY_PAID', 'NO_WORK_ALREADY_PAID_ZERO_CREDIT', :uid, :req_id)"
+            );
+            $reqId = Http::requestId();
+            $closedReleaseReqs = 0;
+
+            foreach ($eligible as $c) {
+                $cid = (int)$c['id'];
+                $prevOwner = $c['current_owner_id'] !== null ? (int)$c['current_owner_id'] : null;
+                $prevStatus = (string)$c['case_status'];
+
+                $closeOh->execute([':cid' => $cid]);
+                $findOpenRr->execute([':org_id' => $orgId, ':cid' => $cid]);
+                foreach ($findOpenRr->fetchAll() as $rr) {
+                    $approveRr->execute([
+                        ':uid' => $ctx['user_id'],
+                        ':reason' => "Closed via NO/NC Zero-Credit Paid Audit: {$reason}",
+                        ':id' => (int)$rr['id'],
+                    ]);
+                    $closedReleaseReqs++;
+                }
+
+                $updCase->execute([':reason' => mb_substr($reason, 0, 255), ':id' => $cid]);
+                $insCsh->execute([
+                    ':org_id' => $orgId,
+                    ':cid' => (int)$c['client_id'],
+                    ':case_id' => $cid,
+                    ':from_st' => $prevStatus,
+                    ':uid' => $ctx['user_id'],
+                    ':req_id' => $reqId,
+                ]);
+
+                AuditService::log(
+                    $pdo,
+                    $orgId,
+                    (int)$c['client_id'],
+                    (int)$ctx['user_id'],
+                    (string)$ctx['role_code'],
+                    'CASE_NO_WORK_ALREADY_PAID_ZERO_CREDIT',
+                    'case',
+                    $cid,
+                    ['owner_id' => $prevOwner, 'case_status' => $prevStatus],
+                    ['owner_id' => null, 'case_status' => 'ALREADY_PAID', 'zero_credit_excluded' => true, 'reason' => $reason]
+                );
+            }
+
+            foreach ($ownerCounts as $ownerId => $cnt) {
+                self::insertNotificationSafe(
+                    $pdo,
+                    $orgId,
+                    (int)$ownerId,
+                    'ZERO_CREDIT_PAID_AUDIT',
+                    "{$cnt} NO/Non-Contactable case(s) closed by Admin (0 Credit)",
+                    "Management marked {$cnt} NO/Non-Contactable case(s) as Already Paid (0 credit attributed): {$reason}",
+                    '/my-cases'
+                );
+            }
+
+            $pdo->commit();
+            Http::success(array_merge($preview, [
+                'closed_count' => count($eligible),
+                'closed_release_requests_count' => $closedReleaseReqs,
+            ]));
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+        }
+    }
+
+    public static function pingManagement(PDO $pdo, int $caseId): never
+    {
+        $ctx = AuthMiddleware::requireAuth($pdo, true);
+        $body = Http::jsonBody();
+        $orgId = (int)$ctx['organization_id'];
+
+        $cStmt = $pdo->prepare('SELECT * FROM cases WHERE id = :id AND organization_id = :org_id LIMIT 1');
+        $cStmt->execute([':id' => $caseId, ':org_id' => $orgId]);
+        $case = $cStmt->fetch();
+        if (!$case) {
+            Http::error(404, 'CASE_NOT_FOUND', 'Case record not found.');
+        }
+        AuthMiddleware::assertClientScope($ctx, (int)$case['client_id']);
+        if ($ctx['role_code'] !== 'MANAGEMENT' && (int)$case['current_owner_id'] !== (int)$ctx['user_id']) {
+            Http::error(403, 'FORBIDDEN_CASE_ACCESS', 'You can only ping Management on cases assigned to you.');
+        }
+
+        $rawCat = strtoupper(trim((string)($body['category'] ?? 'ATTENTION_NEEDED')));
+        $category = in_array($rawCat, ['ATTENTION_NEEDED', 'PAID_VERIFICATION', 'ESCALATION', 'DISPUTE', 'OTHER'], true)
+            ? $rawCat
+            : 'ATTENTION_NEEDED';
+        $note = trim((string)($body['note'] ?? ''));
+        if ($note === '') {
+            Http::error(422, 'VALIDATION_ERROR', 'Please enter a short message explaining what Management needs to check.', [
+                'note' => 'Message is required.',
+            ]);
+        }
+        $noteClean = mb_substr($note, 0, 600);
+
+        $ins = $pdo->prepare(
+            "INSERT INTO management_pings (organization_id, client_id, case_id, agreement_id, from_user_id, category, note, status)
+             VALUES (:org_id, :cid, :case_id, :aid, :uid, :cat, :note, 'OPEN')"
+        );
+        $ins->execute([
+            ':org_id' => $orgId,
+            ':cid' => (int)$case['client_id'],
+            ':case_id' => $caseId,
+            ':aid' => (string)$case['agreement_id'],
+            ':uid' => $ctx['user_id'],
+            ':cat' => $category,
+            ':note' => $noteClean,
+        ]);
+        $pingId = (int)$pdo->lastInsertId();
+
+        self::notifyManagementUsersSafe(
+            $pdo,
+            $orgId,
+            'CASE_MANAGEMENT_PING',
+            "Ping on {$case['agreement_id']} (" . str_replace('_', ' ', $category) . ')',
+            "{$ctx['full_name']} ({$ctx['employee_code']}): " . mb_substr($noteClean, 0, 140),
+            "/telecalling?case_id={$caseId}",
+            (int)$ctx['user_id']
+        );
+
+        AuditService::log(
+            $pdo,
+            $orgId,
+            (int)$case['client_id'],
+            (int)$ctx['user_id'],
+            (string)$ctx['role_code'],
+            'CASE_MANAGEMENT_PING_CREATED',
+            'case',
+            $caseId,
+            null,
+            ['ping_id' => $pingId, 'category' => $category, 'note' => $noteClean]
+        );
+
+        $rStmt = $pdo->prepare('SELECT * FROM management_pings WHERE id = :id LIMIT 1');
+        $rStmt->execute([':id' => $pingId]);
+        $ping = $rStmt->fetch() ?: [];
+        $ping['from_user_name'] = (string)$ctx['full_name'];
+        $ping['from_employee_code'] = (string)($ctx['employee_code'] ?? '');
+
+        Http::success($ping, null, 201);
+    }
+
+    public static function listManagementPings(PDO $pdo): never
+    {
+        $ctx = AuthMiddleware::requireAuth($pdo, false);
+        $orgId = (int)$ctx['organization_id'];
+        $statusFilter = strtoupper(trim((string)($_GET['status'] ?? '')));
+        $caseIdFilter = (int)($_GET['case_id'] ?? 0);
+
+        $where = ['mp.organization_id = :org_id'];
+        $params = [':org_id' => $orgId];
+
+        if ($ctx['role_code'] !== 'MANAGEMENT') {
+            $where[] = 'mp.from_user_id = :self_uid';
+            $params[':self_uid'] = (int)$ctx['user_id'];
+        }
+        if ($statusFilter !== '' && $statusFilter !== 'ALL') {
+            if ($statusFilter === 'ACTIVE') {
+                $where[] = "mp.status IN ('OPEN', 'ACKNOWLEDGED')";
+            } elseif (in_array($statusFilter, ['OPEN', 'ACKNOWLEDGED', 'RESOLVED'], true)) {
+                $where[] = 'mp.status = :st';
+                $params[':st'] = $statusFilter;
+            }
+        }
+        if ($caseIdFilter > 0) {
+            $where[] = 'mp.case_id = :cid';
+            $params[':cid'] = $caseIdFilter;
+        }
+
+        $stmt = $pdo->prepare(
+            'SELECT mp.*,
+                    c.customer_name, c.city, c.bucket, c.principal_outstanding,
+                    fu.full_name AS from_user_name, fu.employee_code AS from_employee_code,
+                    ru.full_name AS resolved_by_name
+             FROM management_pings mp
+             LEFT JOIN cases c ON c.id = mp.case_id
+             LEFT JOIN users fu ON fu.id = mp.from_user_id
+             LEFT JOIN users ru ON ru.id = mp.resolved_by
+             WHERE ' . implode(' AND ', $where) . '
+             ORDER BY mp.created_at DESC, mp.id DESC'
+        );
+        $stmt->execute($params);
+        Http::success($stmt->fetchAll());
+    }
+
+    public static function resolveManagementPing(PDO $pdo, int $pingId): never
+    {
+        $ctx = AuthMiddleware::requireAuth($pdo, true);
+        AuthMiddleware::requireManagement($ctx);
+        $body = Http::jsonBody();
+        $orgId = (int)$ctx['organization_id'];
+
+        $pStmt = $pdo->prepare('SELECT * FROM management_pings WHERE id = :id AND organization_id = :org_id LIMIT 1');
+        $pStmt->execute([':id' => $pingId, ':org_id' => $orgId]);
+        $ping = $pStmt->fetch();
+        if (!$ping) {
+            Http::error(404, 'PING_NOT_FOUND', 'Management ping not found.');
+        }
+
+        $nextRaw = strtoupper(trim((string)($body['status'] ?? 'RESOLVED')));
+        $nextStatus = $nextRaw === 'ACKNOWLEDGED' ? 'ACKNOWLEDGED' : 'RESOLVED';
+        $resNote = trim((string)($body['resolution_note'] ?? '')) ?: null;
+
+        if ($nextStatus === 'RESOLVED') {
+            $pdo->prepare(
+                "UPDATE management_pings SET status = 'RESOLVED', resolved_by = :uid, resolution_note = :note, resolved_at = UTC_TIMESTAMP(6) WHERE id = :id"
+            )->execute([':uid' => $ctx['user_id'], ':note' => $resNote, ':id' => $pingId]);
+        } else {
+            $pdo->prepare(
+                "UPDATE management_pings SET status = 'ACKNOWLEDGED', resolved_by = :uid, resolution_note = :note WHERE id = :id"
+            )->execute([':uid' => $ctx['user_id'], ':note' => $resNote, ':id' => $pingId]);
+        }
+
+        $notifMsg = $ctx['full_name'] . ': ' . ($resNote ?? ($nextStatus === 'RESOLVED' ? 'Checked and closed.' : 'Under review.'));
+        self::insertNotificationSafe(
+            $pdo,
+            $orgId,
+            (int)$ping['from_user_id'],
+            'MANAGEMENT_PING_UPDATED',
+            'Management ' . ($nextStatus === 'RESOLVED' ? 'Resolved' : 'Acknowledged') . " Ping on {$ping['agreement_id']}",
+            $notifMsg,
+            "/telecalling?case_id={$ping['case_id']}"
+        );
+
+        AuditService::log(
+            $pdo,
+            $orgId,
+            (int)$ping['client_id'],
+            (int)$ctx['user_id'],
+            (string)$ctx['role_code'],
+            "CASE_MANAGEMENT_PING_{$nextStatus}",
+            'management_ping',
+            $pingId,
+            null,
+            ['status' => $nextStatus, 'resolution_note' => $resNote]
+        );
+
+        $rStmt = $pdo->prepare('SELECT * FROM management_pings WHERE id = :id LIMIT 1');
+        $rStmt->execute([':id' => $pingId]);
+        $updated = $rStmt->fetch() ?: [];
+        $updated['resolved_by_name'] = (string)$ctx['full_name'];
+        Http::success($updated);
     }
 }

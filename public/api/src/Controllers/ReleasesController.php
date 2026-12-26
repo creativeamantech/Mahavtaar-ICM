@@ -433,6 +433,7 @@ final class ReleasesController
 
         foreach ($rows as &$row) {
             $row['state'] = EmiAnalyticsService::inferStateFromCity($row['city'] ?? null, $row['state'] ?? null);
+            $row['mobile_number'] = WorkActivityController::maskPhone($row['mobile_number'] ?? null) ?? '';
         }
         unset($row);
 
@@ -447,7 +448,7 @@ final class ReleasesController
 
         $orgId = (int)$ctx['organization_id'];
         $rawTab = strtoupper(trim((string)($_GET['tab'] ?? 'RELEASE')));
-        $tab = in_array($rawTab, ['PAID', 'HOLD', 'RELEASE', 'READY'], true) ? $rawTab : 'RELEASE';
+        $tab = in_array($rawTab, ['PAID', 'HOLD', 'RELEASE', 'READY', 'NO_WORK_PAID'], true) ? $rawTab : 'RELEASE';
 
         $authClientIds = array_values(array_filter(array_map('intval', $ctx['authorized_client_ids'] ?? []), static fn($v) => $v > 0));
         if ($authClientIds === []) {
@@ -576,6 +577,7 @@ final class ReleasesController
         $paidAll = [];
         $holdAll = [];
         $readyAll = [];
+        $noWorkAll = [];
 
         foreach ($orgCases as $c) {
             $cid = (int)$c['id'];
@@ -613,6 +615,18 @@ final class ReleasesController
                 && $openRel === null
             ) {
                 $readyAll[] = $c;
+            }
+
+            // NO_WORK_PAID admin zero-credit review membership
+            $hasPaidTx = isset($payMap[$cid]) && ($payMap[$cid]['dac'] + $payMap[$cid]['ecs'] + $payMap[$cid]['special']) > 0;
+            if (
+                ($c['case_status'] ?? '') !== 'ALREADY_PAID'
+                && ($c['settlement_status'] ?? '') !== 'CONFIRMED_SETTLED'
+                && !$c['is_locked']
+                && !$hasPaidTx
+                && (($c['last_availability'] ?? null) === 'No' || ($c['last_standard_feedback'] ?? null) === 'Non Contactable')
+            ) {
+                $noWorkAll[] = $c;
             }
         }
 
@@ -711,7 +725,7 @@ final class ReleasesController
                 'client_name' => (string)$c['client_name'],
                 'client_code' => (string)$c['client_code'],
                 'customer_name' => (string)$c['customer_name'],
-                'mobile_number' => (string)$c['mobile_number'],
+                'mobile_number' => WorkActivityController::maskPhone((string)$c['mobile_number']) ?? '',
                 'city' => (string)$c['city'],
                 'state' => $c['state'] ?? EmiAnalyticsService::inferStateFromCity($c['city'] ?? null, null),
                 'bucket' => (string)$c['bucket'],
@@ -750,6 +764,8 @@ final class ReleasesController
                 'ecs_paid' => AllocationEngine::paiseToDecimal($payAgg['ecs']),
                 'special_paid' => AllocationEngine::paiseToDecimal($payAgg['special']),
                 'total_paid' => AllocationEngine::paiseToDecimal($payAgg['dac'] + $payAgg['ecs'] + $payAgg['special']),
+                'zero_credit_excluded' => !empty($c['zero_credit_excluded']),
+                'zero_credit_reason' => $c['zero_credit_reason'] ?? null,
             ];
         };
 
@@ -765,6 +781,10 @@ final class ReleasesController
             }
         } elseif ($tab === 'READY') {
             foreach ($readyAll as $c) {
+                $tabItems[] = $buildHubItem($c);
+            }
+        } elseif ($tab === 'NO_WORK_PAID') {
+            foreach ($noWorkAll as $c) {
                 $tabItems[] = $buildHubItem($c);
             }
         } else {
@@ -934,6 +954,8 @@ final class ReleasesController
         $facetsReasons = array_keys($reasonLookup);
         sort($facetsReasons);
 
+        $filterSummary = WorkActivityController::computeFilterSummary($pdo, $orgId, $tabItems);
+
         Http::success([
             'tab' => $tab,
             'summary' => [
@@ -945,6 +967,8 @@ final class ReleasesController
                 'release_pos' => self::sumDecimalValues(array_column(array_values($relUniqueCases), 'principal_outstanding')),
                 'ready_count' => count($readyAll),
                 'ready_pos' => self::sumDecimalValues(array_column($readyAll, 'principal_outstanding')),
+                'no_work_count' => count($noWorkAll),
+                'no_work_pos' => self::sumDecimalValues(array_column($noWorkAll, 'principal_outstanding')),
                 'ready_today_count' => count($readyTodayCases),
                 'ready_today_pos' => self::sumDecimalValues(array_column($readyTodayCases, 'principal_outstanding')),
                 'ready_recent_7d_count' => count($ready7dCases),
@@ -965,6 +989,7 @@ final class ReleasesController
             'per_page' => $perPage,
             'total' => $total,
             'total_pos' => $totalPos,
+            'filter_summary' => $filterSummary,
         ]);
     }
 
@@ -1000,6 +1025,7 @@ final class ReleasesController
         }
 
         $row['state'] = EmiAnalyticsService::inferStateFromCity($row['city'] ?? null, $row['state'] ?? null);
+        $row['mobile_number'] = WorkActivityController::maskPhone($row['mobile_number'] ?? null) ?? '';
         $caseId = (int)$row['case_id'];
 
         $ohStmt = $pdo->prepare(

@@ -214,7 +214,7 @@ final class ReassignPaidCasesController
             $params[':bucket'] = $bucket;
         }
         if (($q = trim((string)($_GET['q'] ?? ''))) !== '') {
-            $where[] = '(c.agreement_id LIKE :q1 OR c.customer_name LIKE :q2 OR c.mobile_number LIKE :q3 OR c.city LIKE :q4)';
+            $where[] = "(c.agreement_id LIKE :q1 OR c.customer_name LIKE :q2 OR RIGHT(COALESCE(c.mobile_number, ''), 4) LIKE :q3 OR c.city LIKE :q4)";
             $like = '%' . $q . '%';
             $params[':q1'] = $like;
             $params[':q2'] = $like;
@@ -279,7 +279,7 @@ final class ReassignPaidCasesController
                 'client_name' => (string)$c['client_name'],
                 'client_code' => (string)$c['client_code'],
                 'customer_name' => (string)$c['customer_name'],
-                'mobile_number' => (string)$c['mobile_number'],
+                'mobile_number' => WorkActivityController::maskPhone((string)$c['mobile_number']) ?? '',
                 'city' => (string)$c['city'],
                 'bucket' => (string)$c['bucket'],
                 'principal_outstanding' => (string)$c['principal_outstanding'],

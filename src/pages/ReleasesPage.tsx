@@ -12,22 +12,22 @@ import {
   HelpCircle,
   Layers,
   MessageSquareReply,
-  Phone,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
-  Send,
   Settings2,
   ShieldAlert,
+  ShieldCheck,
   Shuffle,
   Undo2,
   Wallet,
   X,
   XCircle,
 } from 'lucide-react';
-import { BulkReleaseConfirmModal } from '../components/cases/BulkCaseOperationsModal';
+import { BulkReleaseConfirmModal, BulkZeroCreditPaidModal } from '../components/cases/BulkCaseOperationsModal';
 import { CaseDrawer } from '../components/cases/CaseDrawer';
+import { FilterSummaryNote } from '../components/cases/FilterSummaryNote';
 import { Button } from '../components/ui/Button';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { DataTable, type DataTableColumn } from '../components/ui/DataTable';
@@ -36,6 +36,7 @@ import { MultiSelectDropdown } from '../components/ui/MultiSelectDropdown';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import { useToast } from '../components/ui/Toast';
 import { useAuth } from '../context/AuthContext';
+import { useSummaryDock } from '../context/SummaryDockContext';
 import { ApiRequestError, apiRequest, downloadAuthenticatedFile, generateIdempotencyKey } from '../lib/api';
 import {
   formatCount,
@@ -48,6 +49,7 @@ import type {
   AllocationBatchRecord,
   CaseStatus,
   ClientRecord,
+  FilterSummaryMeta,
   ReadyPoolCaseRecord,
   ReleaseHubItem,
   ReleaseHubResponse,
@@ -57,7 +59,7 @@ import type {
   UserRecord,
 } from '../types/domain';
 
-type HubPageTab = 'paid' | 'hold' | 'release' | 'ready' | 'shuffle' | 'ledger';
+type HubPageTab = 'paid' | 'hold' | 'release' | 'ready' | 'no_work' | 'shuffle' | 'ledger';
 type HoldActionType = 'RESTRICT' | 'RETURN_ACTIVE' | 'RELEASE_TO_POOL';
 
 const CASE_STATUS_FILTER_OPTIONS: CaseStatus[] = [
@@ -105,13 +107,19 @@ function notifyQueuesUpdated() {
 export function ReleasesPage() {
   const { user, selectedClientId } = useAuth();
   const { pushToast } = useToast();
+  const { setSummaryDock, clearSummaryDock } = useSummaryDock();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const isManagement = user?.role === 'MANAGEMENT';
   const rawTab = (searchParams.get('tab') ?? 'release').toLowerCase();
   const activeTab: HubPageTab = isManagement
-    ? rawTab === 'paid' || rawTab === 'hold' || rawTab === 'ready' || rawTab === 'shuffle' || rawTab === 'ledger'
+    ? rawTab === 'paid' ||
+      rawTab === 'hold' ||
+      rawTab === 'ready' ||
+      rawTab === 'no_work' ||
+      rawTab === 'shuffle' ||
+      rawTab === 'ledger'
       ? rawTab
       : 'release'
     : 'release';
@@ -152,12 +160,16 @@ export function ReleasesPage() {
 
   // Hub summary & Paid/Hold tab state
   const [hubData, setHubData] = useState<ReleaseHubResponse | null>(null);
+  const [hubFilterSummary, setHubFilterSummary] = useState<FilterSummaryMeta | null>(null);
   const [hubLoading, setHubLoading] = useState(false);
   const [hubError, setHubError] = useState<string | null>(null);
   const [hubPage, setHubPage] = useState(1);
   const [hubPerPage, setHubPerPage] = useState(25);
   const [hubTotal, setHubTotal] = useState(0);
   const [hubTotalPos, setHubTotalPos] = useState('0.00');
+  const [noWorkSelectedIds, setNoWorkSelectedIds] = useState<Array<string | number>>([]);
+  const [zeroCreditTargetIds, setZeroCreditTargetIds] = useState<number[] | null>(null);
+  const [zeroCreditTitle, setZeroCreditTitle] = useState('');
   const [holdSelectedIds, setHoldSelectedIds] = useState<Array<string | number>>([]);
 
   // Release Requests Master-Detail state
@@ -279,7 +291,7 @@ export function ReleasesPage() {
   );
 
   const loadHub = useCallback(
-    async (tabParam: 'PAID' | 'HOLD' | 'RELEASE' | 'READY') => {
+    async (tabParam: 'PAID' | 'HOLD' | 'RELEASE' | 'READY' | 'NO_WORK_PAID') => {
       if (!isManagement) return;
       setHubLoading(true);
       setHubError(null);
@@ -295,6 +307,7 @@ export function ReleasesPage() {
         setHubData(res.data);
         setHubTotal(res.meta?.total ?? res.data.items.length);
         setHubTotalPos(res.meta?.total_pos ?? '0.00');
+        setHubFilterSummary(res.meta?.filter_summary ?? null);
         if (res.data.facets) {
           setFacets({
             buckets: res.data.facets.buckets,
@@ -406,6 +419,8 @@ export function ReleasesPage() {
       loadHub('PAID');
     } else if (activeTab === 'hold') {
       loadHub('HOLD');
+    } else if (activeTab === 'no_work') {
+      loadHub('NO_WORK_PAID');
     } else if (activeTab === 'release' || activeTab === 'ledger') {
       loadRequests();
       loadHub('RELEASE');
@@ -425,6 +440,35 @@ export function ReleasesPage() {
   useEffect(() => {
     if (activeTab === 'release') loadRequestDetail(selectedReqId);
   }, [activeTab, selectedReqId, loadRequestDetail]);
+
+  useEffect(() => {
+    if (
+      isManagement &&
+      (activeTab === 'paid' || activeTab === 'hold' || activeTab === 'no_work' || activeTab === 'ready') &&
+      hubFilterSummary
+    ) {
+      setSummaryDock({
+        title: `Dispositions · ${activeTab.replace('_', ' ').toUpperCase()}`,
+        summary: hubFilterSummary,
+        activeFilterLabels: [
+          ...(filterBuckets.length > 0 ? [`Buckets: ${filterBuckets.join(', ')}`] : []),
+          ...(filterCities.length > 0 ? [`Cities: ${filterCities.join(', ')}`] : []),
+        ],
+      });
+    } else {
+      clearSummaryDock();
+    }
+  }, [
+    isManagement,
+    activeTab,
+    hubFilterSummary,
+    filterBuckets,
+    filterCities,
+    setSummaryDock,
+    clearSummaryDock,
+  ]);
+
+  useEffect(() => () => clearSummaryDock(), [clearSummaryDock]);
 
   const loadAllReasonsForDrawer = useCallback(async () => {
     if (!isManagement) return;
@@ -1226,6 +1270,106 @@ export function ReleasesPage() {
     },
   ];
 
+  const noWorkColumns: DataTableColumn<ReleaseHubItem>[] = [
+    {
+      key: 'agreement_id',
+      header: 'Agreement ID',
+      hideable: false,
+      render: (r) => <span className="font-mono font-semibold text-[var(--brand-primary)]">{r.agreement_id}</span>,
+      footerRender: () => <span className="text-[12px] text-[var(--text-muted)]">Total ({formatCount(hubTotal)})</span>,
+    },
+    {
+      key: 'customer_name',
+      header: 'Customer & Client',
+      render: (r) => (
+        <div>
+          <div className="font-medium text-[var(--text-primary)]">{r.customer_name}</div>
+          <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+            {r.mobile_number} · <span className="font-mono">{r.client_code}</span>
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'city',
+      header: 'City / Bucket',
+      render: (r) => (
+        <div className="flex items-center gap-1.5">
+          <span>{r.city}</span>
+          <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[11px] font-mono text-[var(--text-secondary)]">
+            {r.bucket}
+          </span>
+        </div>
+      ),
+    },
+    {
+      key: 'current_owner_name',
+      header: 'Current / Prev Owner',
+      render: (r) =>
+        r.current_owner_name ? (
+          <div>
+            <div className="text-[var(--text-primary)]">{r.current_owner_name}</div>
+            <div className="text-[11px] font-mono text-[var(--text-muted)]">{r.current_owner_code}</div>
+          </div>
+        ) : (
+          <span className="text-[var(--text-muted)]">
+            {r.previous_owner_name ? `Prev: ${r.previous_owner_name}` : 'Unassigned'}
+          </span>
+        ),
+    },
+    {
+      key: 'last_standard_feedback',
+      header: 'NO / NC Feedback Reason',
+      render: (r) => (
+        <div className="max-w-[240px]">
+          <div className="text-[12px] font-medium text-[var(--status-danger-fg)] truncate">
+            {r.last_availability ? `Avail: ${r.last_availability} · ` : ''}
+            {r.last_standard_feedback ?? 'Non Contactable'}
+            {r.last_non_contactable_reason ? ` (${r.last_non_contactable_reason})` : ''}
+          </div>
+          <div className="text-[11px] text-[var(--text-muted)] truncate">
+            R1: {r.last_ref1_standard_feedback ?? '—'} · R2: {r.last_ref2_standard_feedback ?? '—'}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'principal_outstanding',
+      header: 'POS',
+      align: 'right',
+      hideable: false,
+      render: (r) => <span className="font-semibold tabular-nums">{formatINR(r.principal_outstanding)}</span>,
+      footerRender: () => <span className="tabular-nums text-[var(--brand-primary)]">{formatINR(hubTotalPos)}</span>,
+    },
+    {
+      key: 'case_status',
+      header: 'Status',
+      render: (r) => <StatusBadge status={r.case_status} />,
+    },
+    {
+      key: 'actions',
+      header: 'Admin Action',
+      render: (r) => (
+        <div className="flex flex-wrap items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+          <Button variant="secondary" size="sm" onClick={() => setInspectCaseId(r.case_id)}>
+            Inspect 360°
+          </Button>
+          <Button
+            variant="danger"
+            size="sm"
+            onClick={() => {
+              setZeroCreditTitle(r.agreement_id);
+              setZeroCreditTargetIds([r.case_id]);
+            }}
+            iconLeft={<ShieldCheck className="w-3.5 h-3.5" />}
+          >
+            Mark Paid (0 Credit)
+          </Button>
+        </div>
+      ),
+    },
+  ];
+
   const displayedBatches = useMemo(() => {
     if (!shuffleOnly) return shuffleBatches;
     return shuffleBatches.filter(
@@ -1319,12 +1463,12 @@ export function ReleasesPage() {
         )}
       </div>
 
-      {/* Management Clean 3-Tab Release Pipeline */}
+      {/* Management Clean 4-Tab Release & Zero-Credit Audit Pipeline */}
       {isManagement && (
         <div
           role="tablist"
           aria-label="Releases and Company Pool tabs"
-          className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+          className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2.5"
         >
           {[
             {
@@ -1342,6 +1486,14 @@ export function ReleasesPage() {
               count: summary?.ready_count ?? 0,
               pos: summary?.ready_pos ?? '0.00',
               subtitle: 'Approved returned cases ready for Distribution',
+            },
+            {
+              key: 'no_work' as const,
+              label: 'NO / NC Paid Audit (0 Credit)',
+              icon: <ShieldCheck className="w-4 h-4 shrink-0" />,
+              count: summary?.no_work_count ?? 0,
+              pos: summary?.no_work_pos ?? '0.00',
+              subtitle: 'Close NO / Non-Contactable as Paid with 0 exec credit',
             },
             {
               key: 'ledger' as const,
@@ -1639,6 +1791,29 @@ export function ReleasesPage() {
         </div>
       )}
 
+      {isManagement &&
+        (activeTab === 'paid' || activeTab === 'hold' || activeTab === 'no_work' || activeTab === 'ready') &&
+        hubFilterSummary && (
+          <FilterSummaryNote
+            summary={hubFilterSummary}
+            activeFilterLabels={[
+              ...(filterBuckets.length > 0 ? [`Buckets: ${filterBuckets.join(', ')}`] : []),
+              ...(filterCities.length > 0 ? [`Cities: ${filterCities.join(', ')}`] : []),
+              ...(filterExecutives.length > 0 ? [`Execs: ${filterExecutives.length}`] : []),
+            ]}
+            onSelectBucket={(b) => {
+              setFilterBuckets((prev) => (prev.includes(b) ? prev.filter((x) => x !== b) : [b]));
+              setHubPage(1);
+              setPoolPage(1);
+            }}
+            onSelectCity={(c) => {
+              setFilterCities((prev) => (prev.includes(c) ? prev.filter((x) => x !== c) : [c]));
+              setHubPage(1);
+              setPoolPage(1);
+            }}
+          />
+        )}
+
       {/* TAB: PAID CASES (Management) */}
       {isManagement && activeTab === 'paid' && (
         <DataTable
@@ -1706,6 +1881,63 @@ export function ReleasesPage() {
           )}
           showFooterTotals
         />
+      )}
+
+      {/* TAB: NO / NON-CONTACTABLE PAID AUDIT (0 EXECUTIVE CREDIT) */}
+      {isManagement && activeTab === 'no_work' && (
+        <div className="flex flex-col gap-3">
+          <div
+            style={{ backgroundColor: 'var(--status-ok-bg)', color: 'var(--status-ok-fg)' }}
+            className="px-4 py-3 rounded-[8px] border border-[var(--border-default)] text-[12.5px] flex items-start gap-2.5"
+          >
+            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <strong>Admin NO / Non-Contactable Audit (0 Executive Credit):</strong> Cases where Main calling showed{' '}
+              <strong>Availability = NO</strong> or <strong>Non Contactable / RNR</strong> (with no verified executive collection transaction) can be closed here as <strong>ALREADY_PAID</strong> &amp; locked. Strictly{' '}
+              <strong>₹0.00 paid / collection / EMI credit</strong> is attributed to any executive.
+            </div>
+          </div>
+
+          <DataTable
+            columns={noWorkColumns}
+            rows={hubData?.items ?? []}
+            rowKey={(r) => r.case_id}
+            loading={hubLoading}
+            error={hubError}
+            onRetry={() => loadHub('NO_WORK_PAID')}
+            hasActiveFilters={hasSharedFilters}
+            onResetFilters={resetAllFilters}
+            emptyTitle="No NO / Non-Contactable cases pending zero-credit review"
+            emptyDescription="Unlocked cases with Main Availability = No or Non Contactable (without verified paid transactions) appear here for Admin closure."
+            onRowClick={(r) => setInspectCaseId(r.case_id)}
+            page={hubPage}
+            perPage={hubPerPage}
+            total={hubTotal}
+            onPageChange={setHubPage}
+            onPerPageChange={(pp) => {
+              setHubPerPage(pp);
+              setHubPage(1);
+            }}
+            selectable
+            selectedIds={noWorkSelectedIds}
+            onSelectionChange={setNoWorkSelectedIds}
+            bulkActionsRender={(count) => (
+              <Button
+                variant="danger"
+                size="sm"
+                onClick={() => {
+                  const ids = noWorkSelectedIds.map((id) => Number(id)).filter((n) => n > 0);
+                  setZeroCreditTitle(`${formatCount(count)} NO/NC Case(s)`);
+                  setZeroCreditTargetIds(ids);
+                }}
+                iconLeft={<ShieldCheck className="w-3.5 h-3.5" />}
+              >
+                Mark Selected Paid · 0 Credit ({count})
+              </Button>
+            )}
+            showFooterTotals
+          />
+        </div>
       )}
 
       {/* TAB: RELEASE / COMPANY RELEASE LEDGER (Management + Employee) */}
@@ -2012,23 +2244,16 @@ export function ReleasesPage() {
                         <div className="text-[13px] font-mono text-[var(--text-primary)] mt-0.5">
                           +91 {reqDetail.request.mobile_number}
                         </div>
-                        <div className="flex items-center gap-2 mt-1">
-                          <a
-                            href={`tel:+91${reqDetail.request.mobile_number}`}
-                            className="inline-flex items-center gap-1 text-[11px] text-[var(--brand-primary)] hover:underline"
+                        <div className="flex flex-wrap items-center gap-2 mt-1.5">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => setInspectCaseId(reqDetail.request.case_id)}
                           >
-                            <Phone className="w-3 h-3" /> Call
-                          </a>
-                          <a
-                            href={`https://wa.me/91${reqDetail.request.mobile_number}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-[11px] text-[var(--brand-primary)] hover:underline"
-                          >
-                            <Send className="w-3 h-3" /> WhatsApp
-                          </a>
+                            Open 360° &amp; Reveal
+                          </Button>
                           <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                            · {reqDetail.request.last_feedback_at ? formatRelativeTime(reqDetail.request.last_feedback_at) : 'No contact'}
+                            {reqDetail.request.last_feedback_at ? formatRelativeTime(reqDetail.request.last_feedback_at) : 'No contact'}
                           </span>
                         </div>
                       </div>
@@ -2468,6 +2693,19 @@ export function ReleasesPage() {
         caseIds={bulkReleaseCaseIds ?? []}
         onSuccess={() => {
           setHoldSelectedIds([]);
+          notifyQueuesUpdated();
+          refreshActiveTab();
+        }}
+      />
+
+      {/* Zero-Credit Admin Paid Audit Modal (from NO / NC Audit tab) */}
+      <BulkZeroCreditPaidModal
+        open={Boolean(zeroCreditTargetIds)}
+        onClose={() => setZeroCreditTargetIds(null)}
+        titleLabel={zeroCreditTitle}
+        caseIds={zeroCreditTargetIds ?? []}
+        onSuccess={() => {
+          setNoWorkSelectedIds([]);
           notifyQueuesUpdated();
           refreshActiveTab();
         }}

@@ -47,6 +47,54 @@ final class FeedbackTaxonomy
         'Release',
     ];
 
+    public static function getMergedOptions(\PDO $pdo, int $organizationId): array
+    {
+        $std = self::STANDARD_FEEDBACK_OPTIONS;
+        $nc = self::NON_CONTACTABLE_REASONS;
+        $ft = self::FEEDBACK_TYPE_OPTIONS;
+
+        $seenStd = array_flip(array_map('mb_strtolower', $std));
+        $seenNc = array_flip(array_map('mb_strtolower', $nc));
+        $seenFt = array_flip(array_map('mb_strtolower', $ft));
+
+        try {
+            $stmt = $pdo->prepare(
+                'SELECT category, label
+                 FROM custom_feedback_options
+                 WHERE organization_id = :org_id AND is_active = 1
+                 ORDER BY label ASC, id ASC'
+            );
+            $stmt->execute([':org_id' => $organizationId]);
+            foreach ($stmt->fetchAll() as $row) {
+                $cat = (string)($row['category'] ?? '');
+                $lbl = trim((string)($row['label'] ?? ''));
+                if ($lbl === '') {
+                    continue;
+                }
+                $low = mb_strtolower($lbl);
+                if ($cat === 'STANDARD_FEEDBACK' && !isset($seenStd[$low])) {
+                    $std[] = $lbl;
+                    $seenStd[$low] = true;
+                } elseif ($cat === 'NON_CONTACTABLE_REASON' && !isset($seenNc[$low])) {
+                    $nc[] = $lbl;
+                    $seenNc[$low] = true;
+                } elseif ($cat === 'FEEDBACK_TYPE' && !isset($seenFt[$low])) {
+                    $ft[] = $lbl;
+                    $seenFt[$low] = true;
+                }
+            }
+        } catch (\Throwable) {
+            // Gracefully fall back to official defaults if migration 016 has not been applied yet.
+        }
+
+        return [
+            'availability_options' => self::AVAILABILITY_OPTIONS,
+            'standard_feedback_options' => $std,
+            'non_contactable_reasons' => $nc,
+            'feedback_type_options' => $ft,
+        ];
+    }
+
     public static function matchOption(mixed $raw, array $allowed): ?string
     {
         $s = trim((string)($raw ?? ''));

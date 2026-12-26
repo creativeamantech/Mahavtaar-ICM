@@ -45,6 +45,7 @@ import type { NotificationRecord, QueueCounts, WorkModeResponse, WorkStateCode }
 import { BrandSpectrumBar, MahavtaarLogo } from '../brand/MahavtaarLogo';
 import { PageGuideButton } from '../ui/PageGuide';
 import { CommandPalette } from './CommandPalette';
+import { FloatingSummaryDock } from './FloatingSummaryDock';
 
 interface NavItem {
   to: string;
@@ -271,11 +272,11 @@ export function AppShell({ children }: { children: ReactNode }) {
         {
           heading: 'Daily Work',
           items: [
-            { to: '/', label: 'Overview & Pivot', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
-            { to: '/cases', label: 'Cases 360°', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
+            { to: '/', label: 'Home & Overview', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
+            { to: '/cases', label: 'All Cases', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
             {
               to: '/telecalling',
-              label: 'Telecalling & Activity',
+              label: 'Calling & Team Live',
               icon: <PhoneCall className="w-4 h-4 shrink-0" />,
             },
             {
@@ -286,7 +287,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             },
             {
               to: '/allocation',
-              label: 'Allocation & Ledger',
+              label: 'Allocation',
               icon: <Shuffle className="w-4 h-4 shrink-0" />,
             },
             {
@@ -314,12 +315,12 @@ export function AppShell({ children }: { children: ReactNode }) {
             },
             {
               to: '/imports',
-              label: 'Imports & Enrich',
+              label: 'Upload Sheets',
               icon: <Upload className="w-4 h-4 shrink-0" />,
             },
             {
               to: '/reports',
-              label: 'Collection Reports',
+              label: 'Reports',
               icon: <FileBarChart2 className="w-4 h-4 shrink-0" />,
             },
           ],
@@ -329,12 +330,12 @@ export function AppShell({ children }: { children: ReactNode }) {
           items: [
             {
               to: '/ownership-ledger',
-              label: 'Ownership Ledger',
+              label: 'Ownership History',
               icon: <History className="w-4 h-4 shrink-0" />,
             },
             { to: '/clients', label: 'Clients & Rules', icon: <Building2 className="w-4 h-4 shrink-0" /> },
-            { to: '/employees', label: 'Employees', icon: <Users className="w-4 h-4 shrink-0" /> },
-            { to: '/audit', label: 'Audit Log', icon: <FileClock className="w-4 h-4 shrink-0" /> },
+            { to: '/employees', label: 'Team & Limits', icon: <Users className="w-4 h-4 shrink-0" /> },
+            { to: '/audit', label: 'Audit Trail', icon: <FileClock className="w-4 h-4 shrink-0" /> },
           ],
         },
       ];
@@ -344,16 +345,16 @@ export function AppShell({ children }: { children: ReactNode }) {
       {
         heading: 'Daily Work',
         items: [
-          { to: '/employee', label: 'Home', icon: <Home className="w-4 h-4 shrink-0" /> },
+          { to: '/employee', label: 'My Home', icon: <Home className="w-4 h-4 shrink-0" /> },
           { to: '/my-cases', label: 'My Cases', icon: <Briefcase className="w-4 h-4 shrink-0" /> },
           {
             to: '/telecalling',
-            label: 'Telecalling',
+            label: 'Calling Desk',
             icon: <PhoneCall className="w-4 h-4 shrink-0" />,
           },
           {
             to: '/releases',
-            label: 'Release Requests',
+            label: 'Releases',
             icon: <UploadCloud className="w-4 h-4 shrink-0" />,
             badge: queueCounts.pending_releases,
           },
@@ -370,7 +371,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         items: [
           {
             to: '/payments',
-            label: 'Collection',
+            label: 'My Collections',
             icon: <IndianRupee className="w-4 h-4 shrink-0" />,
           },
         ],
@@ -380,7 +381,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         items: [
           {
             to: '/clients',
-            label: 'Authorized Clients',
+            label: 'My Clients',
             icon: <Building2 className="w-4 h-4 shrink-0" />,
           },
           { to: '/profile', label: 'Profile', icon: <User className="w-4 h-4 shrink-0" /> },
@@ -1091,6 +1092,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </button>
       </nav>
 
+      <FloatingSummaryDock />
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </div>
   );
